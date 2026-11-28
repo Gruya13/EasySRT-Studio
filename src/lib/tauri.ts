@@ -17,6 +17,7 @@ import type {
   JobOptions,
   JobProgressEvent,
   MediaProbeResult,
+  PlaybackMediaSource,
   ReportSubmitResult,
   SegmentRules,
   SerbianScript,
@@ -348,6 +349,17 @@ export async function readAudioPlaybackBytes(
     return raw;
   }
   return new Uint8Array(raw).buffer;
+}
+
+export function prepareAudioPlaybackUrl(
+  audioPath: string,
+): Promise<PlaybackMediaSource> {
+  if (!isTauriRuntime()) {
+    return browserFallback.prepareAudioPlaybackUrl(audioPath);
+  }
+  return invoke<PlaybackMediaSource>("prepare_audio_playback_url", {
+    audioPath,
+  });
 }
 
 export function prepareAudioWaveform(

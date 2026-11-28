@@ -533,6 +533,15 @@ pub struct WaveformPreviewData {
     pub peaks: Vec<f32>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlaybackMediaSource {
+    pub stream_url: String,
+    pub mime_type: String,
+    pub byte_length: u64,
+    pub can_use_web_audio: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MediaProbeResult {
@@ -1131,6 +1140,25 @@ mod tests {
         assert_eq!(
             serde_json::from_value::<MediaProbeResult>(probe_val).unwrap(),
             probe
+        );
+
+        let playback_src = PlaybackMediaSource {
+            stream_url: "http://127.0.0.1:41234/media/tok/id".to_string(),
+            mime_type: "audio/mpeg".to_string(),
+            byte_length: 52_687_916,
+            can_use_web_audio: false,
+        };
+        let playback_val = serde_json::to_value(&playback_src).unwrap();
+        assert_eq!(
+            playback_val.get("streamUrl"),
+            Some(&json!("http://127.0.0.1:41234/media/tok/id"))
+        );
+        assert_eq!(playback_val.get("mimeType"), Some(&json!("audio/mpeg")));
+        assert_eq!(playback_val.get("byteLength"), Some(&json!(52_687_916)));
+        assert_eq!(playback_val.get("canUseWebAudio"), Some(&json!(false)));
+        assert_eq!(
+            serde_json::from_value::<PlaybackMediaSource>(playback_val).unwrap(),
+            playback_src
         );
     }
 }

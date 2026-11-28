@@ -1,21 +1,24 @@
 //! Tauri IPC command surface matching `src/lib/tauri.ts`.
 
+use crate::media_server::MediaServerState;
 use crate::models::{
     ApiKeyStatus, AppConfig, BugReportRequest, CatalogItemKind, CatalogManifest,
     CrashReportRequest, CustomModelEntry, DiagnosticsPreview, ExportOptions, ExportResult,
-    InstalledComponentStatus, JobOptions, MediaProbeResult, ReportSubmitResult, SegmentRules,
-    SerbianScript, SetupStatus, SubtitleCue, SubtitleProject, TelemetrySamplePayloads,
-    TranslationProviderKind, UpdateCheckResult, WaveformPreviewData,
+    InstalledComponentStatus, JobOptions, MediaProbeResult, PlaybackMediaSource,
+    ReportSubmitResult, SegmentRules, SerbianScript, SetupStatus, SubtitleCue, SubtitleProject,
+    TelemetrySamplePayloads, TranslationProviderKind, UpdateCheckResult, WaveformPreviewData,
 };
 use crate::pipeline::{self, PipelineState};
 use crate::{diagnostics, setup_manager, storage};
 use std::path::{Path, PathBuf};
 use std::sync::{atomic::AtomicBool, Arc};
+use std::time::UNIX_EPOCH;
 use tauri::{AppHandle, Manager, State};
 use tauri_plugin_updater::UpdaterExt;
 
 const DEFAULT_WAVEFORM_BUCKETS: u32 = 2_000;
 const MAX_WAVEFORM_BUCKETS: u32 = 16_384;
+const MAX_WEBAUDIO_DECODE_BYTES: u64 = 24 * 1024 * 1024;
 
 fn map_err(err: anyhow::Error) -> String {
     err.to_string()
@@ -321,7 +324,7 @@ pub async fn export_subtitles(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlaybackBytesStrategy {
     DirectRawBytes,
-    TranscodeCompactWav,
+    TranscodeCompactAudio,
 }
 
 pub fn select_audio_playback_strategy(path: &Path, file_size: u64) -> PlaybackBytesStrategy {
@@ -331,21 +334,27 @@ pub fn select_audio_playback_strategy(path: &Path, file_size: u64) -> PlaybackBy
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_default();
 
-    let direct_audio_ext = matches!(
-        ext.as_str(),
-        "mp3" | "wav" | "ogg" | "flac" | "m4a" | "aac" | "opus"
-    );
+    let compressed_audio_ext = matches!(ext.as_str(), "mp3" | "ogg" | "m4a" | "aac" | "opus");
+    if compressed_audio_ext {
+        return if file_size <= pipeline::ffmpeg::MAX_DIRECT_COMPRESSED_AUDIO_BYTES {
+            PlaybackBytesStrategy::DirectRawBytes
+        } else {
+            PlaybackBytesStrategy::TranscodeCompactAudio
+        };
+    }
 
-    if direct_audio_ext && file_size <= pipeline::ffmpeg::MAX_DIRECT_PLAYBACK_AUDIO_BYTES {
+    let lossless_audio_ext = matches!(ext.as_str(), "wav" | "flac");
+    if lossless_audio_ext && file_size <= pipeline::ffmpeg::MAX_DIRECT_PLAYBACK_AUDIO_BYTES {
         PlaybackBytesStrategy::DirectRawBytes
     } else {
-        PlaybackBytesStrategy::TranscodeCompactWav
+        PlaybackBytesStrategy::TranscodeCompactAudio
     }
 }
 
 /// Validates that `audio_path` resolves to an approved media file and streams raw bytes directly
 /// to the WebView via Tauri v2 raw binary IPC (`Vec<u8>` -> `ArrayBuffer`, zero Base64/JSON).
-/// Video containers or files > 48 MiB are decoded cleanly into compact 16 kHz mono WAV bytes.
+/// Browser-native compressed audio <= 192 MiB and lossless `.wav`/`.flac` <= 48 MiB stream
+/// directly without re-encoding; video containers and oversized files transcode into compact audio.
 #[tauri::command]
 pub async fn read_audio_playback_bytes(
     app: AppHandle,
@@ -365,6 +374,46 @@ pub async fn read_audio_playback_bytes(
 
     match select_audio_playback_strategy(&canonical_path, file_size) {
         PlaybackBytesStrategy::DirectRawBytes => {
+            let is_mp3 = canonical_path
+                .extension()
+                .and_then(|s| s.to_str())
+                .map(|s| s.eq_ignore_ascii_case("mp3"))
+                .unwrap_or(false);
+
+            if is_mp3 {
+                let check_path = canonical_path.clone();
+                let has_seek_hdr =
+                    run_blocking(move || Ok(pipeline::ffmpeg::mp3_has_seek_header(&check_path)))
+                        .await
+                        .unwrap_or(true);
+
+                if !has_seek_hdr {
+                    let app_for_resolve = app.clone();
+                    if let Ok(ffmpeg_bin) = run_blocking(move || {
+                        setup_manager::resolve_binary_path(&app_for_resolve, CatalogItemKind::Ffmpeg)
+                    })
+                    .await
+                    {
+                        let cancel_flag = Arc::new(AtomicBool::new(false));
+                        match pipeline::ffmpeg::remux_mp3_with_xing_header(
+                            &ffmpeg_bin,
+                            &canonical_path,
+                            &cancel_flag,
+                        )
+                        .await
+                        {
+                            Ok(bytes) => return Ok(tauri::ipc::Response::new(bytes)),
+                            Err(err) => {
+                                tracing::warn!(
+                                    "MP3 Xing remux failed for {} ({err:#}); serving raw bytes",
+                                    canonical_path.display()
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+
             let bytes = run_blocking(move || {
                 std::fs::read(&canonical_path).map_err(|e| {
                     anyhow::anyhow!(
@@ -376,23 +425,151 @@ pub async fn read_audio_playback_bytes(
             .await?;
             Ok(tauri::ipc::Response::new(bytes))
         }
-        PlaybackBytesStrategy::TranscodeCompactWav => {
+        PlaybackBytesStrategy::TranscodeCompactAudio => {
             let app_for_resolve = app.clone();
             let ffmpeg_bin = run_blocking(move || {
                 setup_manager::resolve_binary_path(&app_for_resolve, CatalogItemKind::Ffmpeg)
             })
             .await?;
             let cancel_flag = Arc::new(AtomicBool::new(false));
-            let wav_bytes = pipeline::ffmpeg::extract_playback_wav_bytes(
+            let audio_bytes = pipeline::ffmpeg::extract_playback_audio_bytes(
                 &ffmpeg_bin,
                 &canonical_path,
                 &cancel_flag,
             )
             .await
             .map_err(map_err)?;
-            Ok(tauri::ipc::Response::new(wav_bytes))
+            Ok(tauri::ipc::Response::new(audio_bytes))
         }
     }
+}
+
+/// Prepares an approved audio/video file for loopback HTTP/1.1 Range streaming (`127.0.0.1`),
+/// losslessly adding a Xing/Info seek header to headerless MP3 files or transcoding video
+/// containers / oversized files to compact MP3/WAV so `<audio>` streams smoothly without IPC copies.
+#[tauri::command]
+pub async fn prepare_audio_playback_url(
+    app: AppHandle,
+    media_server: State<'_, MediaServerState>,
+    audio_path: String,
+) -> Result<PlaybackMediaSource, String> {
+    let (canonical_path, file_size, mtime_secs) = run_blocking(move || {
+        let canonical = pipeline::ffmpeg::validate_approved_media_file(&audio_path)?;
+        let meta = std::fs::metadata(&canonical).map_err(|e| {
+            anyhow::anyhow!(
+                "Failed to inspect media file metadata for {}: {e}",
+                canonical.display()
+            )
+        })?;
+        let mtime_secs = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        Ok((canonical, meta.len(), mtime_secs))
+    })
+    .await?;
+
+    if let Some((stream_url, mime_type, byte_length)) = media_server
+        .lookup_cached(&canonical_path, file_size, mtime_secs)
+        .await
+        .map_err(map_err)?
+    {
+        return Ok(PlaybackMediaSource {
+            stream_url,
+            mime_type,
+            byte_length,
+            can_use_web_audio: byte_length <= MAX_WEBAUDIO_DECODE_BYTES,
+        });
+    }
+
+    let (serve_path, mime_type, is_temp) = match select_audio_playback_strategy(&canonical_path, file_size) {
+        PlaybackBytesStrategy::DirectRawBytes => {
+            let is_mp3 = canonical_path
+                .extension()
+                .and_then(|s| s.to_str())
+                .map(|s| s.eq_ignore_ascii_case("mp3"))
+                .unwrap_or(false);
+
+            let mut resolved = None;
+            if is_mp3 {
+                let check_path = canonical_path.clone();
+                let has_seek_hdr =
+                    run_blocking(move || Ok(pipeline::ffmpeg::mp3_has_seek_header(&check_path)))
+                        .await
+                        .unwrap_or(true);
+
+                if !has_seek_hdr {
+                    let app_for_resolve = app.clone();
+                    if let Ok(ffmpeg_bin) = run_blocking(move || {
+                        setup_manager::resolve_binary_path(&app_for_resolve, CatalogItemKind::Ffmpeg)
+                    })
+                    .await
+                    {
+                        let cancel_flag = Arc::new(AtomicBool::new(false));
+                        match pipeline::ffmpeg::remux_mp3_with_xing_to_file(
+                            &ffmpeg_bin,
+                            &canonical_path,
+                            &cancel_flag,
+                        )
+                        .await
+                        {
+                            Ok(remux_path) => {
+                                resolved = Some((remux_path, "audio/mpeg".to_string(), true));
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    "MP3 Xing remux to file failed for {} ({err:#}); streaming raw file",
+                                    canonical_path.display()
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+
+            resolved.unwrap_or_else(|| {
+                let mime = pipeline::ffmpeg::infer_media_mime_type(&canonical_path).to_string();
+                (canonical_path.clone(), mime, false)
+            })
+        }
+        PlaybackBytesStrategy::TranscodeCompactAudio => {
+            let app_for_resolve = app.clone();
+            let ffmpeg_bin = run_blocking(move || {
+                setup_manager::resolve_binary_path(&app_for_resolve, CatalogItemKind::Ffmpeg)
+            })
+            .await?;
+            let cancel_flag = Arc::new(AtomicBool::new(false));
+            let (transcoded_path, mime) = pipeline::ffmpeg::extract_playback_audio_to_file(
+                &ffmpeg_bin,
+                &canonical_path,
+                &cancel_flag,
+            )
+            .await
+            .map_err(map_err)?;
+            (transcoded_path, mime.to_string(), true)
+        }
+    };
+
+    let (stream_url, mime_type, byte_length) = media_server
+        .register_file(
+            canonical_path,
+            file_size,
+            mtime_secs,
+            serve_path,
+            mime_type,
+            is_temp,
+        )
+        .await
+        .map_err(map_err)?;
+
+    Ok(PlaybackMediaSource {
+        stream_url,
+        mime_type,
+        byte_length,
+        can_use_web_audio: byte_length <= MAX_WEBAUDIO_DECODE_BYTES,
+    })
 }
 
 /// Validates that `audio_path` resolves to a regular file with an approved media extension,
@@ -688,7 +865,10 @@ pub async fn check_app_update(app: AppHandle, force: bool) -> Result<UpdateCheck
 #[cfg(test)]
 mod tests {
     use super::{select_audio_playback_strategy, PlaybackBytesStrategy};
-    use crate::pipeline::ffmpeg::{validate_approved_media_file, MAX_DIRECT_PLAYBACK_AUDIO_BYTES};
+    use crate::pipeline::ffmpeg::{
+        validate_approved_media_file, MAX_DIRECT_COMPRESSED_AUDIO_BYTES,
+        MAX_DIRECT_PLAYBACK_AUDIO_BYTES,
+    };
     use std::fs;
     use std::path::Path;
 
@@ -768,8 +948,32 @@ mod tests {
 
     #[test]
     fn select_audio_playback_strategy_handles_formats_and_size_bounds() {
-        for ext in ["mp3", "MP3", "wav", "ogg", "flac", "m4a", "aac", "opus"] {
+        for ext in ["mp3", "MP3", "ogg", "m4a", "aac", "opus"] {
             let p = Path::new("/tmp").join(format!("clip.{ext}"));
+            assert_eq!(
+                select_audio_playback_strategy(&p, 2 * 1024 * 1024),
+                PlaybackBytesStrategy::DirectRawBytes,
+                "expected DirectRawBytes for small .{ext}"
+            );
+            assert_eq!(
+                select_audio_playback_strategy(&p, 55 * 1024 * 1024),
+                PlaybackBytesStrategy::DirectRawBytes,
+                "expected DirectRawBytes for 55 MiB podcast .{ext}"
+            );
+            assert_eq!(
+                select_audio_playback_strategy(&p, MAX_DIRECT_COMPRESSED_AUDIO_BYTES),
+                PlaybackBytesStrategy::DirectRawBytes,
+                "expected DirectRawBytes at exact limit for .{ext}"
+            );
+            assert_eq!(
+                select_audio_playback_strategy(&p, MAX_DIRECT_COMPRESSED_AUDIO_BYTES + 1),
+                PlaybackBytesStrategy::TranscodeCompactAudio,
+                "expected TranscodeCompactAudio over limit for .{ext}"
+            );
+        }
+
+        for ext in ["wav", "WAV", "flac"] {
+            let p = Path::new("/tmp").join(format!("studio.{ext}"));
             assert_eq!(
                 select_audio_playback_strategy(&p, 2 * 1024 * 1024),
                 PlaybackBytesStrategy::DirectRawBytes,
@@ -782,8 +986,8 @@ mod tests {
             );
             assert_eq!(
                 select_audio_playback_strategy(&p, MAX_DIRECT_PLAYBACK_AUDIO_BYTES + 1),
-                PlaybackBytesStrategy::TranscodeCompactWav,
-                "expected TranscodeCompactWav over limit for .{ext}"
+                PlaybackBytesStrategy::TranscodeCompactAudio,
+                "expected TranscodeCompactAudio over limit for .{ext}"
             );
         }
 
@@ -791,8 +995,8 @@ mod tests {
             let p = Path::new("/tmp").join(format!("video.{ext}"));
             assert_eq!(
                 select_audio_playback_strategy(&p, 1024 * 1024),
-                PlaybackBytesStrategy::TranscodeCompactWav,
-                "expected TranscodeCompactWav for container/legacy .{ext}"
+                PlaybackBytesStrategy::TranscodeCompactAudio,
+                "expected TranscodeCompactAudio for container/legacy .{ext}"
             );
         }
     }

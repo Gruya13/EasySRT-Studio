@@ -268,6 +268,13 @@ export interface WaveformPreviewData {
   peaks: number[];
 }
 
+export interface PlaybackMediaSource {
+  streamUrl: string;
+  mimeType: string;
+  byteLength: number;
+  canUseWebAudio: boolean;
+}
+
 export type MediaProbeStage =
   | "acoustic"
   | "asr"

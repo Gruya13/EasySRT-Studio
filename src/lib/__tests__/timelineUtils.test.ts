@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 // @ts-ignore Node built-in test runner without @types/node
 import { describe, it } from "node:test";
 import {
+  DENSE_TIMELINE_DOM_CLIP_LIMIT,
   MAX_CANVAS_BACKING_WIDTH,
   MAX_TIMELINE_ZOOM_PCT,
   MIN_TIMELINE_ZOOM_PCT,
@@ -10,14 +11,17 @@ import {
   computeButtonZoomPct,
   computeFollowPlayheadScrollLeft,
   computeSafeCanvasSize,
+  computeVisibleTimeWindow,
   computeWheelZoomPct,
   findCueForTime,
   formatRulerTimestamp,
+  getVisibleCueRange,
   inferAudioMimeType,
   isAnyModalOpen,
   isTextEntryElement,
   resolveTimelineMediaState,
   shouldCaptureTimelineSpace,
+  shouldDecodeIntoWebAudio,
 } from "../timelineUtils.ts";
 
 describe("timelineUtils", () => {
@@ -365,5 +369,102 @@ describe("timelineUtils", () => {
     assert.ok(clearedActions.includes("play"));
     assert.ok(clearedActions.includes("pause"));
     assert.ok(clearedActions.includes("stop"));
+  });
+
+  it("gates eager Web Audio decodeAudioData by safe duration (15 min) and byte size (24 MiB)", () => {
+    // Normal short clip -> eager decode enabled
+    assert.equal(
+      shouldDecodeIntoWebAudio({
+        durationMs: 2 * 60 * 1000,
+        byteLength: 2 * 1024 * 1024,
+      }),
+      true,
+    );
+    // Exact upper boundaries -> allowed
+    assert.equal(
+      shouldDecodeIntoWebAudio({
+        durationMs: 15 * 60 * 1000,
+        byteLength: 24 * 1024 * 1024,
+      }),
+      true,
+    );
+    // 55-minute / 50.37 MiB podcast (Derek Vilis prevod.mp3) -> stream via <audio>
+    assert.equal(
+      shouldDecodeIntoWebAudio({
+        durationMs: 3_292_969,
+        byteLength: 52_820_842,
+      }),
+      false,
+    );
+    // Short high-bitrate WAV > 24 MiB -> stream via <audio>
+    assert.equal(
+      shouldDecodeIntoWebAudio({
+        durationMs: 5 * 60 * 1000,
+        byteLength: 30 * 1024 * 1024,
+      }),
+      false,
+    );
+    // Long low-bitrate MP3 <= 24 MiB (> 15 min) -> stream via <audio>
+    assert.equal(
+      shouldDecodeIntoWebAudio({
+        durationMs: 40 * 60 * 1000,
+        byteLength: 18 * 1024 * 1024,
+      }),
+      false,
+    );
+    // Empty or invalid byteLength -> false
+    assert.equal(
+      shouldDecodeIntoWebAudio({ durationMs: 60_000, byteLength: 0 }),
+      false,
+    );
+  });
+
+  it("binary-searches 1500+ cues in findCueForTime and slices viewport windows accurately", () => {
+    const denseCues = Array.from({ length: 1500 }, (_, i) => ({
+      id: i + 1,
+      startMs: i * 2000 + 100,
+      endMs: i * 2000 + 1800,
+      sourceText: `Cue ${i + 1}`,
+      translatedText: `Titl ${i + 1}`,
+      cps: 10,
+      warnings: [],
+    }));
+
+    assert.equal(findCueForTime(denseCues, 50, false), null);
+    assert.equal(findCueForTime(denseCues, 50, true)?.id, 1);
+    assert.equal(findCueForTime(denseCues, 100, false)?.id, 1);
+    assert.equal(findCueForTime(denseCues, 1800, false)?.id, 1);
+    // Mid-cue hit near cue #901 (start 1,800,100)
+    assert.equal(findCueForTime(denseCues, 1_800_900, false)?.id, 901);
+    // Inter-cue breathing gap after cue #901 (end 1,801,800 -> start 1,802,100)
+    assert.equal(findCueForTime(denseCues, 1_801_950, false), null);
+    assert.equal(findCueForTime(denseCues, 1_801_950, true)?.id, 901);
+    // Past last cue
+    assert.equal(findCueForTime(denseCues, 4_000_000, false), null);
+    assert.equal(findCueForTime(denseCues, 4_000_000, true)?.id, 1500);
+
+    // Viewport quantization keeps identical window across small scroll steps
+    const winA = computeVisibleTimeWindow({
+      scrollLeft: 400,
+      viewportWidthPx: 1000,
+      contentWidthPx: 20_000,
+      totalMs: 3_000_000,
+    });
+    const winB = computeVisibleTimeWindow({
+      scrollLeft: 480,
+      viewportWidthPx: 1000,
+      contentWidthPx: 20_000,
+      totalMs: 3_000_000,
+    });
+    assert.deepEqual(winA, winB);
+
+    const range = getVisibleCueRange(denseCues, 1_000_000, 1_100_000);
+    assert.ok(range.endIndex - range.startIndex < DENSE_TIMELINE_DOM_CLIP_LIMIT);
+    assert.ok(denseCues[range.startIndex].endMs >= 1_000_000);
+    assert.ok(denseCues[range.endIndex - 1].startMs <= 1_100_000);
+    assert.deepEqual(getVisibleCueRange([], 0, 10_000), {
+      startIndex: 0,
+      endIndex: 0,
+    });
   });
 });

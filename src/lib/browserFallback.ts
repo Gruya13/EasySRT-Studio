@@ -1180,6 +1180,17 @@ export const browserFallback = {
     return buffer;
   },
 
+  async prepareAudioPlaybackUrl(audioPath: string) {
+    const wavBuf = await this.readAudioPlaybackBytes(audioPath);
+    const blob = new Blob([wavBuf], { type: "audio/wav" });
+    return {
+      streamUrl: URL.createObjectURL(blob),
+      mimeType: "audio/wav",
+      byteLength: wavBuf.byteLength,
+      canUseWebAudio: true,
+    };
+  },
+
   async probeMediaFile(
     jobId: string,
     audioPath: string,

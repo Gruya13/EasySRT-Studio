@@ -24,10 +24,15 @@ const BYTES_PER_SECOND_16KHZ_MONO_S16LE: u64 = SAMPLE_RATE_16KHZ * 2;
 const FFMPEG_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_WAVEFORM_BUCKETS: usize = 16_384;
 
-/// Maximum raw audio file size (`48 MiB`) served directly without FFmpeg downsampling.
+/// Maximum raw uncompressed/lossless audio file size (`48 MiB`) served directly without transcoding.
 pub const MAX_DIRECT_PLAYBACK_AUDIO_BYTES: u64 = 48 * 1024 * 1024;
+/// Maximum raw compressed browser-native audio file size (`192 MiB` ≈ 3+ hours @ 128 kbps)
+/// served directly without FFmpeg transcoding.
+pub const MAX_DIRECT_COMPRESSED_AUDIO_BYTES: u64 = 192 * 1024 * 1024;
 /// Maximum transcoded 16 kHz mono PCM16 payload (`64 MiB` ≈ 34 min) buffered for Web Audio playback.
 pub const MAX_TRANSCODED_PLAYBACK_PCM_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum transcoded 64 kbps mono MP3 payload (`96 MiB` ≈ 3.4 hours) buffered for playback.
+pub const MAX_TRANSCODED_PLAYBACK_MP3_BYTES: usize = 96 * 1024 * 1024;
 
 /// Approved audio/video file extensions accepted by `prepare_audio_waveform` and `probe_media_file`.
 pub const APPROVED_MEDIA_EXTENSIONS: &[&str] = &[
@@ -914,6 +919,397 @@ pub async fn extract_playback_wav_bytes(
     wrap_pcm16_mono_16khz_as_wav(&pcm_buf)
 }
 
+struct TempFileGuard(Option<PathBuf>);
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self(Some(path))
+    }
+
+    fn disarm(&mut self) -> PathBuf {
+        self.0
+            .take()
+            .expect("TempFileGuard already disarmed")
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+/// Infers the browser/WebView audio MIME type from a media file's extension.
+pub fn infer_media_mime_type(path: &Path) -> &'static str {
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+
+    match ext.as_str() {
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        "ogg" | "opus" => "audio/ogg",
+        "flac" => "audio/flac",
+        "m4a" | "mp4" => "audio/mp4",
+        "aac" => "audio/aac",
+        "webm" => "audio/webm",
+        _ => "audio/mpeg",
+    }
+}
+
+/// Inspects the first MPEG audio frames (after any leading ID3v2 tag) for a
+/// `Xing`, `Info`, or `VBRI` VBR/CBR seek header. WebKitGTK's GStreamer
+/// pipeline needs one of these headers to report finite duration and enable
+/// accurate seeking.
+pub fn mp3_has_seek_header(path: &Path) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let Ok(mut file) = fs::File::open(path) else {
+        return false;
+    };
+    let mut id3_hdr = [0u8; 10];
+    if file.read_exact(&mut id3_hdr).is_err() {
+        return false;
+    }
+
+    let offset = if &id3_hdr[0..3] == b"ID3" {
+        let sz = (u64::from(id3_hdr[6] & 0x7F) << 21)
+            | (u64::from(id3_hdr[7] & 0x7F) << 14)
+            | (u64::from(id3_hdr[8] & 0x7F) << 7)
+            | u64::from(id3_hdr[9] & 0x7F);
+        10u64.saturating_add(sz)
+    } else {
+        0
+    };
+
+    if file.seek(SeekFrom::Start(offset)).is_err() {
+        return false;
+    }
+
+    let mut buf = [0u8; 4096];
+    let n = match file.read(&mut buf) {
+        Ok(n) => n,
+        Err(_) => return false,
+    };
+
+    buf[..n]
+        .windows(4)
+        .any(|w| w == b"Xing" || w == b"Info" || w == b"VBRI")
+}
+
+/// Losslessly remuxes an MP3 file with `-c:a copy -write_xing 1` into a temp file
+/// so encoders that omit Xing/Info frames (e.g. Adobe Media Encoder) gain exact duration
+/// and sample-accurate browser seeking in <0.5 s. Caller owns cleanup of the returned path.
+pub async fn remux_mp3_with_xing_to_file(
+    ffmpeg_bin: &Path,
+    input_path: &Path,
+    cancel_flag: &Arc<AtomicBool>,
+) -> Result<PathBuf> {
+    if cancel_flag.load(Ordering::SeqCst) {
+        return Err(anyhow!("Job cancelled"));
+    }
+
+    let canonical_input = validate_and_canonicalize_media_input(input_path)?;
+    let tmp_path =
+        std::env::temp_dir().join(format!("easysrt_stream_xing_{}.mp3", uuid::Uuid::new_v4()));
+    let mut guard = TempFileGuard::new(tmp_path.clone());
+
+    let mut cmd = Command::new(ffmpeg_bin);
+    configure_command_env(&mut cmd, ffmpeg_bin);
+    cmd.kill_on_drop(true)
+        .arg("-nostdin")
+        .arg("-hide_banner")
+        .arg("-loglevel")
+        .arg("error")
+        .arg("-i")
+        .arg(&canonical_input)
+        .arg("-vn")
+        .arg("-map_metadata")
+        .arg("-1")
+        .arg("-c:a")
+        .arg("copy")
+        .arg("-write_xing")
+        .arg("1")
+        .arg("-y")
+        .arg(&tmp_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd.spawn().with_context(|| {
+        format!(
+            "Failed to spawn ffmpeg binary at {}",
+            ffmpeg_bin.to_string_lossy()
+        )
+    })?;
+
+    let stderr_pipe = child.stderr.take();
+    let stderr_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = stderr_pipe {
+            let _ = pipe.read_to_end(&mut buf).await;
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    });
+
+    let status = loop {
+        if cancel_flag.load(Ordering::SeqCst) {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            stderr_task.abort();
+            return Err(anyhow!("Job cancelled"));
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => tokio::time::sleep(Duration::from_millis(25)).await,
+            Err(err) => {
+                stderr_task.abort();
+                return Err(err).context("Failed polling ffmpeg MP3 remux process");
+            }
+        }
+    };
+
+    let stderr_buf = stderr_task.await.unwrap_or_default();
+    if !status.success() {
+        return Err(anyhow!(
+            "FFmpeg MP3 Xing remux failed (status {}): {}",
+            status,
+            stderr_buf.trim()
+        ));
+    }
+
+    let meta = fs::metadata(&tmp_path).with_context(|| {
+        format!(
+            "FFmpeg finished MP3 Xing remux but temp file is missing: {}",
+            tmp_path.display()
+        )
+    })?;
+    if meta.len() == 0 {
+        return Err(anyhow!("FFmpeg produced an empty remuxed MP3 file"));
+    }
+    if meta.len() > MAX_DIRECT_COMPRESSED_AUDIO_BYTES {
+        return Err(anyhow!(
+            "Remuxed MP3 exceeds {} MiB limit",
+            MAX_DIRECT_COMPRESSED_AUDIO_BYTES / (1024 * 1024)
+        ));
+    }
+
+    Ok(guard.disarm())
+}
+
+/// Losslessly remuxes an MP3 file with `-c:a copy -write_xing 1` and returns its bytes.
+pub async fn remux_mp3_with_xing_header(
+    ffmpeg_bin: &Path,
+    input_path: &Path,
+    cancel_flag: &Arc<AtomicBool>,
+) -> Result<Vec<u8>> {
+    let tmp_path = remux_mp3_with_xing_to_file(ffmpeg_bin, input_path, cancel_flag).await?;
+    let _guard = TempFileGuard::new(tmp_path.clone());
+
+    fs::read(&tmp_path).with_context(|| {
+        format!(
+            "Failed reading remuxed MP3 temp file {}",
+            tmp_path.display()
+        )
+    })
+}
+
+/// Transcodes any supported audio/video container to a compact CBR 64 kbps 24 kHz mono MP3 file
+/// with a seekable Xing/Info header (`<= MAX_TRANSCODED_PLAYBACK_MP3_BYTES`, ~3.4 hours).
+/// Caller owns cleanup of the returned path.
+pub async fn extract_playback_mp3_to_file(
+    ffmpeg_bin: &Path,
+    input_path: &Path,
+    cancel_flag: &Arc<AtomicBool>,
+) -> Result<PathBuf> {
+    if cancel_flag.load(Ordering::SeqCst) {
+        return Err(anyhow!("Job cancelled"));
+    }
+
+    let canonical_input = validate_and_canonicalize_media_input(input_path)?;
+    let tmp_path =
+        std::env::temp_dir().join(format!("easysrt_playback_{}.mp3", uuid::Uuid::new_v4()));
+    let mut guard = TempFileGuard::new(tmp_path.clone());
+
+    let mut cmd = Command::new(ffmpeg_bin);
+    configure_command_env(&mut cmd, ffmpeg_bin);
+    cmd.kill_on_drop(true)
+        .arg("-nostdin")
+        .arg("-hide_banner")
+        .arg("-loglevel")
+        .arg("error")
+        .arg("-i")
+        .arg(&canonical_input)
+        .arg("-vn")
+        .arg("-ac")
+        .arg("1")
+        .arg("-ar")
+        .arg("24000")
+        .arg("-c:a")
+        .arg("libmp3lame")
+        .arg("-b:a")
+        .arg("64k")
+        .arg("-compression_level")
+        .arg("9")
+        .arg("-write_xing")
+        .arg("1")
+        .arg("-f")
+        .arg("mp3")
+        .arg("-y")
+        .arg(&tmp_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd.spawn().with_context(|| {
+        format!(
+            "Failed to spawn ffmpeg binary at {}",
+            ffmpeg_bin.to_string_lossy()
+        )
+    })?;
+
+    let stderr_pipe = child.stderr.take();
+    let stderr_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = stderr_pipe {
+            let _ = pipe.read_to_end(&mut buf).await;
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    });
+
+    let status = loop {
+        if cancel_flag.load(Ordering::SeqCst) {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            stderr_task.abort();
+            return Err(anyhow!("Job cancelled"));
+        }
+
+        if let Ok(meta) = fs::metadata(&tmp_path) {
+            if meta.len() > MAX_TRANSCODED_PLAYBACK_MP3_BYTES as u64 {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                stderr_task.abort();
+                return Err(anyhow!(
+                    "Transcoded playback MP3 exceeds {} MiB limit",
+                    MAX_TRANSCODED_PLAYBACK_MP3_BYTES / (1024 * 1024)
+                ));
+            }
+        }
+
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => tokio::time::sleep(Duration::from_millis(50)).await,
+            Err(err) => {
+                stderr_task.abort();
+                return Err(err).context("Failed polling ffmpeg MP3 playback process");
+            }
+        }
+    };
+
+    let stderr_buf = stderr_task.await.unwrap_or_default();
+
+    if !status.success() {
+        return Err(anyhow!(
+            "FFmpeg MP3 playback extraction failed (status {}): {}",
+            status,
+            stderr_buf.trim()
+        ));
+    }
+
+    let meta = fs::metadata(&tmp_path).with_context(|| {
+        format!(
+            "FFmpeg finished playback MP3 transcode but temp file is missing: {}",
+            tmp_path.display()
+        )
+    })?;
+    if meta.len() == 0 {
+        return Err(anyhow!("FFmpeg produced an empty MP3 playback stream"));
+    }
+    if meta.len() > MAX_TRANSCODED_PLAYBACK_MP3_BYTES as u64 {
+        return Err(anyhow!(
+            "Transcoded playback MP3 exceeds {} MiB limit",
+            MAX_TRANSCODED_PLAYBACK_MP3_BYTES / (1024 * 1024)
+        ));
+    }
+
+    Ok(guard.disarm())
+}
+
+/// Transcodes any supported audio/video container to compact CBR 64 kbps 24 kHz mono MP3 bytes.
+pub async fn extract_playback_mp3_bytes(
+    ffmpeg_bin: &Path,
+    input_path: &Path,
+    cancel_flag: &Arc<AtomicBool>,
+) -> Result<Vec<u8>> {
+    let tmp_path = extract_playback_mp3_to_file(ffmpeg_bin, input_path, cancel_flag).await?;
+    let _guard = TempFileGuard::new(tmp_path.clone());
+
+    fs::read(&tmp_path).with_context(|| {
+        format!(
+            "Failed reading transcoded MP3 playback temp file {}",
+            tmp_path.display()
+        )
+    })
+}
+
+/// Extracts compact playback audio to a temporary file (prefers 64 kbps mono MP3 with Xing header,
+/// falling back to 16 kHz mono WAV if `libmp3lame` is unavailable). Caller owns cleanup.
+pub async fn extract_playback_audio_to_file(
+    ffmpeg_bin: &Path,
+    input_path: &Path,
+    cancel_flag: &Arc<AtomicBool>,
+) -> Result<(PathBuf, &'static str)> {
+    match extract_playback_mp3_to_file(ffmpeg_bin, input_path, cancel_flag).await {
+        Ok(path) => Ok((path, "audio/mpeg")),
+        Err(mp3_err) => {
+            if cancel_flag.load(Ordering::SeqCst) {
+                return Err(mp3_err);
+            }
+            tracing::warn!(
+                "Compact MP3 playback transcode unavailable ({mp3_err:#}); falling back to 16 kHz WAV file"
+            );
+            let wav_bytes = extract_playback_wav_bytes(ffmpeg_bin, input_path, cancel_flag).await?;
+            let wav_path =
+                std::env::temp_dir().join(format!("easysrt_playback_{}.wav", uuid::Uuid::new_v4()));
+            let mut guard = TempFileGuard::new(wav_path.clone());
+            fs::write(&wav_path, &wav_bytes).with_context(|| {
+                format!(
+                    "Failed writing fallback playback WAV temp file {}",
+                    wav_path.display()
+                )
+            })?;
+            Ok((guard.disarm(), "audio/wav"))
+        }
+    }
+}
+
+/// Extracts compact playback audio bytes for video containers or oversized audio files:
+/// prefers CBR 64 kbps mono MP3 (covering 3+ hours well under RAM limits) and falls back
+/// to 16 kHz mono WAV if the FFmpeg build lacks `libmp3lame`.
+pub async fn extract_playback_audio_bytes(
+    ffmpeg_bin: &Path,
+    input_path: &Path,
+    cancel_flag: &Arc<AtomicBool>,
+) -> Result<Vec<u8>> {
+    match extract_playback_mp3_bytes(ffmpeg_bin, input_path, cancel_flag).await {
+        Ok(bytes) => Ok(bytes),
+        Err(mp3_err) => {
+            if cancel_flag.load(Ordering::SeqCst) {
+                return Err(mp3_err);
+            }
+            tracing::warn!(
+                "Compact MP3 playback transcode unavailable ({mp3_err:#}); falling back to 16 kHz WAV"
+            );
+            extract_playback_wav_bytes(ffmpeg_bin, input_path, cancel_flag).await
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1100,6 +1496,114 @@ mod tests {
             (1960..=2040).contains(&compute_pcm16_mono_16khz_duration_ms(playback_wav.len() as u64)),
             "expected ~2000ms playback wav duration"
         );
+
+        // 6. Compact playback audio extraction (prefers 64 kbps mono MP3 with Xing header, falls back to WAV)
+        let playback_compact = extract_playback_audio_bytes(ffmpeg_path, &src_audio, &cancel)
+            .await
+            .unwrap();
+        assert!(playback_compact.len() > 64);
+        let looks_like_mp3 = playback_compact.starts_with(b"ID3")
+            || (playback_compact[0] == 0xFF && (playback_compact[1] & 0xE0) == 0xE0);
+        let looks_like_wav =
+            playback_compact.len() > 44 && &playback_compact[0..4] == b"RIFF" && &playback_compact[8..12] == b"WAVE";
+        assert!(
+            looks_like_mp3 || looks_like_wav,
+            "expected valid MP3 or WAV header from extract_playback_audio_bytes"
+        );
+        if looks_like_mp3 {
+            let hdr_scan_len = playback_compact.len().min(4096);
+            let has_xing_or_info = playback_compact[..hdr_scan_len]
+                .windows(4)
+                .any(|w| w == b"Xing" || w == b"Info");
+            assert!(
+                has_xing_or_info,
+                "expected seekable Xing/Info header in transcoded playback MP3"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[tokio::test]
+    async fn mp3_has_seek_header_detects_xing_after_id3_and_rejects_raw_mp3() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("easysrt_mp3_xing_test_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&temp_dir).unwrap();
+
+        let raw_mp3 = temp_dir.join("raw_no_xing.mp3");
+        let mut raw_bytes = vec![0u8; 256];
+        raw_bytes[0] = 0xFF;
+        raw_bytes[1] = 0xFB;
+        raw_bytes[2] = 0x94;
+        raw_bytes[3] = 0x44;
+        fs::write(&raw_mp3, &raw_bytes).unwrap();
+        assert!(!mp3_has_seek_header(&raw_mp3));
+
+        // 16-byte ID3v2.3 header with synchsafe size = 20 bytes, followed by MP3 frame + "Info" tag
+        let id3_info_mp3 = temp_dir.join("with_id3_info.mp3");
+        let mut with_id3 = Vec::new();
+        with_id3.extend_from_slice(b"ID3\x03\x00\x00\x00\x00\x00\x14");
+        with_id3.extend_from_slice(&[0x55u8; 20]); // 20-byte ID3 payload
+        with_id3.extend_from_slice(&[0xFF, 0xFB, 0x94, 0x44]);
+        with_id3.extend_from_slice(&[0u8; 32]);
+        with_id3.extend_from_slice(b"Info");
+        with_id3.extend_from_slice(&[0u8; 64]);
+        fs::write(&id3_info_mp3, &with_id3).unwrap();
+        assert!(mp3_has_seek_header(&id3_info_mp3));
+
+        let ffmpeg_path = Path::new("/usr/bin/ffmpeg");
+        if ffmpeg_path.exists() {
+            // Encode a real 1.5s MP3 without Xing (`-write_xing 0`), verify detection = false,
+            // then remux losslessly via `remux_mp3_with_xing_header` and verify `Info`/`Xing` added.
+            let wav_src = temp_dir.join("tone.wav");
+            let mut pcm = vec![0i16; 24_000];
+            for (i, slot) in pcm.iter_mut().enumerate() {
+                *slot = ((std::f64::consts::TAU * 440.0 * (i as f64 / 16_000.0)).sin() * 12_000.0) as i16;
+            }
+            write_synthetic_wav(&wav_src, &pcm);
+
+            let no_xing_mp3 = temp_dir.join("real_no_xing.mp3");
+            let status = std::process::Command::new(ffmpeg_path)
+                .args([
+                    "-nostdin",
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-i",
+                ])
+                .arg(&wav_src)
+                .args([
+                    "-ac",
+                    "1",
+                    "-ar",
+                    "48000",
+                    "-c:a",
+                    "libmp3lame",
+                    "-b:a",
+                    "128k",
+                    "-write_xing",
+                    "0",
+                    "-y",
+                ])
+                .arg(&no_xing_mp3)
+                .status();
+
+            if let Ok(st) = status {
+                if st.success() {
+                    assert!(!mp3_has_seek_header(&no_xing_mp3));
+                    let cancel = Arc::new(AtomicBool::new(false));
+                    let remuxed = remux_mp3_with_xing_header(ffmpeg_path, &no_xing_mp3, &cancel)
+                        .await
+                        .unwrap();
+                    assert!(
+                        remuxed[..remuxed.len().min(4096)]
+                            .windows(4)
+                            .any(|w| w == b"Xing" || w == b"Info"),
+                        "expected Xing/Info frame after remux_mp3_with_xing_header"
+                    );
+                }
+            }
+        }
 
         let _ = fs::remove_dir_all(&temp_dir);
     }

@@ -60,16 +60,22 @@ export function DualEditorBand() {
   const translatedFontSizeRef = useRef(translatedFontSize);
   translatedFontSizeRef.current = translatedFontSize;
 
+  const cuesList = activeProject?.cues;
+  const cueByIdMap = useMemo(() => {
+    const map = new Map<number, NonNullable<typeof cuesList>[number]>();
+    if (!cuesList) return map;
+    for (const c of cuesList) {
+      map.set(c.id, c);
+    }
+    return map;
+  }, [cuesList]);
+
   const activeCue = useMemo(() => {
-    if (
-      !activeProject ||
-      activeProject.cues.length === 0 ||
-      activeCueId === null
-    ) {
+    if (!cuesList || cuesList.length === 0 || activeCueId === null) {
       return null;
     }
-    return activeProject.cues.find((c) => c.id === activeCueId) ?? null;
-  }, [activeProject, activeCueId]);
+    return cueByIdMap.get(activeCueId) ?? null;
+  }, [cuesList, cueByIdMap, activeCueId]);
 
   const activeStyle: TranslationStyle = normalizeTranslationStyle(
     activeProject?.options.translationStyle ?? jobOptions.translationStyle,
@@ -198,33 +204,57 @@ export function DualEditorBand() {
     };
   }, [commitPendingDraftSession]);
 
-  // Auto-size centered cinema textareas to content height (clamped to stage height with overflow scroll)
+  // Auto-size centered cinema textareas to content height (clamped to stage height with overflow scroll only when needed)
   const resizeTextarea = useCallback(
     (
       textarea: HTMLTextAreaElement | null,
       stage: HTMLDivElement | null,
     ) => {
       if (!textarea) return;
-      textarea.style.height = "0px";
+      const cs = window.getComputedStyle(textarea);
+      const fontSize = Number.parseFloat(cs.fontSize) || 19;
+      const lineHeight =
+        Number.parseFloat(cs.lineHeight) || Math.ceil(fontSize * 1.42);
+      const padY =
+        (Number.parseFloat(cs.paddingTop) || 0) +
+        (Number.parseFloat(cs.paddingBottom) || 0);
+      const minHeight = Math.ceil(lineHeight + padY + 2);
       const stageHeight = stage
-        ? Math.max(40, stage.clientHeight - 20)
+        ? Math.max(minHeight, stage.clientHeight - 20)
         : 160;
-      const targetHeight = Math.min(
-        stageHeight,
-        Math.max(32, textarea.scrollHeight),
-      );
+
+      textarea.style.overflowX = "hidden";
+      textarea.style.overflowY = "hidden";
+
+      if (textarea.disabled || textarea.value.length === 0) {
+        textarea.style.height = `${Math.min(stageHeight, minHeight)}px`;
+        textarea.classList.remove("has-overflow");
+        return;
+      }
+
+      textarea.style.height = "0px";
+      const rawScrollHeight = textarea.scrollHeight;
+      const needsScroll = rawScrollHeight > stageHeight;
+      const targetHeight = needsScroll
+        ? stageHeight
+        : Math.min(stageHeight, Math.max(minHeight, rawScrollHeight + 2));
       textarea.style.height = `${targetHeight}px`;
+      textarea.style.overflowY = needsScroll ? "auto" : "hidden";
+      textarea.classList.toggle("has-overflow", needsScroll);
     },
     [],
   );
 
+  const hasAnyCues = Boolean(cuesList && cuesList.length > 0);
+  const hasActiveCue = Boolean(activeCue);
+
   useLayoutEffect(() => {
     resizeTextarea(origTextareaRef.current, origStageRef.current);
-  }, [origDraft, sourceFontSize, activeCue?.id, resizeTextarea]);
+  }, [origDraft, sourceFontSize, activeCue?.id, hasActiveCue, hasAnyCues, resizeTextarea]);
 
   useLayoutEffect(() => {
     resizeTextarea(prevTextareaRef.current, prevStageRef.current);
-  }, [prevDraft, translatedFontSize, activeCue?.id, resizeTextarea]);
+  }, [prevDraft, translatedFontSize, activeCue?.id, hasActiveCue, hasAnyCues, resizeTextarea]);
 
   useEffect(() => {
     const stages = [origStageRef.current, prevStageRef.current].filter(

@@ -1,6 +1,7 @@
 pub mod commands;
 pub mod diagnostics;
 pub mod hardware;
+pub mod media_server;
 pub mod models;
 pub mod pipeline;
 pub mod setup_manager;
@@ -34,6 +35,7 @@ pub fn run() {
             Ok(())
         })
         .manage(PipelineState::default())
+        .manage(media_server::MediaServerState::default())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
@@ -67,6 +69,7 @@ pub fn run() {
             commands::convert_cues_script,
             commands::export_subtitles,
             commands::read_audio_playback_bytes,
+            commands::prepare_audio_playback_url,
             commands::prepare_audio_waveform,
             commands::probe_media_file,
             commands::cancel_media_probe,

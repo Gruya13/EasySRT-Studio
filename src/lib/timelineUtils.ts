@@ -100,19 +100,133 @@ export function findCueForTime(
   ms: number,
   allowNearestPreceding: boolean,
 ): SubtitleCue | null {
-  if (cueList.length === 0) return null;
-  const activeHalfOpen = cueList.find((c) => ms >= c.startMs && ms < c.endMs);
-  if (activeHalfOpen) return activeHalfOpen;
-  const exact = cueList.find((c) => ms >= c.startMs && ms <= c.endMs);
-  if (exact) return exact;
-  if (!allowNearestPreceding) return null;
-  let best: SubtitleCue | null = null;
-  for (const cue of cueList) {
-    if (cue.startMs <= ms && (!best || cue.startMs >= best.startMs)) {
-      best = cue;
+  const n = cueList.length;
+  if (n === 0) return null;
+
+  // Binary search for last index whose startMs <= ms in sorted cueList
+  let lo = 0;
+  let hi = n - 1;
+  let upperIdx = -1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    if (cueList[mid].startMs <= ms) {
+      upperIdx = mid;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
     }
   }
-  return best ?? cueList[0];
+
+  if (upperIdx < 0) {
+    return allowNearestPreceding ? cueList[0] : null;
+  }
+
+  // Scan backward across any overlapping cues whose startMs <= ms to preserve exact match priority
+  let halfOpenMatch: SubtitleCue | null = null;
+  let closedMatch: SubtitleCue | null = null;
+  const scanStart = Math.max(0, upperIdx - 12);
+  for (let i = upperIdx; i >= scanStart; i -= 1) {
+    const cue = cueList[i];
+    if (ms >= cue.startMs && ms < cue.endMs) {
+      halfOpenMatch = cue;
+    } else if (ms >= cue.startMs && ms <= cue.endMs) {
+      closedMatch = cue;
+    }
+  }
+
+  if (halfOpenMatch) return halfOpenMatch;
+  if (closedMatch) return closedMatch;
+  return allowNearestPreceding ? cueList[upperIdx] : null;
+}
+
+export const DENSE_TIMELINE_DOM_CLIP_LIMIT = 180;
+
+export function computeVisibleTimeWindow(input: {
+  scrollLeft: number;
+  viewportWidthPx: number;
+  contentWidthPx: number;
+  totalMs: number;
+  overscanRatio?: number;
+  quantizeRatio?: number;
+}): { startMs: number; endMs: number } {
+  const {
+    scrollLeft,
+    viewportWidthPx,
+    contentWidthPx,
+    totalMs,
+    overscanRatio = 0.5,
+    quantizeRatio = 0.25,
+  } = input;
+
+  if (totalMs <= 0 || contentWidthPx <= 0 || viewportWidthPx <= 0) {
+    return { startMs: 0, endMs: Math.max(0, totalMs) };
+  }
+
+  const quantizeStepPx = Math.max(1, Math.round(viewportWidthPx * quantizeRatio));
+  const quantizedLeftPx =
+    Math.floor(Math.max(0, scrollLeft) / quantizeStepPx) * quantizeStepPx;
+  const overscanPx = viewportWidthPx * overscanRatio;
+
+  const leftPx = Math.max(0, quantizedLeftPx - overscanPx);
+  const rightPx = Math.min(
+    contentWidthPx,
+    quantizedLeftPx + quantizeStepPx + viewportWidthPx + overscanPx,
+  );
+
+  const startMs = Math.max(0, Math.floor((leftPx / contentWidthPx) * totalMs));
+  const endMs = Math.min(
+    totalMs,
+    Math.max(startMs, Math.ceil((rightPx / contentWidthPx) * totalMs)),
+  );
+  return { startMs, endMs };
+}
+
+export function getVisibleCueRange(
+  cueList: SubtitleCue[],
+  windowStartMs: number,
+  windowEndMs: number,
+): { startIndex: number; endIndex: number } {
+  const n = cueList.length;
+  if (n === 0 || windowEndMs < windowStartMs) {
+    return { startIndex: 0, endIndex: 0 };
+  }
+
+  // Binary search for first index where cue.endMs >= windowStartMs (assuming monotonic cues)
+  let lo = 0;
+  let hi = n - 1;
+  let first = n;
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    if (cueList[mid].endMs >= windowStartMs) {
+      first = mid;
+      hi = mid - 1;
+    } else {
+      lo = mid + 1;
+    }
+  }
+
+  // Safety scan back in case an earlier cue overlaps windowStartMs cleanly
+  let stepsBack = 0;
+  while (first > 0 && stepsBack < 8 && cueList[first - 1].endMs >= windowStartMs) {
+    first -= 1;
+    stepsBack += 1;
+  }
+
+  // Binary search for first index where cue.startMs > windowEndMs
+  lo = first;
+  hi = n - 1;
+  let end = n;
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    if (cueList[mid].startMs > windowEndMs) {
+      end = mid;
+      hi = mid - 1;
+    } else {
+      lo = mid + 1;
+    }
+  }
+
+  return { startIndex: first, endIndex: Math.max(first, end) };
 }
 
 /**
@@ -450,4 +564,32 @@ export function inferAudioMimeType(
     default:
       return "audio/mpeg";
   }
+}
+
+export const MAX_WEBAUDIO_DECODE_DURATION_MS = 15 * 60 * 1000;
+export const MAX_WEBAUDIO_DECODE_BYTES = 24 * 1024 * 1024;
+
+/**
+ * Returns true only when eager full-file `AudioContext.decodeAudioData()` stays within
+ * safe memory and startup latency bounds; longer or larger files stream directly from
+ * their `blob:` URL via `<audio>` to avoid multi-gigabyte Float32 PCM spikes.
+ */
+export function shouldDecodeIntoWebAudio(input: {
+  durationMs: number;
+  byteLength: number;
+}): boolean {
+  if (
+    !Number.isFinite(input.byteLength) ||
+    input.byteLength <= 0 ||
+    input.byteLength > MAX_WEBAUDIO_DECODE_BYTES
+  ) {
+    return false;
+  }
+  if (
+    Number.isFinite(input.durationMs) &&
+    input.durationMs > MAX_WEBAUDIO_DECODE_DURATION_MS
+  ) {
+    return false;
+  }
+  return true;
 }
