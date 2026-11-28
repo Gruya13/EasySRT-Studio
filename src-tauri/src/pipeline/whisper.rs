@@ -116,6 +116,7 @@ pub fn validate_whisper_lang(lang: &str) -> Result<&str> {
 }
 
 const MAX_WHISPER_PROMPT_CHARS: usize = 400;
+const MAX_WHISPER_TOPIC_WITH_GLOSSARY_CHARS: usize = 160;
 
 fn sanitize_whisper_prompt(raw: &str) -> Option<String> {
     let cleaned: String = raw
@@ -142,16 +143,25 @@ fn sanitize_whisper_prompt(raw: &str) -> Option<String> {
     }
 }
 
-/// Formats the user's glossary terms into a concise `--prompt` string for Whisper.
-pub fn build_whisper_prompt(glossary: &BTreeMap<String, String>) -> Option<String> {
-    if glossary.is_empty() {
-        return None;
-    }
-
+fn collect_sanitized_glossary_terms(glossary: &BTreeMap<String, String>) -> Vec<String> {
     let mut terms = Vec::new();
     for (k, v) in glossary {
-        let kt = k.trim();
-        let vt = v.trim();
+        let clean_k: String = k
+            .chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect::<String>()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let clean_v: String = v
+            .chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect::<String>()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let kt = clean_k.trim();
+        let vt = clean_v.trim();
         if !kt.is_empty() && !terms.iter().any(|t: &String| t.eq_ignore_ascii_case(kt)) {
             terms.push(kt.to_string());
         }
@@ -159,7 +169,63 @@ pub fn build_whisper_prompt(glossary: &BTreeMap<String, String>) -> Option<Strin
             terms.push(vt.to_string());
         }
     }
+    terms
+}
 
+fn cap_at_word_boundary(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    let mut end_byte = 0usize;
+    let mut last_space_byte = None;
+    for (count, (idx, ch)) in text.char_indices().enumerate() {
+        if count >= max_chars {
+            break;
+        }
+        let next = idx + ch.len_utf8();
+        end_byte = next;
+        if ch.is_whitespace() {
+            last_space_byte = Some(idx);
+        }
+    }
+    let slice = match last_space_byte {
+        Some(sp) if sp > 0 => &text[..sp],
+        _ => &text[..end_byte],
+    };
+    slice.trim_end_matches(['.', ',', ';', ':', '-', ' ']).to_string()
+}
+
+fn format_bounded_glossary_section(terms: &[String], max_chars: usize) -> Option<String> {
+    if terms.is_empty() || max_chars <= "Glossary: .".len() {
+        return None;
+    }
+    let prefix = "Glossary: ";
+    let mut out = String::from(prefix);
+    let mut added = 0usize;
+    for term in terms {
+        let sep = if added == 0 { "" } else { ", " };
+        let needed = out.chars().count() + sep.len() + term.chars().count() + 1; // +1 for '.'
+        if needed > max_chars {
+            break;
+        }
+        out.push_str(sep);
+        out.push_str(term);
+        added += 1;
+    }
+    if added == 0 {
+        let first = cap_at_word_boundary(&terms[0], max_chars.saturating_sub(prefix.len() + 1));
+        if first.is_empty() {
+            return None;
+        }
+        out.push_str(&first);
+    }
+    out.push('.');
+    Some(out)
+}
+
+/// Formats the user's glossary terms into a concise `--prompt` string for Whisper.
+pub fn build_whisper_prompt(glossary: &BTreeMap<String, String>) -> Option<String> {
+    let terms = collect_sanitized_glossary_terms(glossary);
     if terms.is_empty() {
         None
     } else {
@@ -182,7 +248,8 @@ pub fn build_whisper_prompt_for_lang_with_topic(
             .collect();
         let collapsed = no_ctrl.split_whitespace().collect::<Vec<_>>().join(" ");
         let trimmed = collapsed
-            .trim_start_matches(|c: char| c == '-' || c.is_whitespace())
+            .trim_start_matches(|c: char| !c.is_alphanumeric())
+            .trim_end_matches(['.', ' '])
             .trim();
         if trimmed.is_empty() {
             None
@@ -191,7 +258,7 @@ pub fn build_whisper_prompt_for_lang_with_topic(
         }
     });
 
-    let base_glossary = build_whisper_prompt(glossary);
+    let glossary_terms = collect_sanitized_glossary_terms(glossary);
 
     let primary = lang
         .trim()
@@ -212,13 +279,23 @@ pub fn build_whisper_prompt_for_lang_with_topic(
         _ => None,
     };
 
-    match (clean_topic, base_glossary, primer) {
-        (Some(topic), Some(g), _) => sanitize_whisper_prompt(&format!("Topic: {topic}. {g}")),
-        (Some(topic), None, Some(p)) => sanitize_whisper_prompt(&format!("Topic: {topic}. {p}")),
-        (Some(topic), None, None) => sanitize_whisper_prompt(&format!("Topic: {topic}.")),
-        (None, Some(g), _) => Some(g),
-        (None, None, Some(p)) => sanitize_whisper_prompt(p),
-        (None, None, None) => None,
+    match (clean_topic, glossary_terms.is_empty(), primer) {
+        (Some(topic), false, _) => {
+            let bounded_topic = cap_at_word_boundary(&topic, MAX_WHISPER_TOPIC_WITH_GLOSSARY_CHARS);
+            let topic_prefix = format!("Topic: {bounded_topic}. ");
+            let remaining = MAX_WHISPER_PROMPT_CHARS.saturating_sub(topic_prefix.chars().count());
+            if let Some(glossary_part) = format_bounded_glossary_section(&glossary_terms, remaining)
+            {
+                sanitize_whisper_prompt(&format!("{topic_prefix}{glossary_part}"))
+            } else {
+                sanitize_whisper_prompt(&format!("Topic: {bounded_topic}."))
+            }
+        }
+        (Some(topic), true, Some(p)) => sanitize_whisper_prompt(&format!("Topic: {topic}. {p}")),
+        (Some(topic), true, None) => sanitize_whisper_prompt(&format!("Topic: {topic}.")),
+        (None, false, _) => build_whisper_prompt(glossary),
+        (None, true, Some(p)) => sanitize_whisper_prompt(p),
+        (None, true, None) => None,
     }
 }
 
@@ -2653,6 +2730,20 @@ mod tests {
         assert!(!sanitized.starts_with('-'));
         assert!(!sanitized.contains('\n') && !sanitized.contains('\r'));
         assert!(sanitized.chars().count() <= MAX_WHISPER_PROMPT_CHARS);
+
+        // Long topic + shared glossary terms: topic is bounded so glossary proper nouns still fit cleanly
+        let long_topic = "Extended multi-speaker podcast panel covering regional sports analytics, coaching strategy, travel schedules, and media relations across the whole season";
+        let mut shared_glossary = BTreeMap::new();
+        shared_glossary.insert("Gudurić".to_string(), "Gudurić".to_string());
+        shared_glossary.insert("Efes".to_string(), "Efes".to_string());
+        let combined =
+            build_whisper_prompt_for_lang_with_topic("sr", &shared_glossary, Some(long_topic))
+                .unwrap();
+        assert!(combined.starts_with("Topic: "));
+        assert!(combined.contains("Glossary:"));
+        assert!(combined.contains("Gudurić"));
+        assert!(combined.contains("Efes"));
+        assert!(combined.chars().count() <= MAX_WHISPER_PROMPT_CHARS);
     }
 
     #[tokio::test]

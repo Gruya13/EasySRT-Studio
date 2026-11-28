@@ -854,88 +854,75 @@ fn build_serbian_style_guidelines(
 ) -> String {
     let address_rule = match address_form {
         AddressForm::PoliteVi => {
-            "ADDRESS REGISTER (Explicit polite 'Vi'): Consistently use polite 'Vi' address \
-             ('rekli ste', 'šta mislite', 'morate da vodite računa', 'treba Vam') across \
-             `context_before`, `translate_cues`, and `context_after`, and keep one consistent \
-             rendering for generic English 'you' without mixing 'ti' and 'Vi' toward the same addressee."
+            "ADDRESS REGISTER (Explicit polite 'Vi'): Use polite 'Vi' ('rekli ste', 'šta mislite', \
+             'morate da vodite računa', 'treba Vam') across `context_before`, `translate_cues`, and \
+             `context_after`; never mix 'ti' and 'Vi' for generic 'you'."
         }
         AddressForm::InformalTi => {
-            "ADDRESS REGISTER (Explicit informal 'ti'): Consistently use direct conversational 'ti' \
-             address ('rekao si', 'šta misliš', 'moraš da paziš', 'treba ti') across \
-             `context_before`, `translate_cues`, and `context_after`, and keep generic 'you' \
-             consistent within each speaker's turn without slipping into 'Vi'."
+            "ADDRESS REGISTER (Explicit informal 'ti'): Use direct 'ti' ('rekao si', 'šta misliš', \
+             'moraš da paziš', 'treba ti') across `context_before`, `translate_cues`, and \
+             `context_after`; never slip into 'Vi'."
         }
         AddressForm::Auto => {
-            "ADDRESS REGISTER (Context-aware 'Vi' vs 'ti'): Choose polite 'Vi' ('rekli ste', \
-             'šta mislite', 'morate da vodite računa') for interviews, TV/press conferences, Q&As, \
-             lectures, and public/professional speakers; choose informal 'ti' ('rekao si', \
-             'šta misliš') ONLY for casual peer dialogue, friends, or family. For generic English \
-             'you', maintain ONE consistent form (either 'Vi', 'ti', or impersonal 'čovek'/reflexive 'se') \
-             across `context_before`, `translate_cues`, and `context_after` — never mix 'ti' and 'Vi'."
+            "ADDRESS REGISTER (Context-aware 'Vi' vs 'ti'): Use polite 'Vi' ('rekli ste', 'šta mislite') \
+             for interviews, press Q&As, lectures, and public figures; use 'ti' ('rekao si', 'šta misliš') \
+             ONLY for casual peer dialogue or friends. Keep generic 'you' uniform ('Vi', 'ti', or \
+             impersonal 'čovek'/'se') across `context_before`, `translate_cues`, and `context_after`."
         }
     };
 
     let register_rule = if formal_style {
         "STYLE TONE (Formal broadcast/documentary Serbian — standardni književni stil): \
-         Use polished standard Ekavian broadcast/documentary Serbian ('smatrati', 'oceniti', \
-         'neophodno je', 'izuzetno', 'nesumnjivo', 'u redu') with clean infinitive complements or \
-         standard clauses ('moramo voditi računa', 'potrebno je sagledati'), avoiding casual slang \
-         and colloquialisms ('baš', 'skroz', 'fali', 'okej', 'važi', 'brate') while staying clear \
-         and idiomatic (u duhu srpskog jezika) rather than stiff bureaucratese.\n\
-         - DOMAIN-NEUTRAL CONTRAST EXAMPLES:\n\
-           * [TV interview] \"What did you change before the release?\" -> \"Šta ste izmenili pre objave?\"\n\
-           * [Documentary narration] \"You have to protect the archive.\" -> \"Neophodno je zaštititi arhivu.\"\n\
-           * [Broadcast confirmation] \"Understood, we will check that.\" -> \"Razumem, proverićemo to.\""
+         Polished Ekavian ('smatrati', 'oceniti', 'neophodno je', 'izuzetno') with standard clauses \
+         ('moramo voditi računa'), avoiding slang ('baš', 'skroz', 'fali', 'okej', 'važi', 'brate') \
+         while staying idiomatic (u duhu srpskog jezika).\n\
+         - EXAMPLES: [Interview] \"What did you change before the release?\" -> \"Šta ste izmenili pre objave?\" | \
+         [Doc] \"You have to protect the archive.\" -> \"Neophodno je zaštititi arhivu.\" | \
+         [Confirm] \"Understood, we will check that.\" -> \"Razumem, proverićemo to.\""
     } else {
         "STYLE TONE (Natural contemporary spoken Serbian — prirodan govorni srpski): \
-         Use living everyday Ekavian Serbian syntax, preferring natural spoken 'da' + present \
-         constructions ('moramo da naučimo', 'treba da pazimo', 'možemo da proverimo') over \
-         bookish infinitives, and natural everyday phrasing over stiff newspaper wording ('adekvatno', \
-         'realizovati', 'konstatovati'). This natural tone works seamlessly with EITHER polite 'Vi' \
-         for interviews (\"Šta mislite da je razlog?\", \"Morate da pazite na rokove.\") OR 'ti' for \
-         peers (\"Šta misliš zašto se desilo?\"), keeping it authentic without forced caricature slang.\n\
-         - DOMAIN-NEUTRAL CONTRAST EXAMPLES:\n\
-           * [TV interview, polite Vi] \"How do you handle the pressure?\" -> \"Kako se nosite sa pritiskom?\"\n\
-           * [Peer podcast, informal ti] \"You really need to hear this part.\" -> \"Stvarno moraš da čuješ ovaj deo.\"\n\
-           * [Casual confirmation] \"That works, let's move on.\" -> \"Važi, idemo dalje.\""
+         Living Ekavian syntax preferring 'da' + present ('moramo da naučimo', 'treba da pazimo') over \
+         bookish infinitives and stiff wording ('adekvatno', 'realizovati', 'konstatovati'), pairing \
+         cleanly with polite 'Vi' for interviews or 'ti' for peers.\n\
+         - EXAMPLES: [Interview, Vi] \"How do you handle the pressure?\" -> \"Kako se nosite sa pritiskom?\" | \
+         [Podcast, ti] \"You really need to hear this part.\" -> \"Stvarno moraš da čuješ ovaj deo.\" | \
+         [Confirm] \"That works, let's move on.\" -> \"Važi, idemo dalje.\""
     };
 
     let idioms_rule = if remove_fillers {
-        "NATURAL IDIOMS: Translate communicative intent rather than literal English wording \
-         ('at the end of the day' -> 'na kraju krajeva', 'it makes sense' -> 'ima smisla'). \
-         Do NOT translate empty spoken fillers like 'you know' or 'kind of' when they carry zero \
-         semantic meaning — omit them cleanly."
+        "NATURAL IDIOMS: Translate intent rather than literal words ('at the end of the day' -> \
+         'na kraju krajeva', 'it makes sense' -> 'ima smisla'); omit empty spoken fillers."
     } else {
-        "NATURAL IDIOMS & DISCOURSE MARKERS: Translate conversational expressions authentically \
-         ('you know' -> 'znaš' / 'znate', 'kind of' -> 'nekako' / 'donekle', \
-         'at the end of the day' -> 'na kraju krajeva', 'it makes sense' -> 'ima smisla')."
+        "NATURAL IDIOMS & DISCOURSE MARKERS: Translate expressions authentically ('you know' -> \
+         'znaš'/'znate', 'kind of' -> 'nekako'/'donekle', 'at the end of the day' -> \
+         'na kraju krajeva', 'it makes sense' -> 'ima smisla')."
     };
 
     format!(
         "SERBIAN LINGUISTIC & STYLISTIC RULES (u duhu srpskog jezika):\n\
-         - STRICT EKAVIAN SERBIAN: Always use standard Serbian Ekavian vocabulary \
-         ('mleko', 'devojka', 'vreme', 'gde', 'lepo', 'hiljada', 'muzika', 'nedelja', 'uslov', 'voz', 'hleb') — \
-         NEVER Ijekavian or Croatian lexical forms ('mlijeko', 'vrijeme', 'tko', 'krajolik', \
-         'tisuća', 'glazba', 'tjedan', 'uvjet', 'vlak', 'kruh'). Use accurate Serbian grammar and cases; \
-         never invent non-existent words.\n\
-         - ANTI-CALQUE & PRAGMATIC MEANING: Translate speaker intent rather than first-match dictionary \
-         equivalents or English sentence frames: avoid literal 'osećam da' for cognitive \"I feel like...\" \
-         (use 'mislim da', 'imam utisak da', 'čini mi se da'); avoid combative 'izazvao nas je' for leadership \
-         \"challenged us to do better\" (use 'pozvao nas je na odgovornost', 'tražio je od nas'); tighten stacked \
-         adverbs ('verovatno jednostavno' -> 'prosto' / 'verovatno samo'), redundant verb-noun pairs \
-         ('iskoristiti X u svoju korist' -> 'iskoristiti podršku/prednost X'), and verbose 'još uvek' when \
-         concise 'još' preserves meaning.\n\
-         - ACTIVE & REFLEXIVE VOICE: Prefer active or reflexive ('se') constructions over unnatural \
-         English-style 'od strane' passives ('it was decided by the committee' -> 'odbor je odlučio' / 'odlučeno je').\n\
-         - NO REDUNDANT POSSESSIVES: Omit unnecessary English possessives ('moj', 'tvoj', 'njegov', 'njen') \
-         on body parts, family, and personal items ('stavio je ruke u džepove'), using reflexive 'svoj' when referring \
-         back to the subject.\n\
-         - STRICT ENCLITIC PLACEMENT: Place Serbian enclitics ('je', 'sam', 'si', 'smo', 'ste', 'su', \
-         'bih', 'bi', 'se', 'mi', 'ti', 'mu', 'joj', 'ga', 'ih') in the natural second syntactic slot of the clause — \
-         never strand them awkwardly after pauses or cue boundaries.\n\
-         - SERBIAN PUNCTUATION HYGIENE: Under Serbian Pravopis, NEVER copy English commas after sentence-initial \
-         conjunctions ('I,', 'A,', 'Ali,', 'Pa,', 'Tako da,' -> write 'I mislim...', 'Tako da je...', 'Ali to...') \
-         unless bounding a genuine parenthetical insertion with a closing comma ('I, naravno, pobedili smo.').\n\
+         - STRICT EKAVIAN: Standard Ekavian ('mleko', 'vreme', 'gde', 'lepo', 'hiljada', 'muzika', \
+         'nedelja', 'uslov', 'voz', 'hleb') — NEVER Ijekavian/Croatian ('mlijeko', 'vrijeme', 'tko', \
+         'krajolik', 'tisuća', 'glazba', 'tjedan', 'uvjet', 'vlak', 'kruh'); never invent words.\n\
+         - ANTI-CALQUE & PRAGMATIC MEANING: Translate speaker intent, not literal frames: 'I feel like' -> \
+         'mislim da'/'čini mi se da' (not 'osećam da'); 'off the top of my head' -> 'iz glave'/'napamet' \
+         (not 's vrha glave'); watch false friends ('rezervacija' booking vs 'rezervat' reserve); \
+         non-combative 'challenged us' -> 'pozvao nas je na odgovornost' (not 'izazvao nas je'); \
+         tighten stacked adverbs ('verovatno jednostavno' -> 'prosto'), 'iskoristiti X u svoju korist' -> \
+         'iskoristiti podršku X', and verbose 'još uvek' -> 'još'.\n\
+         - SERBIAN VERB TRANSITIVITY & CASE GOVERNMENT: Respect transitivity ('lopta kruži', NEVER \
+         'kružiti loptu') and case ('impresionirati nekoga [acc.]', NEVER dative 'nekome').\n\
+         - VOCATIVES, POSSESSIVES & TRANSLITERATION: Keep foreign masculine names in -k/-g/-h \
+         unpalatalized in vocative ('Derek', 'Mark', 'Erik', NEVER 'Dereče'); capitalize proper-noun \
+         possessives in -ov/-ev/-in ('Partizanovi navijači', 'Beogradovi', 'Markov'); keep foreign \
+         name spelling uniform across `context_before`, `translate_cues`, `context_after`.\n\
+         - ACTIVE/REFLEXIVE & POSSESSIVES: Prefer active/'se' over 'od strane' passives ('odbor je odlučio'); \
+         drop redundant 'moj'/'tvoj'/'njegov'/'njen' on body parts/family, using reflexive 'svoj'.\n\
+         - STRICT ENCLITIC PLACEMENT: Keep enclitics ('je', 'sam', 'si', 'smo', 'ste', 'su', 'bih', 'bi', \
+         'se', 'mi', 'ti', 'mu', 'joj', 'ga', 'ih') in the clause's second syntactic slot.\n\
+         - SERBIAN PUNCTUATION HYGIENE & QUOTATION MARKS: Under Pravopis, NEVER put commas after \
+         initial conjunctions ('I,', 'A,', 'Ali,', 'Pa,', 'Tako da,' -> 'I mislim...', 'Tako da je...') \
+         unless bounding a parenthetical ('I, naravno, pobedili smo.'). Enclose direct speech or \
+         inner thoughts in consistent editorial/Serbian quotation marks („…“ / ‚…‘).\n\
          - {idioms_rule}\n\
          - {address_rule}\n\
          - {register_rule}"
@@ -946,18 +933,18 @@ fn build_filler_guidelines(serbian_examples: bool, remove_fillers: bool) -> &'st
     if remove_fillers {
         if serbian_examples {
             "SPOKEN FILLER & DISFLUENCY REMOVAL:\n\
-             - Omit pure conversational fillers, vocal hesitations, false starts, and stutters \
-             ('znači', 'ovaj', 'onaj', 'kako se zove', 'mislim', 'you know', 'like', 'I mean', 'sort of', 'basically', 'um', 'uh') \
-             whenever they carry zero semantic meaning in context.\n\
-             - STRICTLY PRESERVE lexical/semantic uses of these words (e.g., \"Ovaj čovek\", \"Šta to znači?\", \"Mislim da grešiš\", \"I like it\", \"What do you mean?\").\n\
-             - If a short cue consists exclusively of spoken fillers (e.g., \"Like,\", \"You know,\", \"Um,\", \"Znači,\", \"Ovaj,\") with no remaining semantic meaning, keep its cue ID key in the JSON and output \"[EMPTY]\" (or \"\") — NEVER translate an isolated filler literally (e.g., do NOT output \"Kao,\" or \"Znate,\")."
+             - Omit empty fillers/stutters ('znači', 'ovaj', 'onaj', 'kako se zove', 'mislim', \
+             'you know', 'like', 'I mean', 'sort of', 'basically', 'um', 'uh'). Collapse double-affirmative \
+             stutters ('tako da da' -> 'tako da'/'da') and chained filler padding ('znate', 'rekao bih', \
+             'prosto', 'nekako', 'i slično') when semantically empty.\n\
+             - PRESERVE lexical uses (\"Ovaj čovek\", \"Šta to znači?\", \"Mislim da grešiš\", \"I like it\").\n\
+             - Output \"[EMPTY]\" (or \"\") for pure filler-only cues — NEVER translate an isolated filler literally."
         } else {
             "SPOKEN FILLER & DISFLUENCY REMOVAL:\n\
-             - Omit pure conversational fillers, vocal hesitations, false starts, and stutters \
-             ('you know', 'like', 'I mean', 'sort of', 'basically', 'um', 'uh') \
-             whenever they carry zero semantic meaning in context.\n\
-             - STRICTLY PRESERVE lexical/semantic uses of these words (e.g., \"I like it\", \"What do you mean?\").\n\
-             - If a short cue consists exclusively of spoken fillers (e.g., \"Like,\", \"You know,\", \"Um,\") with no remaining semantic meaning, keep its cue ID key in the JSON and output \"[EMPTY]\" (or \"\") — NEVER translate an isolated filler literally."
+             - Omit empty fillers/stutters ('you know', 'like', 'I mean', 'sort of', 'basically', 'um', 'uh'), \
+             stuttered double affirmatives, and chained conversational padding when semantically empty.\n\
+             - PRESERVE lexical uses (\"I like it\", \"What do you mean?\").\n\
+             - Output \"[EMPTY]\" (or \"\") for pure filler-only cues — NEVER translate an isolated filler literally."
         }
     } else {
         "DISCOURSE MARKER PRESERVATION:\n\
@@ -1077,7 +1064,9 @@ pub fn build_system_prompt_with_options(
         if let Some(clean_topic) = opts.topic_context.and_then(sanitize_topic_context) {
             prompt.push_str(&format!(
                 "\n\nAUDIO TOPIC & DOMAIN CONTEXT: {clean_topic}\n\
-                 Use this domain context to disambiguate technical, specialized, or proper-noun terminology accurately across batches."
+                 Use this domain context to disambiguate technical, specialized, or proper-noun terminology \
+                 and to choose domain-native Serbian terminology, idioms, and conversational register \
+                 consistently across batches."
             ));
         }
     }
@@ -1141,7 +1130,12 @@ fn ends_with_boundary_punct(token: &str) -> bool {
 }
 
 fn is_abbreviation_or_ordinal(token: &str) -> bool {
-    let trimmed = token.trim_matches(|c: char| matches!(c, '"' | '\'' | '”' | '’' | '(' | ')' | '[' | ']'));
+    let trimmed = token.trim_matches(|c: char| {
+        matches!(
+            c,
+            '"' | '\'' | '”' | '“' | '’' | '‘' | '»' | '(' | ')' | '[' | ']'
+        )
+    });
     let Some(stem) = trimmed.strip_suffix('.') else {
         return false;
     };
@@ -1149,6 +1143,9 @@ fn is_abbreviation_or_ordinal(token: &str) -> bool {
         return false;
     }
     if stem.chars().all(|c| c.is_ascii_digit()) {
+        return true;
+    }
+    if stem.contains('.') && stem.chars().any(|c| c.is_alphabetic()) {
         return true;
     }
     let lower = sr_script::to_latin(stem).to_lowercase();
@@ -1172,6 +1169,9 @@ fn is_abbreviation_or_ordinal(token: &str) -> bool {
             | "npr"
             | "itd"
             | "sl"
+            | "god"
+            | "sv"
+            | "čl"
             | "e.g"
             | "i.e"
     )
@@ -1185,6 +1185,155 @@ fn starts_with_dialogue_dash(text: &str) -> bool {
         || trimmed == "-"
         || trimmed == "–"
         || trimmed == "—"
+}
+
+fn is_dangling_trailing_word(word: &str) -> bool {
+    if ends_with_boundary_punct(word) {
+        return false;
+    }
+    let trimmed = word.trim_matches(|c: char| !c.is_alphanumeric());
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.chars().count() == 1 && !trimmed.chars().any(|c| c.is_lowercase()) {
+        return false;
+    }
+    let lower = sr_script::to_latin(trimmed).to_lowercase();
+    matches!(
+        lower.as_str(),
+        "o" | "u"
+            | "na"
+            | "sa"
+            | "s"
+            | "da"
+            | "i"
+            | "a"
+            | "ali"
+            | "nego"
+            | "kao"
+            | "jer"
+            | "za"
+            | "od"
+            | "do"
+            | "iz"
+            | "po"
+            | "pri"
+            | "ka"
+            | "k"
+            | "kroz"
+            | "ili"
+            | "pa"
+            | "te"
+            | "već"
+            | "vec"
+            | "koji"
+            | "koja"
+            | "koje"
+            | "čiji"
+            | "ciji"
+            | "čija"
+            | "cija"
+            | "čije"
+            | "cije"
+    )
+}
+
+fn ends_with_unambiguous_sentence_terminal(text: &str) -> bool {
+    let trimmed = text
+        .trim_end()
+        .trim_end_matches(['"', '\'', '”', '“', '’', '‘', '»', ')', ']']);
+    if trimmed.is_empty() || trimmed.ends_with("..") || trimmed.ends_with('…') {
+        return false;
+    }
+    if trimmed.ends_with('!') || trimmed.ends_with('?') {
+        return true;
+    }
+    if trimmed.ends_with('.') {
+        let last_token = text.split_whitespace().last().unwrap_or("");
+        return !is_abbreviation_or_ordinal(last_token);
+    }
+    false
+}
+
+fn capitalize_first_cue_letter(text: &str) -> Option<String> {
+    let mut byte_idx = 0usize;
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    let mut pos = 0usize;
+
+    while pos < chars.len() {
+        let (idx, ch) = chars[pos];
+        if ch.is_whitespace()
+            || matches!(ch, '"' | '\'' | '„' | '“' | '”' | '‚' | '‘' | '’' | '«')
+        {
+            pos += 1;
+            continue;
+        }
+        if matches!(ch, '-' | '–' | '—') {
+            let next_is_space_or_alpha = chars
+                .get(pos + 1)
+                .is_some_and(|&(_, n)| n.is_whitespace() || n.is_alphabetic());
+            if next_is_space_or_alpha {
+                pos += 1;
+                continue;
+            }
+        }
+        if ch.is_alphabetic() && ch.is_lowercase() {
+            byte_idx = idx;
+            let upper: String = ch.to_uppercase().collect();
+            let mut out = String::with_capacity(text.len() + upper.len());
+            out.push_str(&text[..byte_idx]);
+            out.push_str(&upper);
+            out.push_str(&text[byte_idx + ch.len_utf8()..]);
+            return Some(out);
+        }
+        return None;
+    }
+
+    let _ = byte_idx;
+    None
+}
+
+/// Inspects adjacent cues `k` and `k + 1`: when cue `k` ends with unambiguous sentence-terminal
+/// punctuation (`.`, `!`, `?` — excluding ellipses `...`/`…`, abbreviations such as `npr.`/`itd.`/`dr.`,
+/// and ordinal numbers like `1.`) and cue `k + 1` begins with a lowercase letter (respecting optional
+/// leading `"- "` or opening quotes), capitalizes the first alphabetic letter of cue `k + 1`.
+pub fn fix_cross_cue_sentence_capitalization(cues: &mut [SubtitleCue]) -> bool {
+    if cues.len() < 2 {
+        return false;
+    }
+
+    let mut changed = false;
+    for k in 0..(cues.len() - 1) {
+        let use_translated_k = !cues[k].translated_text.trim().is_empty();
+        let use_translated_next = !cues[k + 1].translated_text.trim().is_empty();
+        if use_translated_k != use_translated_next {
+            continue;
+        }
+
+        let (text_k, text_next) = if use_translated_k {
+            (
+                cues[k].translated_text.as_str(),
+                cues[k + 1].translated_text.as_str(),
+            )
+        } else {
+            (cues[k].source_text.as_str(), cues[k + 1].source_text.as_str())
+        };
+
+        if !ends_with_unambiguous_sentence_terminal(text_k) {
+            continue;
+        }
+
+        if let Some(updated) = capitalize_first_cue_letter(text_next) {
+            if use_translated_k {
+                cues[k + 1].translated_text = updated;
+            } else {
+                cues[k + 1].source_text = updated;
+            }
+            changed = true;
+        }
+    }
+
+    changed
 }
 
 fn shift_trailing_orphan_starters_inner(cues: &mut [SubtitleCue], rules: &SegmentRules) -> bool {
@@ -1229,11 +1378,20 @@ fn shift_trailing_orphan_starters_inner(cues: &mut [SubtitleCue], rules: &Segmen
         if words_k.len() < 2 || words_next.is_empty() {
             continue;
         }
+        if !words_k[..words_k.len() - 1]
+            .iter()
+            .any(|w| w.chars().any(|c| c.is_alphanumeric()))
+        {
+            continue;
+        }
 
         let penultimate = words_k[words_k.len() - 2];
         let last_word = words_k[words_k.len() - 1];
 
-        if !ends_with_boundary_punct(penultimate) || is_abbreviation_or_ordinal(penultimate) {
+        let post_punct_orphan =
+            ends_with_boundary_punct(penultimate) && !is_abbreviation_or_ordinal(penultimate);
+        let unpunctuated_dangling = is_dangling_trailing_word(last_word);
+        if !post_punct_orphan && !unpunctuated_dangling {
             continue;
         }
         if ends_with_boundary_punct(last_word) {
@@ -2223,6 +2381,15 @@ where
             }
         }
         if shift_trailing_orphan_starters_inner(&mut project.cues, &rules) {
+            for cue in &mut project.cues {
+                if !cue.translated_text.trim().is_empty() {
+                    cue.translated_variants
+                        .insert(active_style, cue.translated_text.clone());
+                }
+            }
+            post_pass_changed = true;
+        }
+        if fix_cross_cue_sentence_capitalization(&mut project.cues) {
             for cue in &mut project.cues {
                 if !cue.translated_text.trim().is_empty() {
                     cue.translated_variants
@@ -4536,6 +4703,130 @@ mod tests {
         assert_eq!(
             parsed.domain_glossary.get("rebounding").map(String::as_str),
             Some("kontrola skoka")
+        );
+    }
+
+    #[test]
+    fn shifts_dangling_unpunctuated_serbian_prepositions_and_conjunctions() {
+        let rules = SegmentRules::default();
+        let mk = |id: u32, start_ms: u64, end_ms: u64, text: &str| SubtitleCue {
+            id,
+            start_ms,
+            end_ms,
+            source_text: text.to_string(),
+            translated_text: text.to_string(),
+            translated_variants: BTreeMap::new(),
+            cps: 10.0,
+            warnings: vec![],
+        };
+
+        for (prefix, dangling, tail) in [
+            ("Ima mnogo predrasuda", "o", "ovom delu sveta."),
+            ("Čini mi se", "da", "smo spremni za sutra."),
+            ("Pa igraš", "sa", "najboljim timom u ligi."),
+            ("Bili smo u gradu", "i", "kupili smo karte."),
+            ("Ostali smo kod kuće", "jer", "je padala jaka kiša."),
+        ] {
+            let mut cues = vec![
+                mk(1, 0, 1500, &format!("{prefix} {dangling}")),
+                mk(2, 1650, 3500, tail),
+            ];
+            shift_trailing_orphan_starters(&mut cues, &rules);
+            assert_eq!(cues[0].translated_text, prefix);
+            assert_eq!(cues[1].translated_text, format!("{dangling} {tail}"));
+            assert!(cues[1].start_ms.saturating_sub(cues[0].end_ms) >= MIN_GAP_MS);
+        }
+
+        // Uppercase Roman numeral "I" after proper noun must NOT be treated as lowercase "i"
+        let mut roman = vec![
+            mk(1, 0, 1500, "Kralj Petar I"),
+            mk(2, 1650, 3200, "vladao je dugo."),
+        ];
+        shift_trailing_orphan_starters(&mut roman, &rules);
+        assert_eq!(roman[0].translated_text, "Kralj Petar I");
+        assert_eq!(roman[1].translated_text, "vladao je dugo.");
+
+        // Dialogue-dashed single-word cue ("- Da") must NOT lose its only word leaving lone "-"
+        let mut lone_dash = vec![
+            mk(1, 0, 800, "- Da"),
+            mk(2, 950, 2000, "idemo dalje."),
+        ];
+        shift_trailing_orphan_starters(&mut lone_dash, &rules);
+        assert_eq!(lone_dash[0].translated_text, "- Da");
+    }
+
+    #[test]
+    fn fixes_cross_cue_sentence_capitalization_with_orthographic_guards() {
+        let mk = |id: u32, text: &str| SubtitleCue {
+            id,
+            start_ms: id as u64 * 1000,
+            end_ms: id as u64 * 1000 + 800,
+            source_text: text.to_string(),
+            translated_text: text.to_string(),
+            translated_variants: BTreeMap::new(),
+            cps: 10.0,
+            warnings: vec![],
+        };
+
+        let mut cues = vec![
+            mk(1, "Imamo dobar plan za sutra."),
+            mk(2, "samo da svi budu spremni!"),
+            mk(3, "- naravno da hoće."),
+            mk(4, "Ponekad kažemo..."),
+            mk(5, "da nije sve lako."), // after '...' -> stays lowercase
+            mk(6, "Koristimo alate kao npr."),
+            mk(7, "lokalni model za prevod."), // after 'npr.' -> stays lowercase
+            mk(8, "On je zauzeo 1."),
+            mk(9, "mesto na listi."), // after ordinal '1.' -> stays lowercase
+            mk(10, "Razgovarao sam sa dr."),
+            mk(11, "markom jutros?"), // after 'dr.' -> stays lowercase; '?' triggers next
+            mk(12, "„da, sve je jasno.“"), // opening Serbian quote + lowercase -> capitalizes
+            mk(13, "Završili smo."),
+            mk(14, "20 minuta je prošlo."), // starts with digit -> untouched
+        ];
+
+        assert!(fix_cross_cue_sentence_capitalization(&mut cues));
+        assert_eq!(cues[1].translated_text, "Samo da svi budu spremni!");
+        assert_eq!(cues[2].translated_text, "- Naravno da hoće.");
+        assert_eq!(cues[4].translated_text, "da nije sve lako.");
+        assert_eq!(cues[6].translated_text, "lokalni model za prevod.");
+        assert_eq!(cues[8].translated_text, "mesto na listi.");
+        assert_eq!(cues[10].translated_text, "markom jutros?");
+        assert_eq!(cues[11].translated_text, "„Da, sve je jasno.“");
+        assert_eq!(cues[13].translated_text, "20 minuta je prošlo.");
+    }
+
+    #[test]
+    fn serbian_prompts_include_morphology_vocatives_possessives_quotes_and_chained_fillers() {
+        let glossary = BTreeMap::new();
+        let prompt = build_system_prompt_with_options(
+            BatchOperation::Translate,
+            "en",
+            "sr",
+            &glossary,
+            false,
+            &PromptOptions {
+                formal_style: false,
+                address_form: AddressForm::PoliteVi,
+                remove_fillers: true,
+                topic_context: Some("Sports conference"),
+            },
+        );
+
+        assert!(prompt.contains("SERBIAN VERB TRANSITIVITY & CASE GOVERNMENT"));
+        assert!(prompt.contains("lopta kruži") && prompt.contains("impresionirati nekoga"));
+        assert!(prompt.contains("Derek") && prompt.contains("Dereče"));
+        assert!(prompt.contains("Partizanovi") && prompt.contains("-ov/-ev/-in"));
+        assert!(prompt.contains("iz glave") && prompt.contains("napamet"));
+        assert!(prompt.contains("rezervat"));
+        assert!(prompt.contains("QUOTATION MARKS"));
+        assert!(prompt.contains("tako da da") && prompt.contains("rekao bih"));
+        assert!(prompt.contains("domain-native Serbian terminology"));
+        // Compact budget suitable for 4B local models
+        assert!(
+            prompt.chars().count() < 6_500,
+            "system prompt too bloated for local 4B model: {} chars",
+            prompt.chars().count()
         );
     }
 }

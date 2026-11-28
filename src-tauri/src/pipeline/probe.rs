@@ -249,6 +249,25 @@ fn extract_snippet_text(words: &[crate::models::TimedWord], max_words: usize) ->
         .join(" ")
 }
 
+fn apply_topic_classification_to_probe_result(
+    result: &mut MediaProbeResult,
+    classification: translator::MediaTopicClassification,
+) {
+    result.topic = Some(classification.topic);
+    result.suggested_style = Some(classification.suggested_style);
+    if let Some(addr) = classification.suggested_address {
+        result.suggested_address = Some(addr);
+    }
+    if let Some(llm_speakers) = classification.estimated_speakers {
+        let merged = result
+            .estimated_speakers
+            .unwrap_or(1)
+            .max(llm_speakers)
+            .clamp(1, 3);
+        result.estimated_speakers = Some(merged);
+    }
+}
+
 fn emit_probe_progress(app: &AppHandle, result: &MediaProbeResult) {
     let _ = app.emit(EVENT_PROBE_PROGRESS, result.clone());
 }
@@ -669,19 +688,7 @@ pub async fn probe_media_file(
 
                 match topic_res {
                     Ok(classification) => {
-                        result.topic = Some(classification.topic);
-                        result.suggested_style = Some(classification.suggested_style);
-                        if classification.suggested_address.is_some() {
-                            result.suggested_address = classification.suggested_address;
-                        }
-                        if let Some(llm_speakers) = classification.estimated_speakers {
-                            let merged = result
-                                .estimated_speakers
-                                .unwrap_or(1)
-                                .max(llm_speakers)
-                                .clamp(1, 3);
-                            result.estimated_speakers = Some(merged);
-                        }
+                        apply_topic_classification_to_probe_result(&mut result, classification);
                         result.stage = "topic".to_string();
                         emit_probe_progress(app, &result);
                     }
@@ -847,6 +854,59 @@ mod tests {
             assert!((start - exp_start).abs() < 1e-6);
             assert!((dur - 14.0).abs() < 1e-6);
         }
+    }
+
+    #[test]
+    fn maps_and_forwards_suggested_address_on_topic_classification() {
+        let mut result = MediaProbeResult {
+            job_id: "probe-addr-1".to_string(),
+            audio_path: "/tmp/interview.wav".to_string(),
+            stage: "asr".to_string(),
+            duration_ms: Some(32_000),
+            speech_ratio: Some(0.85),
+            estimated_speakers: Some(1),
+            detected_language: Some("en".to_string()),
+            topic: None,
+            suggested_style: None,
+            suggested_address: None,
+            error: None,
+        };
+
+        apply_topic_classification_to_probe_result(
+            &mut result,
+            translator::MediaTopicClassification {
+                topic: "TV sports press interview".to_string(),
+                suggested_style: crate::models::TranslationStyle::Natural,
+                suggested_address: Some(crate::models::AddressForm::PoliteVi),
+                estimated_speakers: Some(2),
+            },
+        );
+        assert_eq!(result.topic.as_deref(), Some("TV sports press interview"));
+        assert_eq!(
+            result.suggested_style,
+            Some(crate::models::TranslationStyle::Natural)
+        );
+        assert_eq!(
+            result.suggested_address,
+            Some(crate::models::AddressForm::PoliteVi)
+        );
+        assert_eq!(result.estimated_speakers, Some(2));
+
+        // Omitted suggested_address preserves existing value cleanly
+        apply_topic_classification_to_probe_result(
+            &mut result,
+            translator::MediaTopicClassification {
+                topic: "Casual peer podcast".to_string(),
+                suggested_style: crate::models::TranslationStyle::Natural,
+                suggested_address: Some(crate::models::AddressForm::InformalTi),
+                estimated_speakers: Some(1),
+            },
+        );
+        assert_eq!(
+            result.suggested_address,
+            Some(crate::models::AddressForm::InformalTi)
+        );
+        assert_eq!(result.estimated_speakers, Some(2));
     }
 
     #[test]
