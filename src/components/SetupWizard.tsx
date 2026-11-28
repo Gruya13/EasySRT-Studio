@@ -218,14 +218,14 @@ export function SetupWizard() {
     return (
       <div
         key={item.id}
-        className={`flex flex-col justify-between gap-3 rounded-xl border p-3.5 transition ${
+        className={`studio-modal-card flex flex-col justify-between gap-3 p-3.5 transition ${
           isActiveLlm
-            ? "border-emerald-400/60 bg-emerald-950/25"
+            ? "active-emerald"
             : isInstalled
-              ? "border-emerald-500/30 bg-emerald-950/15"
+              ? "active-emerald-soft"
               : isRecommendedTier
-                ? "border-cyan-500/35 bg-slate-900/90"
-                : "border-slate-800 bg-slate-900/60"
+                ? "active-cyan"
+                : ""
         }`}
       >
         <div className="space-y-1.5">
@@ -338,33 +338,34 @@ export function SetupWizard() {
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm">
-      <div className="flex max-h-[90vh] w-full max-w-5xl flex-col overflow-hidden rounded-2xl border border-slate-800 bg-slate-950 shadow-2xl">
+    <div className="studio-modal-backdrop">
+      <div
+        role="dialog"
+        aria-modal="true"
+        className="studio-modal glow-cyan w-full max-w-5xl"
+      >
         {/* Modal Header */}
-        <div className="flex items-start justify-between gap-4 border-b border-slate-800 bg-slate-900/60 px-6 py-4">
+        <div className="studio-modal-head px-6 py-4">
           <div>
-            <h2 className="text-lg font-bold text-slate-100">
-              {t.setup.title}
-            </h2>
-            <p className="mt-0.5 text-xs text-slate-400">{t.setup.subtitle}</p>
+            <h2 className="studio-modal-title text-lg">{t.setup.title}</h2>
+            <p className="studio-modal-subtitle mt-0.5">{t.setup.subtitle}</p>
           </div>
           <button
             type="button"
             onClick={handleClose}
-            className="rounded-lg p-1.5 text-slate-400 transition hover:bg-slate-800 hover:text-slate-200"
+            className="studio-modal-close"
+            aria-label={t.setup.skipOrClose}
           >
             <X className="h-5 w-5" />
           </button>
         </div>
 
         {/* Modal Body */}
-        <div className="flex-1 space-y-6 overflow-y-auto p-6">
+        <div className="studio-modal-body flex-1 space-y-6 p-6">
           {/* Core Runtime Status Card */}
           <div
-            className={`grid gap-4 rounded-2xl border p-5 lg:grid-cols-3 ${
-              coreReady
-                ? "border-emerald-500/30 bg-gradient-to-br from-emerald-950/30 via-slate-900 to-cyan-950/20"
-                : "border-amber-500/35 bg-gradient-to-br from-amber-950/25 via-slate-900 to-slate-950"
+            className={`studio-modal-alert grid gap-4 p-5 lg:grid-cols-3 ${
+              coreReady ? "emerald" : "amber"
             }`}
           >
             <div className="space-y-2 lg:col-span-2">
@@ -466,7 +467,7 @@ export function SetupWizard() {
           </section>
 
           {/* Primary Section 2: Cloud API Provider Key */}
-          <section className="space-y-3 rounded-2xl border border-slate-800 bg-slate-900/50 p-4">
+          <section className="studio-modal-card space-y-3 p-4">
             <div className="flex flex-wrap items-start justify-between gap-2">
               <div>
                 <h3 className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-slate-200">
@@ -491,10 +492,8 @@ export function SetupWizard() {
                   key={prov}
                   type="button"
                   onClick={() => setCloudProviderDraft(prov)}
-                  className={`rounded-lg border px-3 py-1.5 text-xs font-semibold transition ${
-                    cloudProviderDraft === prov
-                      ? "border-cyan-500/50 bg-cyan-500/20 text-cyan-200"
-                      : "border-slate-700 bg-slate-900 text-slate-400 hover:text-slate-200"
+                  className={`studio-modal-seg-btn px-3 py-1.5 ${
+                    cloudProviderDraft === prov ? "active-cyan" : ""
                   }`}
                 >
                   {prov === "deepSeek" ? "DeepSeek API" : "Custom OpenAI API"}
@@ -504,7 +503,7 @@ export function SetupWizard() {
                 className={`ml-auto rounded-full border px-2.5 py-0.5 text-[11px] font-medium ${
                   hasSavedSelectedKey
                     ? "border-emerald-500/30 bg-emerald-500/15 text-emerald-300"
-                    : "border-slate-700 bg-slate-800 text-slate-400"
+                    : "border-white/10 bg-white/[0.04] text-slate-400"
                 }`}
               >
                 {hasSavedSelectedKey
@@ -520,14 +519,14 @@ export function SetupWizard() {
                   value={customBaseUrlDraft}
                   onChange={(e) => setCustomBaseUrlDraft(e.target.value)}
                   placeholder="https://api.openai.com/v1"
-                  className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-xs text-slate-100 placeholder:text-slate-500"
+                  className="studio-modal-input px-3 py-2 font-mono text-xs"
                 />
                 <input
                   type="text"
                   value={customModelDraft}
                   onChange={(e) => setCustomModelDraft(e.target.value)}
                   placeholder="gpt-4o-mini"
-                  className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-xs text-slate-100 placeholder:text-slate-500"
+                  className="studio-modal-input px-3 py-2 font-mono text-xs"
                 />
               </div>
             )}
@@ -546,14 +545,14 @@ export function SetupWizard() {
                       void handleSaveCloudProvider();
                     }
                   }}
-                  className="w-full rounded-lg border border-slate-700 bg-slate-950 py-2 pl-9 pr-3 font-mono text-xs text-slate-100 placeholder:text-slate-500"
+                  className="studio-modal-input w-full py-2 pl-9 pr-3 font-mono text-xs"
                 />
               </div>
               <button
                 type="button"
                 disabled={!apiKeyDraft.trim() && !hasSavedSelectedKey}
                 onClick={() => void handleSaveCloudProvider()}
-                className="rounded-lg border border-cyan-500/40 bg-cyan-500/20 px-4 py-2 text-xs font-semibold text-cyan-100 transition hover:bg-cyan-500/30 disabled:opacity-50"
+                className="studio-modal-btn-info px-4 py-2"
               >
                 {t.setup.cloudActivateBtn}
               </button>
@@ -570,11 +569,11 @@ export function SetupWizard() {
           </section>
 
           {/* Collapsible Advanced Section: Platform Core Binaries & Whisper ASR Models */}
-          <section className="rounded-2xl border border-slate-800/90 bg-slate-900/35">
+          <section className="studio-modal-card overflow-hidden">
             <button
               type="button"
               onClick={() => setShowAdvanced((prev) => !prev)}
-              className="flex w-full items-center justify-between gap-3 px-4 py-3 text-left transition hover:bg-slate-900/60"
+              className="flex w-full items-center justify-between gap-3 px-4 py-3 text-left transition hover:bg-white/[0.03]"
             >
               <div>
                 <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-slate-300">
@@ -589,13 +588,13 @@ export function SetupWizard() {
                   {t.setup.advancedSectionSubtitle}
                 </p>
               </div>
-              <span className="rounded-full border border-slate-700 bg-slate-900 px-2.5 py-0.5 font-mono text-[11px] text-slate-300">
+              <span className="rounded-full border border-white/10 bg-white/[0.04] px-2.5 py-0.5 font-mono text-[11px] text-slate-300">
                 {installedCoreCount}/{coreAdvancedItems.length}
               </span>
             </button>
 
             {isAdvancedExpanded && (
-              <div className="space-y-5 border-t border-slate-800/80 p-4">
+              <div className="space-y-5 border-t border-white/[0.06] p-4">
                 <div className="space-y-2.5">
                   <h4 className="text-[11px] font-bold uppercase tracking-wider text-slate-400">
                     {t.setup.categoryBinaries}
@@ -620,7 +619,7 @@ export function SetupWizard() {
           {/* Privacy & Telemetry Explicit Opt-In Section */}
           <section
             data-testid="setup-privacy-card"
-            className="space-y-3 rounded-2xl border border-slate-800 bg-slate-900/50 p-4"
+            className="studio-modal-card space-y-3 p-4"
           >
             <div className="flex flex-wrap items-start justify-between gap-2">
               <div className="space-y-1">
@@ -636,7 +635,7 @@ export function SetupWizard() {
                 type="button"
                 data-testid="setup-inspect-payload-btn"
                 onClick={handleTogglePayloadInspector}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1 text-[11px] font-semibold text-cyan-300 transition hover:border-cyan-500/40 hover:bg-slate-800"
+                className="studio-modal-btn-info px-2.5 py-1 text-[11px]"
               >
                 <Eye className="h-3.5 w-3.5" />
                 <span>
@@ -648,7 +647,7 @@ export function SetupWizard() {
             </div>
 
             <div className="grid gap-2 md:grid-cols-2">
-              <label className="flex cursor-pointer items-start gap-2.5 rounded-xl border border-slate-800 bg-slate-950/60 p-3 transition hover:border-slate-700">
+              <label className="studio-modal-card flex cursor-pointer items-start gap-2.5 p-3 transition hover:border-white/15">
                 <input
                   type="checkbox"
                   checked={crashDraft}
@@ -665,7 +664,7 @@ export function SetupWizard() {
                 </span>
               </label>
 
-              <label className="flex cursor-pointer items-start gap-2.5 rounded-xl border border-slate-800 bg-slate-950/60 p-3 transition hover:border-slate-700">
+              <label className="studio-modal-card flex cursor-pointer items-start gap-2.5 p-3 transition hover:border-white/15">
                 <input
                   type="checkbox"
                   checked={metricsDraft}
@@ -682,7 +681,7 @@ export function SetupWizard() {
                 </span>
               </label>
 
-              <label className="flex cursor-pointer items-start gap-2.5 rounded-xl border border-slate-800 bg-slate-950/60 p-3 transition hover:border-slate-700">
+              <label className="studio-modal-card flex cursor-pointer items-start gap-2.5 p-3 transition hover:border-white/15">
                 <input
                   type="checkbox"
                   checked={trainingDraft}
@@ -699,7 +698,7 @@ export function SetupWizard() {
                 </span>
               </label>
 
-              <label className="flex cursor-pointer items-start gap-2.5 rounded-xl border border-slate-800 bg-slate-950/60 p-3 transition hover:border-slate-700">
+              <label className="studio-modal-card flex cursor-pointer items-start gap-2.5 p-3 transition hover:border-white/15">
                 <input
                   type="checkbox"
                   checked={autoUpdateDraft}
@@ -718,7 +717,7 @@ export function SetupWizard() {
             </div>
 
             {showPayloadInspector && (
-              <div className="space-y-2.5 rounded-xl border border-slate-800 bg-slate-950 p-3">
+              <div className="studio-modal-card space-y-2.5 p-3">
                 {loadingPayloads ? (
                   <div className="flex items-center gap-2 text-xs text-slate-400">
                     <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -727,7 +726,7 @@ export function SetupWizard() {
                 ) : (
                   <>
                     {samplePayloads?.telemetryDisabledByEnv && (
-                      <div className="flex items-center gap-2 rounded-lg border border-amber-500/40 bg-amber-950/35 px-3 py-1.5 text-[11px] text-amber-200">
+                      <div className="studio-modal-alert amber flex items-center gap-2 px-3 py-1.5 text-[11px]">
                         <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-400" />
                         <span>{t.privacy.envDisabledNotice}</span>
                       </div>
@@ -744,17 +743,15 @@ export function SetupWizard() {
                           key={tabKey}
                           type="button"
                           onClick={() => setSampleTab(tabKey)}
-                          className={`rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition ${
-                            sampleTab === tabKey
-                              ? "border-cyan-500/50 bg-cyan-500/15 text-cyan-200"
-                              : "border-slate-800 bg-slate-900 text-slate-400 hover:text-slate-200"
+                          className={`studio-modal-seg-btn px-2.5 py-1 text-[11px] ${
+                            sampleTab === tabKey ? "active-cyan" : ""
                           }`}
                         >
                           {label}
                         </button>
                       ))}
                     </div>
-                    <pre className="max-h-52 overflow-auto rounded-lg border border-slate-800 bg-slate-900/70 p-2.5 font-mono text-[11px] leading-relaxed text-emerald-200">
+                    <pre className="studio-modal-card max-h-52 overflow-auto p-2.5 font-mono text-[11px] leading-relaxed text-emerald-200">
                       {JSON.stringify(
                         sampleTab === "crash"
                           ? samplePayloads?.crashReport
@@ -773,7 +770,7 @@ export function SetupWizard() {
         </div>
 
         {/* Modal Footer */}
-        <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-800 bg-slate-900/70 px-6 py-3.5">
+        <div className="studio-modal-foot flex-wrap justify-between px-6 py-3.5">
           <button
             type="button"
             onClick={handleClose}
@@ -786,7 +783,7 @@ export function SetupWizard() {
             type="button"
             data-testid="setup-finish-btn"
             onClick={handleFinish}
-            className="rounded-xl border border-emerald-500/40 bg-emerald-500/20 px-4 py-2 text-xs font-semibold text-emerald-200 transition hover:bg-emerald-500/30"
+            className="studio-modal-btn-primary"
           >
             {t.setup.continueToStudio}
           </button>

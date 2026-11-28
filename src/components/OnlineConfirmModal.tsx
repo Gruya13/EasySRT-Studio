@@ -26,18 +26,20 @@ export function OnlineConfirmModal() {
         })`;
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm">
-      <div className="w-full max-w-lg overflow-hidden rounded-2xl border border-amber-500/40 bg-slate-950 shadow-2xl">
+    <div className="studio-modal-backdrop">
+      <div
+        role="dialog"
+        aria-modal="true"
+        className="studio-modal glow-amber w-full max-w-lg"
+      >
         {/* Header */}
-        <div className="flex items-start justify-between gap-3 border-b border-slate-800 bg-amber-950/20 px-5 py-4">
+        <div className="studio-modal-head">
           <div className="flex items-center gap-3">
-            <div className="flex h-10 w-10 items-center justify-center rounded-xl border border-amber-500/40 bg-amber-500/15 text-amber-300">
+            <div className="studio-modal-icon amber h-10 w-10">
               <ShieldAlert className="h-5 w-5" />
             </div>
             <div>
-              <h3 className="text-base font-bold text-slate-100">
-                {t.onlineConfirm.title}
-              </h3>
+              <h3 className="studio-modal-title">{t.onlineConfirm.title}</h3>
               <span className="font-mono text-[11px] text-amber-300">
                 {onlineConfirm.actionLabel}
               </span>
@@ -47,24 +49,25 @@ export function OnlineConfirmModal() {
           <button
             type="button"
             onClick={closeOnlineConfirm}
-            className="rounded-lg p-1 text-slate-400 transition hover:bg-slate-800 hover:text-slate-200"
+            className="studio-modal-close"
+            aria-label={t.onlineConfirm.cancel}
           >
             <X className="h-5 w-5" />
           </button>
         </div>
 
         {/* Body */}
-        <div className="space-y-4 p-5 text-xs">
+        <div className="studio-modal-body space-y-4 text-xs">
           <p className="leading-relaxed text-slate-300">
             {t.onlineConfirm.description}
           </p>
 
-          <div className="flex items-center gap-2.5 rounded-xl border border-amber-500/30 bg-amber-500/10 p-3 font-mono text-xs font-semibold text-amber-200">
+          <div className="studio-modal-alert amber flex items-center gap-2.5 p-3 font-mono text-xs font-semibold">
             <Cloud className="h-4 w-4 shrink-0 text-amber-400" />
             <span className="truncate">{endpointDescription}</span>
           </div>
 
-          <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-3 text-slate-400">
+          <div className="studio-modal-card p-3 text-slate-400">
             {t.onlineConfirm.privacyNote}
           </div>
 
@@ -82,18 +85,18 @@ export function OnlineConfirmModal() {
         </div>
 
         {/* Footer */}
-        <div className="flex items-center justify-end gap-2.5 border-t border-slate-800 bg-slate-900/70 px-5 py-3.5">
+        <div className="studio-modal-foot justify-end">
           <button
             type="button"
             onClick={closeOnlineConfirm}
-            className="rounded-xl border border-slate-700 bg-slate-800 px-4 py-2 text-xs font-semibold text-slate-200 transition hover:bg-slate-700"
+            className="studio-modal-btn-ghost"
           >
             {t.onlineConfirm.cancel}
           </button>
           <button
             type="button"
             onClick={() => confirmOnlineAction(rememberForSession)}
-            className="rounded-xl bg-gradient-to-r from-amber-500 to-orange-500 px-4 py-2 text-xs font-bold text-slate-950 shadow transition hover:from-amber-400 hover:to-orange-400"
+            className="studio-modal-btn-amber"
           >
             {t.onlineConfirm.confirm}
           </button>

@@ -199,27 +199,24 @@ export function BugReportModal() {
   const safeIssueUrl = toSafeExternalHttpsUrl(submitResult?.issueUrl);
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm">
+    <div className="studio-modal-backdrop">
       <div
         role="dialog"
         aria-modal="true"
         aria-labelledby="bug-report-modal-title"
-        className="flex max-h-[90vh] w-full max-w-xl flex-col overflow-hidden rounded-2xl border border-slate-800 bg-slate-950 shadow-2xl"
+        className="studio-modal glow-cyan w-full max-w-xl"
       >
         {/* Header */}
-        <div className="flex items-start justify-between gap-3 border-b border-slate-800 bg-slate-900/60 px-5 py-4">
+        <div className="studio-modal-head">
           <div className="flex items-center gap-3">
-            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-cyan-500/30 bg-cyan-500/15 text-cyan-300">
+            <div className="studio-modal-icon cyan shrink-0">
               <Bug className="h-5 w-5" />
             </div>
             <div>
-              <h3
-                id="bug-report-modal-title"
-                className="text-base font-bold text-slate-100"
-              >
+              <h3 id="bug-report-modal-title" className="studio-modal-title">
                 {t.title}
               </h3>
-              <p className="text-xs text-slate-400">{t.subtitle}</p>
+              <p className="studio-modal-subtitle">{t.subtitle}</p>
             </div>
           </div>
 
@@ -227,7 +224,8 @@ export function BugReportModal() {
             type="button"
             disabled={submitting}
             onClick={() => setBugReportOpen(false)}
-            className="rounded-lg p-1 text-slate-400 transition hover:bg-slate-800 hover:text-slate-200 disabled:opacity-50"
+            className="studio-modal-close"
+            aria-label={t.close}
           >
             <X className="h-5 w-5" />
           </button>
@@ -237,11 +235,11 @@ export function BugReportModal() {
         <form
           id="bug-report-form"
           onSubmit={(e) => void handleSubmit(e)}
-          className="flex-1 space-y-3.5 overflow-y-auto p-5 text-xs"
+          className="studio-modal-body flex-1 space-y-3.5 text-xs"
         >
           {/* Result banners */}
           {submitResult?.sent && (
-            <div className="space-y-2 rounded-xl border border-emerald-500/35 bg-emerald-950/25 p-3.5 text-emerald-200">
+            <div className="studio-modal-alert emerald space-y-2 p-3.5">
               <div className="flex items-center gap-2 font-bold text-emerald-300">
                 <CheckCircle2 className="h-4 w-4 shrink-0" />
                 <span>{t.successTitle}</span>
@@ -252,7 +250,7 @@ export function BugReportModal() {
                 </p>
               )}
               {(submitResult.issueNumber !== null || submitResult.issueUrl) && (
-                <div className="flex flex-wrap items-center gap-2 rounded-lg border border-emerald-500/25 bg-slate-950/70 px-3 py-2 font-mono text-[11px]">
+                <div className="studio-modal-card flex flex-wrap items-center gap-2 px-3 py-2 font-mono text-[11px]">
                   <span className="font-semibold text-emerald-300">
                     {t.issueLinkLabel}
                     {submitResult.issueNumber !== null
@@ -283,10 +281,8 @@ export function BugReportModal() {
 
           {submitResult && !submitResult.sent && (
             <div
-              className={`space-y-2 rounded-xl border p-3.5 ${
-                submitResult.savedLocalPath
-                  ? "border-amber-500/35 bg-amber-950/25 text-amber-200"
-                  : "border-rose-500/35 bg-rose-950/25 text-rose-200"
+              className={`studio-modal-alert space-y-2 p-3.5 ${
+                submitResult.savedLocalPath ? "amber" : "rose"
               }`}
             >
               <div className="flex items-center gap-2 font-semibold">
@@ -302,7 +298,7 @@ export function BugReportModal() {
                   <div className="text-[11px] text-amber-200/80">
                     {t.savedPathLabel}
                   </div>
-                  <div className="break-all rounded-lg border border-slate-800 bg-slate-950/80 px-2.5 py-1.5 font-mono text-[11px] text-slate-200 select-text">
+                  <div className="studio-modal-card break-all px-2.5 py-1.5 font-mono text-[11px] text-slate-200 select-text">
                     {submitResult.savedLocalPath}
                   </div>
                 </div>
@@ -316,21 +312,21 @@ export function BugReportModal() {
           )}
 
           {submitException && (
-            <div className="flex items-start gap-2 rounded-xl border border-rose-500/35 bg-rose-950/25 p-3 font-mono text-[11px] text-rose-200 select-text">
+            <div className="studio-modal-alert rose flex items-start gap-2 p-3 font-mono text-[11px] select-text">
               <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-rose-400" />
               <span>{submitException}</span>
             </div>
           )}
 
           {validationError && (
-            <div className="flex items-center gap-2 rounded-xl border border-amber-500/35 bg-amber-950/25 p-3 text-amber-200">
+            <div className="studio-modal-alert amber flex items-center gap-2 p-3">
               <AlertTriangle className="h-4 w-4 shrink-0 text-amber-400" />
               <span>{validationError}</span>
             </div>
           )}
 
           {localSavedPath && (
-            <div className="space-y-1 rounded-xl border border-cyan-500/35 bg-cyan-950/25 p-3 text-cyan-200">
+            <div className="studio-modal-alert cyan space-y-1 p-3">
               <div className="flex items-center gap-2 font-semibold">
                 <CheckCircle2 className="h-4 w-4 shrink-0 text-cyan-300" />
                 <span>{t.localDiagSavedTitle}</span>
@@ -342,7 +338,7 @@ export function BugReportModal() {
           )}
 
           {localSaveError && (
-            <div className="rounded-xl border border-rose-500/35 bg-rose-950/25 p-3 font-mono text-[11px] text-rose-200 select-text">
+            <div className="studio-modal-alert rose p-3 font-mono text-[11px] select-text">
               {localSaveError}
             </div>
           )}
@@ -374,10 +370,8 @@ export function BugReportModal() {
               }}
               placeholder={t.titlePlaceholder}
               aria-invalid={showTitleHint}
-              className={`w-full rounded-xl border bg-slate-900 px-3 py-2 text-xs text-slate-100 placeholder:text-slate-500 focus:outline-none ${
-                showTitleHint
-                  ? "border-amber-500/60 focus:border-amber-400"
-                  : "border-slate-800 focus:border-cyan-500"
+              className={`studio-modal-input w-full px-3 py-2 text-xs ${
+                showTitleHint ? "invalid" : ""
               }`}
             />
             {showTitleHint && validation.titleError && (
@@ -415,10 +409,8 @@ export function BugReportModal() {
               }}
               placeholder={t.descriptionPlaceholder}
               aria-invalid={showDescriptionHint}
-              className={`w-full resize-y rounded-xl border bg-slate-900 px-3 py-2 text-xs leading-relaxed text-slate-100 placeholder:text-slate-500 focus:outline-none ${
-                showDescriptionHint
-                  ? "border-amber-500/60 focus:border-amber-400"
-                  : "border-slate-800 focus:border-cyan-500"
+              className={`studio-modal-input w-full resize-y px-3 py-2 text-xs leading-relaxed ${
+                showDescriptionHint ? "invalid" : ""
               }`}
             />
             {showDescriptionHint && validation.descriptionError && (
@@ -442,7 +434,7 @@ export function BugReportModal() {
               value={steps}
               onChange={(e) => setSteps(e.target.value)}
               placeholder={t.stepsPlaceholder}
-              className="w-full resize-y rounded-xl border border-slate-800 bg-slate-900 px-3 py-2 text-xs leading-relaxed text-slate-100 placeholder:text-slate-500 focus:border-cyan-500 focus:outline-none"
+              className="studio-modal-input w-full resize-y px-3 py-2 text-xs leading-relaxed"
             />
           </div>
 
@@ -461,12 +453,12 @@ export function BugReportModal() {
               value={contact}
               onChange={(e) => setContact(e.target.value)}
               placeholder={t.contactPlaceholder}
-              className="w-full rounded-xl border border-slate-800 bg-slate-900 px-3 py-2 text-xs text-slate-100 placeholder:text-slate-500 focus:border-cyan-500 focus:outline-none"
+              className="studio-modal-input w-full px-3 py-2 text-xs"
             />
           </div>
 
           {/* Sanitized diagnostics checkbox + privacy note */}
-          <div className="space-y-2 rounded-xl border border-slate-800 bg-slate-900/50 p-3">
+          <div className="studio-modal-card space-y-2 p-3">
             <label className="flex cursor-pointer items-center gap-2.5 text-slate-200">
               <input
                 id="bug-report-include-diag"
@@ -484,7 +476,7 @@ export function BugReportModal() {
             </div>
 
             {/* Collapsible diagnostics preview */}
-            <div className="border-t border-slate-800/80 pt-2">
+            <div className="border-t border-white/[0.06] pt-2">
               <button
                 type="button"
                 onClick={() => void handleTogglePreview()}
@@ -499,7 +491,7 @@ export function BugReportModal() {
               </button>
 
               {showPreview && (
-                <div className="mt-2.5 space-y-2.5 rounded-xl border border-slate-800 bg-slate-950 p-3 text-[11px]">
+                <div className="studio-modal-card mt-2.5 space-y-2.5 p-3 text-[11px]">
                   {previewLoading && (
                     <div className="flex items-center gap-2 text-cyan-300">
                       <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -550,7 +542,7 @@ export function BugReportModal() {
                             {previewData.installedComponents.map((comp) => (
                               <span
                                 key={comp}
-                                className="rounded-md border border-slate-800 bg-slate-900 px-2 py-0.5 font-mono text-[10px] text-slate-300"
+                                className="rounded-md border border-white/10 bg-white/[0.03] px-2 py-0.5 font-mono text-[10px] text-slate-300"
                               >
                                 {comp}
                               </span>
@@ -565,7 +557,7 @@ export function BugReportModal() {
 
                       <div>
                         <div className="text-slate-500">{t.previewLogs}:</div>
-                        <pre className="mt-1 max-h-36 overflow-auto whitespace-pre-wrap break-words rounded-lg border border-slate-800 bg-slate-900/80 p-2 font-mono text-[10px] text-slate-300 select-text">
+                        <pre className="studio-modal-card mt-1 max-h-36 overflow-auto whitespace-pre-wrap break-words p-2 font-mono text-[10px] text-slate-300 select-text">
                           {previewData.logExcerpt.trim() || t.previewNoLogs}
                         </pre>
                       </div>
@@ -578,12 +570,12 @@ export function BugReportModal() {
         </form>
 
         {/* Footer */}
-        <div className="flex flex-wrap items-center justify-between gap-2.5 border-t border-slate-800 bg-slate-900/70 px-5 py-3.5">
+        <div className="studio-modal-foot flex-wrap justify-between">
           <button
             type="button"
             disabled={submitting}
             onClick={() => setBugReportOpen(false)}
-            className="rounded-xl border border-slate-700 bg-slate-800 px-3.5 py-2 text-xs font-semibold text-slate-200 transition hover:bg-slate-700 disabled:opacity-50"
+            className="studio-modal-btn-ghost"
           >
             {t.close}
           </button>
@@ -593,7 +585,7 @@ export function BugReportModal() {
               type="button"
               disabled={savingLocal || submitting}
               onClick={() => void handleSaveLocal()}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-cyan-500/40 bg-cyan-500/15 px-3.5 py-2 text-xs font-semibold text-cyan-200 transition hover:bg-cyan-500/25 disabled:opacity-50"
+              className="studio-modal-btn-info"
             >
               {savingLocal ? (
                 <>
@@ -612,7 +604,7 @@ export function BugReportModal() {
               <button
                 type="button"
                 onClick={resetFormAndResults}
-                className="inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-emerald-500 to-cyan-500 px-4 py-2 text-xs font-bold text-slate-950 shadow transition hover:from-emerald-400 hover:to-cyan-400"
+                className="studio-modal-btn-primary"
               >
                 <span>{t.newReport}</span>
               </button>
@@ -621,7 +613,7 @@ export function BugReportModal() {
                 type="submit"
                 form="bug-report-form"
                 disabled={!canSubmit}
-                className="inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-emerald-500 to-cyan-500 px-4 py-2 text-xs font-bold text-slate-950 shadow transition hover:from-emerald-400 hover:to-cyan-400 disabled:opacity-50"
+                className="studio-modal-btn-primary"
               >
                 {submitting ? (
                   <>

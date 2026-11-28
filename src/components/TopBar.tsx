@@ -19,7 +19,6 @@ export function TopBar() {
   const setSetupOpen = useAppStore((s) => s.setSetupOpen);
   const setExportOpen = useAppStore((s) => s.setExportOpen);
   const setUpdaterOpen = useAppStore((s) => s.setUpdaterOpen);
-  const setBugReportOpen = useAppStore((s) => s.setBugReportOpen);
 
   const [maximized, setMaximized] = useState(false);
 
@@ -123,20 +122,33 @@ export function TopBar() {
     <header
       id="titlebar"
       data-tauri-drag-region
-      onDoubleClick={(e) => {
+      onMouseDown={(e) => {
+        if (e.button !== 0) {
+          return;
+        }
         if (
           e.target instanceof Element &&
           e.target.closest("button, a, input, select, textarea, .tb-toast")
         ) {
           return;
         }
-        void handleToggleMaximize();
+        if (e.detail === 2) {
+          e.preventDefault();
+          void handleToggleMaximize();
+          return;
+        }
+        if (e.detail === 1 && isTauriRuntime()) {
+          void getCurrentWindow()
+            .startDragging()
+            .catch(() => {});
+        }
       }}
     >
       <div className="titlebar-left" data-tauri-drag-region>
         <button
           type="button"
           className="tb-quick-btn"
+          data-tauri-drag-region="false"
           onClick={() => setSetupOpen(true)}
           title={t.topBar.setupWizard}
         >
@@ -149,6 +161,7 @@ export function TopBar() {
         <button
           type="button"
           className="tb-quick-btn"
+          data-tauri-drag-region="false"
           disabled={!canExport}
           onClick={() => setExportOpen(true)}
           title={t.topBar.export}
@@ -156,25 +169,18 @@ export function TopBar() {
           <span>{lang === "en" ? "Export" : "Izvoz"}</span>
         </button>
 
-        <button
-          type="button"
-          className="tb-quick-btn"
-          onClick={() => setBugReportOpen(true)}
-          title={t.topBar.reportBug}
-        >
-          <span>{t.topBar.reportBug}</span>
-        </button>
-
         {banner && (
           <div
             className={`tb-toast ${banner.type}`}
             role="status"
             title={banner.message}
+            data-tauri-drag-region="false"
           >
             <span className="tb-toast-msg">{banner.message}</span>
             <button
               type="button"
               className="tb-toast-close"
+              data-tauri-drag-region="false"
               onClick={() => setBanner(null)}
               aria-label={
                 lang === "sr" ? "Zatvori obaveštenje" : "Dismiss notification"
@@ -194,6 +200,7 @@ export function TopBar() {
         <button
           type="button"
           className="app-version"
+          data-tauri-drag-region="false"
           onClick={() => setUpdaterOpen(true)}
           title={
             availableUpdateVersion
@@ -212,11 +219,12 @@ export function TopBar() {
         </button>
       </div>
 
-      <div className="window-controls">
+      <div className="window-controls" data-tauri-drag-region="false">
         <button
           id="btn-minimize"
           className="win-btn"
           type="button"
+          data-tauri-drag-region="false"
           aria-label="Minimize"
           title={lang === "en" ? "Minimize" : "Umanji"}
           onClick={() => void handleMinimize()}
@@ -238,6 +246,7 @@ export function TopBar() {
           id="btn-maximize"
           className="win-btn"
           type="button"
+          data-tauri-drag-region="false"
           aria-label={maximized ? "Restore" : "Maximize"}
           title={
             maximized
@@ -284,6 +293,7 @@ export function TopBar() {
           id="btn-close"
           className="win-btn close"
           type="button"
+          data-tauri-drag-region="false"
           aria-label="Close"
           title={lang === "en" ? "Close" : "Zatvori"}
           onClick={() => void handleClose()}

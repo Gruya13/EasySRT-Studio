@@ -824,6 +824,8 @@ export function DualEditorBand() {
               </button>
             </div>
 
+            <div className="ec-foot-divider" aria-hidden="true" />
+
             <button
               id="btn-revert-prevod"
               className="ec-btn-ghost"

@@ -19,6 +19,7 @@ import {
   type AddressForm,
   type CatalogItemKind,
   type ExportFormat,
+  type MultiClipExportMode,
   type SegmentPreset,
   type SerbianScript,
   type TelemetrySamplePayloads,
@@ -26,7 +27,13 @@ import {
   type TranslationStyle,
 } from "../types/models";
 
-type SettingsTabId = "obrada" | "titlovi" | "modeli" | "izvoz" | "opste";
+type SettingsTabId =
+  | "obrada"
+  | "titlovi"
+  | "modeli"
+  | "izvoz"
+  | "opste"
+  | "privatnost";
 
 interface NumericFieldInputProps {
   id: string;
@@ -120,7 +127,9 @@ export function SettingsPanel() {
   const apiKeyStatus = useAppStore((s) => s.apiKeyStatus);
   const checkpoints = useAppStore((s) => s.checkpoints);
   const jobOptions = useAppStore((s) => s.jobOptions);
+  const activeJobId = useAppStore((s) => s.activeJobId);
   const activeProject = useAppStore((s) => s.activeProject);
+  const probeResults = useAppStore((s) => s.probeResults);
   const isRunningBatch = useAppStore((s) => s.isRunningBatch);
 
   const setJobOptions = useAppStore((s) => s.setJobOptions);
@@ -157,6 +166,7 @@ export function SettingsPanel() {
 
   const [activeTab, setActiveTab] = useState<SettingsTabId>("obrada");
   const [glossaryInput, setGlossaryInput] = useState("");
+  const [glossaryExpanded, setGlossaryExpanded] = useState(false);
   const [segFlash, setSegFlash] = useState(false);
   const [modelsDirDraft, setModelsDirDraft] = useState(
     config.modelsDirOverride ?? "",
@@ -196,6 +206,48 @@ export function SettingsPanel() {
     jobOptions.segmentRules.splitOnSpeakerChange ??
     config.defaultSegmentRules.splitOnSpeakerChange ??
     true;
+  const dialogueDashes: boolean = Boolean(
+    jobOptions.segmentRules.dialogueDashes ??
+      config.defaultSegmentRules.dialogueDashes ??
+      false,
+  );
+  const activeProbe =
+    (activeJobId ? probeResults[activeJobId] : null) ??
+    (activeProject?.jobId ? probeResults[activeProject.jobId] : null) ??
+    null;
+  const probeSuggestedAddressLabel =
+    (jobOptions.addressForm ?? "auto") === "auto" &&
+    (activeProbe?.suggestedAddress === "politeVi" ||
+      activeProbe?.suggestedAddress === "informalTi")
+      ? activeProbe.suggestedAddress === "politeVi"
+        ? "Vi"
+        : "ti"
+      : null;
+  const multiClipExportMode: MultiClipExportMode =
+    config.export.multiClipMode ?? "unified";
+
+  const hasConsent =
+    (config.privacyConsentVersion ?? 0) >= CURRENT_PRIVACY_CONSENT_VERSION;
+  const effectiveCrash = isEffectiveCrashReportingEnabled(config);
+  const effectiveMetrics =
+    hasConsent && Boolean(config.shareAnonymousUsageMetrics);
+  const effectiveTraining =
+    hasConsent && Boolean(config.shareAnonymizedTranslationEdits);
+  const needsUpgradeConfirmation = Boolean(
+    config.hasCompletedSetup && !hasConsent,
+  );
+
+  const handleTogglePayloadInspector = () => {
+    const nextOpen = !showPayloadInspector;
+    setShowPayloadInspector(nextOpen);
+    if (nextOpen && !samplePayloads && !loadingPayloads) {
+      setLoadingPayloads(true);
+      void getTelemetrySamplePayloads()
+        .then((res) => setSamplePayloads(res))
+        .catch(() => {})
+        .finally(() => setLoadingPayloads(false));
+    }
+  };
 
   const [lastOnlineProvider, setLastOnlineProvider] = useState<
     "deepSeek" | "customOpenAi"
@@ -495,12 +547,17 @@ export function SettingsPanel() {
   const storageMode = (setupStatus?.storage.mode ?? "installed").toUpperCase();
   const storageDataDir = setupStatus?.storage.dataDir ?? "./data";
 
-  const tabs: Array<{ id: SettingsTabId; label: string }> = [
+  const tabs: Array<{ id: SettingsTabId; label: string; alertDot?: boolean }> = [
     { id: "obrada", label: lang === "en" ? "Processing" : "Obrada" },
     { id: "titlovi", label: lang === "en" ? "Subtitles" : "Titlovi" },
     { id: "modeli", label: lang === "en" ? "Models" : "Modeli" },
     { id: "izvoz", label: lang === "en" ? "Export" : "Izvoz" },
     { id: "opste", label: lang === "en" ? "General" : "Opšte" },
+    {
+      id: "privatnost",
+      label: t.settings.tabPrivacy,
+      alertDot: needsUpgradeConfirmation,
+    },
   ];
 
   return (
@@ -528,7 +585,10 @@ export function SettingsPanel() {
                 data-tab={tab.id}
                 onClick={() => setActiveTab(tab.id)}
               >
-                {tab.label}
+                <span>{tab.label}</span>
+                {tab.alertDot && (
+                  <span className="s-tab-dot" aria-hidden="true" />
+                )}
               </button>
             );
           })}
@@ -672,9 +732,23 @@ export function SettingsPanel() {
             </div>
 
             <div className="s-field">
-              <span className="s-label">{t.workspace.addressForm}</span>
+              <div className="s-label-row">
+                <span className="s-label">{t.workspace.addressForm}</span>
+                {probeSuggestedAddressLabel && (
+                  <span
+                    className="s-probe-hint"
+                    title={
+                      lang === "en"
+                        ? `Auto-detected from active media probe`
+                        : `Automatski predloženo iz analize medija`
+                    }
+                  >
+                    Probe: {probeSuggestedAddressLabel}
+                  </span>
+                )}
+              </div>
               <div
-                className="s-seg"
+                className="s-seg three"
                 role="group"
                 aria-label={t.workspace.addressForm}
               >
@@ -717,148 +791,215 @@ export function SettingsPanel() {
               </div>
             </div>
 
-            <label className="s-toggle-card">
-              <span className="s-toggle-meta">
-                <span className="s-toggle-title">
-                  {lang === "en" ? "LLM Polish" : "LLM poliranje"}
+            <div className="s-toggle-grid">
+              <label className="s-toggle-card compact" title={t.workspace.polishSerbianHint}>
+                <span className="s-toggle-meta">
+                  <span className="s-toggle-title">
+                    {lang === "en" ? "LLM Polish" : "LLM poliranje"}
+                  </span>
+                  <span className="s-toggle-hint">
+                    {lang === "sr" ? "Ekavski" : "Ekavian"}
+                  </span>
                 </span>
-                <span className="s-toggle-hint">
-                  {lang === "sr" ? "Ekavski standard" : "Ekavian standard"}
-                </span>
-              </span>
-              <input
-                id="s-polish-sr"
-                type="checkbox"
-                checked={jobOptions.polishSerbian}
-                onChange={(e) =>
-                  setJobOptions({ polishSerbian: e.target.checked })
-                }
-                hidden
-              />
-              <span className="s-switch" aria-hidden="true" />
-            </label>
+                <input
+                  id="s-polish-sr"
+                  type="checkbox"
+                  checked={jobOptions.polishSerbian}
+                  onChange={(e) =>
+                    setJobOptions({ polishSerbian: e.target.checked })
+                  }
+                  hidden
+                />
+                <span className="s-switch" aria-hidden="true" />
+              </label>
 
-            <label className="s-toggle-card">
-              <span className="s-toggle-meta">
-                <span className="s-toggle-title">
-                  {t.workspace.splitOnSpeakerChange}
+              <label
+                className="s-toggle-card compact"
+                title={t.workspace.splitOnSpeakerChangeHint}
+              >
+                <span className="s-toggle-meta">
+                  <span className="s-toggle-title">
+                    {lang === "en" ? "Split on speaker" : "Podela po govorniku"}
+                  </span>
                 </span>
-                <span className="s-toggle-hint">
-                  {t.workspace.splitOnSpeakerChangeHint}
-                </span>
-              </span>
-              <input
-                id="s-split-speaker"
-                type="checkbox"
-                checked={splitOnSpeakerChange}
-                onChange={(e) => {
-                  const enabled = e.target.checked;
-                  updateSegmentRules({ splitOnSpeakerChange: enabled });
-                  void updateConfig({
-                    defaultSegmentRules: {
-                      ...config.defaultSegmentRules,
-                      splitOnSpeakerChange: enabled,
-                    },
-                  });
-                }}
-                hidden
-              />
-              <span className="s-switch" aria-hidden="true" />
-            </label>
+                <input
+                  id="s-split-speaker"
+                  type="checkbox"
+                  checked={splitOnSpeakerChange}
+                  onChange={(e) => {
+                    const enabled = e.target.checked;
+                    updateSegmentRules({ splitOnSpeakerChange: enabled });
+                    void updateConfig({
+                      defaultSegmentRules: {
+                        ...config.defaultSegmentRules,
+                        splitOnSpeakerChange: enabled,
+                      },
+                    });
+                  }}
+                  hidden
+                />
+                <span className="s-switch" aria-hidden="true" />
+              </label>
 
-            <label className="s-toggle-card">
-              <span className="s-toggle-meta">
-                <span className="s-toggle-title">
-                  {t.workspace.correctSourceAsr}
+              <label
+                className="s-toggle-card compact"
+                title={t.workspace.correctSourceAsrHint}
+              >
+                <span className="s-toggle-meta">
+                  <span className="s-toggle-title">
+                    {t.workspace.correctSourceAsr}
+                  </span>
                 </span>
-                <span className="s-toggle-hint">
-                  {t.workspace.correctSourceAsrHint}
-                </span>
-              </span>
-              <input
-                id="s-correct-asr"
-                type="checkbox"
-                checked={Boolean(jobOptions.correctSourceAsr)}
-                onChange={(e) =>
-                  setJobOptions({ correctSourceAsr: e.target.checked })
-                }
-                hidden
-              />
-              <span className="s-switch" aria-hidden="true" />
-            </label>
+                <input
+                  id="s-correct-asr"
+                  type="checkbox"
+                  checked={Boolean(jobOptions.correctSourceAsr)}
+                  onChange={(e) =>
+                    setJobOptions({ correctSourceAsr: e.target.checked })
+                  }
+                  hidden
+                />
+                <span className="s-switch" aria-hidden="true" />
+              </label>
 
-            <label className="s-toggle-card">
-              <span className="s-toggle-meta">
-                <span className="s-toggle-title">
-                  {t.workspace.removeFillers}
+              <label
+                className="s-toggle-card compact"
+                title={t.workspace.removeFillersHint}
+              >
+                <span className="s-toggle-meta">
+                  <span className="s-toggle-title">
+                    {lang === "en" ? "Remove fillers" : "Bez poštapalica"}
+                  </span>
                 </span>
-                <span className="s-toggle-hint">
-                  {t.workspace.removeFillersHint}
+                <input
+                  id="s-remove-fillers"
+                  type="checkbox"
+                  checked={jobOptions.removeFillers !== false}
+                  onChange={(e) =>
+                    setJobOptions({ removeFillers: e.target.checked })
+                  }
+                  hidden
+                />
+                <span className="s-switch" aria-hidden="true" />
+              </label>
+
+              <label
+                className="s-toggle-card compact span-2"
+                title={t.workspace.dialogueDashesHint}
+              >
+                <span className="s-toggle-meta">
+                  <span className="s-toggle-title">
+                    {t.workspace.dialogueDashes}
+                  </span>
+                  <span className="s-toggle-hint">
+                    {t.workspace.dialogueDashesHint}
+                  </span>
                 </span>
-              </span>
-              <input
-                id="s-remove-fillers"
-                type="checkbox"
-                checked={jobOptions.removeFillers !== false}
-                onChange={(e) =>
-                  setJobOptions({ removeFillers: e.target.checked })
-                }
-                hidden
-              />
-              <span className="s-switch" aria-hidden="true" />
-            </label>
+                <input
+                  id="s-dialogue-dashes"
+                  type="checkbox"
+                  checked={dialogueDashes}
+                  onChange={(e) => {
+                    const enabled = e.target.checked;
+                    updateSegmentRules({ dialogueDashes: enabled });
+                    void updateConfig({
+                      defaultSegmentRules: {
+                        ...config.defaultSegmentRules,
+                        dialogueDashes: enabled,
+                      },
+                    });
+                  }}
+                  hidden
+                />
+                <span className="s-switch" aria-hidden="true" />
+              </label>
+            </div>
 
             <div className="s-glossary-box">
               <div className="s-glossary-top">
-                <span className="s-label">
-                  {lang === "en" ? "Glossary" : "Pojmovnik (Glossary)"}
-                </span>
-                <div className="s-inline-add">
-                  <input
-                    id="s-glossary-input"
-                    className="s-input"
-                    type="text"
-                    value={glossaryInput}
-                    onChange={(e) => setGlossaryInput(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter") {
-                        e.preventDefault();
-                        handleAddGlossaryTerm();
-                      }
-                    }}
-                    placeholder={
-                      lang === "en"
-                        ? "Add term or A -> B..."
-                        : "Dodaj pojam (ili A -> B)..."
-                    }
-                  />
-                  <button
-                    id="s-glossary-add"
-                    className="s-mini-btn info compact"
-                    type="button"
-                    title={t.workspace.glossaryAddBtn}
-                    onClick={handleAddGlossaryTerm}
-                  >
-                    +
-                  </button>
-                </div>
-              </div>
-              <div id="s-glossary-chips" className="s-glossary-chips">
-                {glossaryEntries.map(([term, target]) => (
-                  <span key={term} className="s-chip">
-                    <span>
-                      {term === target ? term : `${term} → ${target}`}
-                    </span>
-                    <button
-                      type="button"
-                      title={`Ukloni "${term}"`}
-                      onClick={() => handleRemoveGlossaryTerm(term)}
-                    >
-                      ×
-                    </button>
+                <button
+                  type="button"
+                  id="s-glossary-toggle"
+                  className="s-glossary-header-btn"
+                  aria-expanded={glossaryExpanded}
+                  onClick={() => setGlossaryExpanded((prev) => !prev)}
+                >
+                  <span className="s-glossary-chevron" aria-hidden="true">
+                    {glossaryExpanded ? "▾" : "▸"}
                   </span>
-                ))}
+                  <span className="s-label">
+                    {t.workspace.glossarySharedTitle}
+                  </span>
+                  <span className="s-glossary-count">
+                    {glossaryEntries.length === 1
+                      ? t.workspace.glossaryOneTerm
+                      : t.workspace.glossaryTermsCount.replace(
+                          "{count}",
+                          String(glossaryEntries.length),
+                        )}
+                  </span>
+                </button>
+
+                {glossaryExpanded && glossaryEntries.length > 0 && (
+                  <button
+                    type="button"
+                    className="s-mini-btn compact danger"
+                    onClick={() => setJobOptions({ glossary: {} })}
+                  >
+                    {t.workspace.glossaryClear}
+                  </button>
+                )}
               </div>
+
+              {glossaryExpanded && (
+                <div className="s-glossary-drawer-body">
+                  <div className="s-inline-add full">
+                    <input
+                      id="s-glossary-input"
+                      className="s-input"
+                      type="text"
+                      value={glossaryInput}
+                      onChange={(e) => setGlossaryInput(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") {
+                          e.preventDefault();
+                          handleAddGlossaryTerm();
+                        }
+                      }}
+                      placeholder={
+                        lang === "en"
+                          ? "Add term or A -> B..."
+                          : "Dodaj pojam (ili A -> B)..."
+                      }
+                    />
+                    <button
+                      id="s-glossary-add"
+                      className="s-mini-btn info compact"
+                      type="button"
+                      title={t.workspace.glossaryAddBtn}
+                      onClick={handleAddGlossaryTerm}
+                    >
+                      +
+                    </button>
+                  </div>
+                  <div id="s-glossary-chips" className="s-glossary-chips">
+                    {glossaryEntries.map(([term, target]) => (
+                      <span key={term} className="s-chip">
+                        <span>
+                          {term === target ? term : `${term} → ${target}`}
+                        </span>
+                        <button
+                          type="button"
+                          title={`Ukloni "${term}"`}
+                          onClick={() => handleRemoveGlossaryTerm(term)}
+                        >
+                          ×
+                        </button>
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              )}
             </div>
           </div>
         )}
@@ -1513,6 +1654,52 @@ export function SettingsPanel() {
               </div>
             </div>
 
+            <div className="s-field">
+              <span className="s-label">{t.export.multiClipModeLabel}</span>
+              <div
+                className="s-seg"
+                role="group"
+                aria-label={t.export.multiClipModeLabel}
+              >
+                <button
+                  type="button"
+                  className={`s-seg-btn js-exp-multiclip-btn${
+                    multiClipExportMode === "unified" ? " active-info" : ""
+                  }`}
+                  data-multiclip-mode="unified"
+                  onClick={() =>
+                    void updateConfig({
+                      export: {
+                        ...config.export,
+                        multiClipMode: "unified",
+                      },
+                    })
+                  }
+                >
+                  {t.export.multiClipUnified}
+                </button>
+                <button
+                  type="button"
+                  className={`s-seg-btn js-exp-multiclip-btn${
+                    multiClipExportMode === "splitPerClip"
+                      ? " active-info"
+                      : ""
+                  }`}
+                  data-multiclip-mode="splitPerClip"
+                  onClick={() =>
+                    void updateConfig({
+                      export: {
+                        ...config.export,
+                        multiClipMode: "splitPerClip",
+                      },
+                    })
+                  }
+                >
+                  {t.export.multiClipSplit}
+                </button>
+              </div>
+            </div>
+
             <div className="s-grid-2">
               <label className="s-toggle-card tall">
                 <span className="s-toggle-meta">
@@ -1656,7 +1843,7 @@ export function SettingsPanel() {
           </div>
         )}
 
-        {/* TAB 6: OPŠTE */}
+        {/* TAB 5: OPŠTE */}
         {activeTab === "opste" && (
           <div id="pane-opste" className="s-pane">
             <div className="s-grid-2">
@@ -1735,68 +1922,63 @@ export function SettingsPanel() {
               </div>
             </div>
 
-            <div className="s-grid-2">
-              <div className="s-field">
-                <span className="s-label">{t.setup.storageMode}</span>
-                <div className="s-readonly-box" title={storageDataDir}>
-                  <span className="s-readonly-path">
-                    {storageMode} • {storageDataDir}
-                  </span>
-                  <span
-                    className="s-pill-green"
-                    style={{ padding: "0 6px", fontSize: "9.5px" }}
-                  >
-                    {lang === "en" ? "Active" : "Aktivan"}
-                  </span>
-                </div>
-              </div>
-
-              <div className="s-field">
-                <span className="s-label">
-                  {lang === "en" ? "Session Recovery" : "Oporavak sesije"}
+            <div className="s-field">
+              <span className="s-label">{t.setup.storageMode}</span>
+              <div className="s-readonly-box" title={storageDataDir}>
+                <span className="s-readonly-path">
+                  {storageMode} • {storageDataDir}
                 </span>
-                <label className="s-toggle-card">
-                  <span className="s-toggle-meta">
-                    <span className="s-toggle-title">
-                      {t.settings.autoCheckpoints}
-                    </span>
-                  </span>
-                  <input
-                    id="s-auto-cp"
-                    type="checkbox"
-                    checked={config.autoCheckpoints !== false}
-                    onChange={(e) =>
-                      void updateConfig({ autoCheckpoints: e.target.checked })
-                    }
-                    hidden
-                  />
-                  <span className="s-switch" aria-hidden="true" />
-                </label>
+                <span
+                  className="s-pill-green"
+                  style={{ padding: "0 6px", fontSize: "9.5px" }}
+                >
+                  {lang === "en" ? "Active" : "Aktivan"}
+                </span>
               </div>
             </div>
 
-            <label className="s-toggle-card">
-              <span className="s-toggle-meta">
-                <span className="s-toggle-title">
-                  {t.settings.autoProbeOnImport}
+            <div className="s-grid-2">
+              <label className="s-toggle-card compact">
+                <span className="s-toggle-meta">
+                  <span className="s-toggle-title">
+                    {t.settings.autoCheckpoints}
+                  </span>
                 </span>
-                <span className="s-toggle-hint">
-                  {t.settings.autoProbeOnImportHint}
+                <input
+                  id="s-auto-cp"
+                  type="checkbox"
+                  checked={config.autoCheckpoints !== false}
+                  onChange={(e) =>
+                    void updateConfig({ autoCheckpoints: e.target.checked })
+                  }
+                  hidden
+                />
+                <span className="s-switch" aria-hidden="true" />
+              </label>
+
+              <label
+                className="s-toggle-card compact"
+                title={t.settings.autoProbeOnImportHint}
+              >
+                <span className="s-toggle-meta">
+                  <span className="s-toggle-title">
+                    {t.settings.autoProbeOnImport}
+                  </span>
                 </span>
-              </span>
-              <input
-                id="s-auto-probe"
-                type="checkbox"
-                checked={config.autoProbeOnImport !== false}
-                onChange={(e) =>
-                  void updateConfig({
-                    autoProbeOnImport: e.target.checked,
-                  })
-                }
-                hidden
-              />
-              <span className="s-switch" aria-hidden="true" />
-            </label>
+                <input
+                  id="s-auto-probe"
+                  type="checkbox"
+                  checked={config.autoProbeOnImport !== false}
+                  onChange={(e) =>
+                    void updateConfig({
+                      autoProbeOnImport: e.target.checked,
+                    })
+                  }
+                  hidden
+                />
+                <span className="s-switch" aria-hidden="true" />
+              </label>
+            </div>
 
             {checkpoints.length > 0 && (
               <div className="s-action-row">
@@ -1842,251 +2024,6 @@ export function SettingsPanel() {
               </div>
             )}
 
-            {
-              /* Privacy & Telemetry Opt-In (v0.5.0 GDPR / ZZPL) */
-            }
-            {(() => {
-              const hasConsent =
-                (config.privacyConsentVersion ?? 0) >=
-                CURRENT_PRIVACY_CONSENT_VERSION;
-              const effectiveCrash = isEffectiveCrashReportingEnabled(config);
-              const effectiveMetrics =
-                hasConsent && Boolean(config.shareAnonymousUsageMetrics);
-              const effectiveTraining =
-                hasConsent && Boolean(config.shareAnonymizedTranslationEdits);
-              const needsUpgradeConfirmation =
-                config.hasCompletedSetup && !hasConsent;
-
-              const handleTogglePayloadInspector = () => {
-                const nextOpen = !showPayloadInspector;
-                setShowPayloadInspector(nextOpen);
-                if (nextOpen && !samplePayloads && !loadingPayloads) {
-                  setLoadingPayloads(true);
-                  void getTelemetrySamplePayloads()
-                    .then((res) => setSamplePayloads(res))
-                    .catch(() => {})
-                    .finally(() => setLoadingPayloads(false));
-                }
-              };
-
-              return (
-                <>
-                  {needsUpgradeConfirmation && (
-                    <div
-                      id="s-privacy-upgrade-banner"
-                      className="s-keyring-banner"
-                      role="status"
-                    >
-                      <div className="flex items-center justify-between gap-2">
-                        <div className="s-keyring-banner-title">
-                          {t.privacy.upgradeBannerTitle}
-                        </div>
-                        <button
-                          type="button"
-                          id="s-btn-confirm-privacy"
-                          className="s-mini-btn compact accent"
-                          onClick={() =>
-                            void updateConfig({
-                              privacyConsentVersion:
-                                CURRENT_PRIVACY_CONSENT_VERSION,
-                              autoSendCrashReports: effectiveCrash,
-                              shareAnonymousUsageMetrics: effectiveMetrics,
-                              shareAnonymizedTranslationEdits: effectiveTraining,
-                            })
-                          }
-                        >
-                          {t.privacy.upgradeConfirmBtn}
-                        </button>
-                      </div>
-                      <div className="s-keyring-banner-hint">
-                        {t.privacy.upgradeBannerBody}
-                      </div>
-                    </div>
-                  )}
-
-                  <div className="s-glossary-box">
-                    <div className="s-glossary-top">
-                      <span className="s-label">{t.privacy.sectionTitle}</span>
-                      <button
-                        id="s-btn-inspect-payload"
-                        type="button"
-                        className="s-mini-btn compact info"
-                        onClick={handleTogglePayloadInspector}
-                      >
-                        {showPayloadInspector
-                          ? t.privacy.hidePayloadBtn
-                          : t.privacy.inspectPayloadBtn}
-                      </button>
-                    </div>
-                    <p className="text-[10.5px] leading-snug text-slate-400">
-                      {t.privacy.offlineGuarantee}
-                    </p>
-
-                    <label className="s-toggle-card">
-                      <span className="s-toggle-meta">
-                        <span className="s-toggle-title">
-                          {t.privacy.autoSendCrashReports}
-                        </span>
-                        <span className="s-toggle-hint">
-                          {t.privacy.autoSendCrashReportsHint}
-                        </span>
-                      </span>
-                      <input
-                        id="s-auto-crash-reports"
-                        type="checkbox"
-                        checked={effectiveCrash}
-                        onChange={(e) =>
-                          void updateConfig({
-                            privacyConsentVersion:
-                              CURRENT_PRIVACY_CONSENT_VERSION,
-                            autoSendCrashReports: e.target.checked,
-                          })
-                        }
-                        hidden
-                      />
-                      <span className="s-switch" aria-hidden="true" />
-                    </label>
-
-                    <label className="s-toggle-card">
-                      <span className="s-toggle-meta">
-                        <span className="s-toggle-title">
-                          {t.privacy.shareAnonymousUsageMetrics}
-                        </span>
-                        <span className="s-toggle-hint">
-                          {t.privacy.shareAnonymousUsageMetricsHint}
-                        </span>
-                      </span>
-                      <input
-                        id="s-share-usage-metrics"
-                        type="checkbox"
-                        checked={effectiveMetrics}
-                        onChange={(e) =>
-                          void updateConfig({
-                            privacyConsentVersion:
-                              CURRENT_PRIVACY_CONSENT_VERSION,
-                            shareAnonymousUsageMetrics: e.target.checked,
-                          })
-                        }
-                        hidden
-                      />
-                      <span className="s-switch" aria-hidden="true" />
-                    </label>
-
-                    <label className="s-toggle-card">
-                      <span className="s-toggle-meta">
-                        <span className="s-toggle-title">
-                          {t.privacy.shareAnonymizedTranslationEdits}
-                        </span>
-                        <span className="s-toggle-hint">
-                          {t.privacy.shareAnonymizedTranslationEditsHint}
-                        </span>
-                      </span>
-                      <input
-                        id="s-share-training-edits"
-                        type="checkbox"
-                        checked={effectiveTraining}
-                        onChange={(e) =>
-                          void updateConfig({
-                            privacyConsentVersion:
-                              CURRENT_PRIVACY_CONSENT_VERSION,
-                            shareAnonymizedTranslationEdits: e.target.checked,
-                          })
-                        }
-                        hidden
-                      />
-                      <span className="s-switch" aria-hidden="true" />
-                    </label>
-
-                    <label className="s-toggle-card">
-                      <span className="s-toggle-meta">
-                        <span className="s-toggle-title">
-                          {t.privacy.autoCheckUpdates}
-                        </span>
-                        <span className="s-toggle-hint">
-                          {t.privacy.autoCheckUpdatesHint}
-                        </span>
-                      </span>
-                      <input
-                        id="s-auto-check-updates"
-                        type="checkbox"
-                        checked={config.autoCheckUpdates !== false}
-                        onChange={(e) =>
-                          void updateConfig({
-                            autoCheckUpdates: e.target.checked,
-                          })
-                        }
-                        hidden
-                      />
-                      <span className="s-switch" aria-hidden="true" />
-                    </label>
-
-                    {showPayloadInspector && (
-                      <div className="mt-1 space-y-2 rounded-md border border-slate-800 bg-slate-950 p-2.5">
-                        {loadingPayloads ? (
-                          <div className="text-[11px] text-slate-400">
-                            {t.privacy.loadingPayload}
-                          </div>
-                        ) : (
-                          <>
-                            {samplePayloads?.telemetryDisabledByEnv && (
-                              <div className="rounded border border-amber-500/40 bg-amber-950/35 px-2.5 py-1 text-[10.5px] text-amber-200">
-                                {t.privacy.envDisabledNotice}
-                              </div>
-                            )}
-                            <div className="flex flex-wrap gap-1">
-                              {(
-                                [
-                                  ["crash", t.privacy.sampleCrashTab],
-                                  ["metrics", t.privacy.sampleMetricsTab],
-                                  ["training", t.privacy.sampleTrainingTab],
-                                ] as const
-                              ).map(([tabKey, label]) => (
-                                <button
-                                  key={tabKey}
-                                  type="button"
-                                  className={`s-mini-btn compact${
-                                    sampleTab === tabKey ? " info" : ""
-                                  }`}
-                                  onClick={() => setSampleTab(tabKey)}
-                                >
-                                  {label}
-                                </button>
-                              ))}
-                            </div>
-                            <pre className="max-h-44 overflow-auto rounded border border-slate-800 bg-slate-900/70 p-2 font-mono text-[10.5px] leading-relaxed text-emerald-200">
-                              {JSON.stringify(
-                                sampleTab === "crash"
-                                  ? samplePayloads?.crashReport
-                                  : sampleTab === "training"
-                                    ? samplePayloads?.trainingPair
-                                    : samplePayloads?.jobAndEditMetrics,
-                                null,
-                                2,
-                              )}
-                            </pre>
-                          </>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                </>
-              );
-            })()}
-
-            <div className="s-action-row">
-              <span id="s-bug-report-status" className="s-note">
-                {t.settings.bugReportRowLabel}
-              </span>
-              <button
-                id="s-btn-report-bug"
-                className="s-mini-btn info"
-                type="button"
-                onClick={() => setBugReportOpen(true)}
-              >
-                {t.settings.bugReportRowBtn}
-              </button>
-            </div>
-
             <div className="s-action-row">
               <span id="s-update-status" className="s-note">
                 {availableUpdateVersion
@@ -2099,12 +2036,229 @@ export function SettingsPanel() {
               </span>
               <button
                 id="s-btn-check-updates"
-                className="s-mini-btn info"
+                className="s-mini-btn compact info"
                 type="button"
                 onClick={() => setUpdaterOpen(true)}
               >
                 {t.updater.checkBtn}
               </button>
+            </div>
+
+            <div className="s-action-row">
+              <span id="s-bug-report-status" className="s-note">
+                {t.settings.bugReportRowLabel}
+              </span>
+              <button
+                id="s-btn-report-bug"
+                className="s-mini-btn compact info"
+                type="button"
+                onClick={() => setBugReportOpen(true)}
+              >
+                {t.settings.bugReportRowBtn}
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* TAB 6: PRIVATNOST */}
+        {activeTab === "privatnost" && (
+          <div id="pane-privatnost" className="s-pane">
+            {needsUpgradeConfirmation && (
+              <div
+                id="s-privacy-upgrade-banner"
+                className="s-keyring-banner"
+                role="status"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <div className="s-keyring-banner-title">
+                    {t.privacy.upgradeBannerTitle}
+                  </div>
+                  <button
+                    type="button"
+                    id="s-btn-confirm-privacy"
+                    className="s-mini-btn compact accent"
+                    onClick={() =>
+                      void updateConfig({
+                        privacyConsentVersion: CURRENT_PRIVACY_CONSENT_VERSION,
+                        autoSendCrashReports: effectiveCrash,
+                        shareAnonymousUsageMetrics: effectiveMetrics,
+                        shareAnonymizedTranslationEdits: effectiveTraining,
+                      })
+                    }
+                  >
+                    {t.privacy.upgradeConfirmBtn}
+                  </button>
+                </div>
+                <div className="s-keyring-banner-hint">
+                  {t.privacy.upgradeBannerBody}
+                </div>
+              </div>
+            )}
+
+            <div className="s-glossary-box">
+              <div className="s-glossary-top">
+                <span className="s-label">{t.privacy.sectionTitle}</span>
+                <button
+                  id="s-btn-inspect-payload"
+                  type="button"
+                  className="s-mini-btn compact info"
+                  onClick={handleTogglePayloadInspector}
+                >
+                  {showPayloadInspector
+                    ? t.privacy.hidePayloadBtn
+                    : t.privacy.inspectPayloadBtn}
+                </button>
+              </div>
+              <p className="s-privacy-copy">{t.privacy.offlineGuarantee}</p>
+
+              {samplePayloads?.telemetryDisabledByEnv && (
+                <div
+                  id="s-privacy-env-killswitch"
+                  className="s-env-killswitch"
+                  role="status"
+                >
+                  {t.privacy.envDisabledNotice}
+                </div>
+              )}
+
+              <label className="s-toggle-card">
+                <span className="s-toggle-meta">
+                  <span className="s-toggle-title">
+                    {t.privacy.autoSendCrashReports}
+                  </span>
+                  <span className="s-toggle-hint">
+                    {t.privacy.autoSendCrashReportsHint}
+                  </span>
+                </span>
+                <input
+                  id="s-auto-crash-reports"
+                  type="checkbox"
+                  checked={effectiveCrash}
+                  onChange={(e) =>
+                    void updateConfig({
+                      privacyConsentVersion: CURRENT_PRIVACY_CONSENT_VERSION,
+                      autoSendCrashReports: e.target.checked,
+                    })
+                  }
+                  hidden
+                />
+                <span className="s-switch" aria-hidden="true" />
+              </label>
+
+              <label className="s-toggle-card">
+                <span className="s-toggle-meta">
+                  <span className="s-toggle-title">
+                    {t.privacy.shareAnonymousUsageMetrics}
+                  </span>
+                  <span className="s-toggle-hint">
+                    {t.privacy.shareAnonymousUsageMetricsHint}
+                  </span>
+                </span>
+                <input
+                  id="s-share-usage-metrics"
+                  type="checkbox"
+                  checked={effectiveMetrics}
+                  onChange={(e) =>
+                    void updateConfig({
+                      privacyConsentVersion: CURRENT_PRIVACY_CONSENT_VERSION,
+                      shareAnonymousUsageMetrics: e.target.checked,
+                    })
+                  }
+                  hidden
+                />
+                <span className="s-switch" aria-hidden="true" />
+              </label>
+
+              <label className="s-toggle-card">
+                <span className="s-toggle-meta">
+                  <span className="s-toggle-title">
+                    {t.privacy.shareAnonymizedTranslationEdits}
+                  </span>
+                  <span className="s-toggle-hint">
+                    {t.privacy.shareAnonymizedTranslationEditsHint}
+                  </span>
+                </span>
+                <input
+                  id="s-share-training-edits"
+                  type="checkbox"
+                  checked={effectiveTraining}
+                  onChange={(e) =>
+                    void updateConfig({
+                      privacyConsentVersion: CURRENT_PRIVACY_CONSENT_VERSION,
+                      shareAnonymizedTranslationEdits: e.target.checked,
+                    })
+                  }
+                  hidden
+                />
+                <span className="s-switch" aria-hidden="true" />
+              </label>
+
+              <label className="s-toggle-card">
+                <span className="s-toggle-meta">
+                  <span className="s-toggle-title">
+                    {t.privacy.autoCheckUpdates}
+                  </span>
+                  <span className="s-toggle-hint">
+                    {t.privacy.autoCheckUpdatesHint}
+                  </span>
+                </span>
+                <input
+                  id="s-auto-check-updates"
+                  type="checkbox"
+                  checked={config.autoCheckUpdates !== false}
+                  onChange={(e) =>
+                    void updateConfig({
+                      autoCheckUpdates: e.target.checked,
+                    })
+                  }
+                  hidden
+                />
+                <span className="s-switch" aria-hidden="true" />
+              </label>
+
+              {showPayloadInspector && (
+                <div className="s-payload-inspector">
+                  {loadingPayloads ? (
+                    <div className="text-[11px] text-slate-400">
+                      {t.privacy.loadingPayload}
+                    </div>
+                  ) : (
+                    <>
+                      <div className="flex flex-wrap gap-1">
+                        {(
+                          [
+                            ["crash", t.privacy.sampleCrashTab],
+                            ["metrics", t.privacy.sampleMetricsTab],
+                            ["training", t.privacy.sampleTrainingTab],
+                          ] as const
+                        ).map(([tabKey, label]) => (
+                          <button
+                            key={tabKey}
+                            type="button"
+                            className={`s-mini-btn compact${
+                              sampleTab === tabKey ? " info" : ""
+                            }`}
+                            onClick={() => setSampleTab(tabKey)}
+                          >
+                            {label}
+                          </button>
+                        ))}
+                      </div>
+                      <pre className="s-payload-pre">
+                        {JSON.stringify(
+                          sampleTab === "crash"
+                            ? samplePayloads?.crashReport
+                            : sampleTab === "training"
+                              ? samplePayloads?.trainingPair
+                              : samplePayloads?.jobAndEditMetrics,
+                          null,
+                          2,
+                        )}
+                      </pre>
+                    </>
+                  )}
+                </div>
+              )}
             </div>
           </div>
         )}
