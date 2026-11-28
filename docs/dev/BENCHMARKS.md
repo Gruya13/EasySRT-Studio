@@ -79,5 +79,32 @@ Spot inspection across the generated `.sr.srt` tracks revealed clear behavioral 
 7. **Per-Cue `max_chars` CPS Budget & 1-Click "Auto-Fit CPS" (`CondenseCps`)**: Embeds calculated per-cue `max_chars` limits inside LLM payloads and provides targeted rewriting (`condense_project_cps`) that skips compliant batches.
 8. **Pipelined Cloud Batch & Two-Phase Local Offline Batch (`appStore`, `pipeline::run_local_llm_batch`)**: Overlaps GPU Whisper transcription of file `i + 1` with asynchronous Cloud API translation of file `i` (`28.4x` real-time), while offline batches transcribe all queued files first and reuse a single warm `LlamaServerGuard`.
 9. **Dual-Column Source ASR Correction (`JobOptions.correct_source_asr`, `pipeline::translator`)**: Single-pass structured translation mode (`{"1": {"source": "...", "text": "..."}}`) fixing obvious phonetic/homophone speech-to-text slips in `cue.source_text` alongside `cue.translated_text`.
-10. **Cinema Dual-Pane Editor & `100%–2000%` Streaming Timeline (`DualEditorBand`, `WaveformTimeline`)**: Side-by-side Source & Translation editing with independent font-size controls, `600 ms` debounced checkpoint autosave, zero-base64 Web Audio + scoped `assetProtocol` / blob streaming playback across Linux WebKitGTK and Windows WebView2, and cursor-anchored wheel zoom up to `2000%`.
-11. **Defense-in-Depth Security & Supply-Chain Hardening (`storage.rs`, `setup_manager.rs`, `ci.yml`, `release.yml`)**: Strict Tauri v2 CSP, OS Keyring + RAM session / opt-in DPAPI & encrypted local vault, `CustomOpenAi` HTTPS/SSRF validation with zero redirects, ephemeral `llama-server` bearer auth, SHA-256 + HTTPS download allowlists, SHA-pinned GitHub Actions, and `npm audit` + `cargo audit` CI gates.
+10. **Cinema Dual-Pane Editor & `100%–2000%` Streaming Timeline (`DualEditorBand`, `WaveformTimeline`)**: Side-by-side Source & Translation editing with independent font-size controls, `600 ms` debounced checkpoint autosave, zero-base64 Web Audio + loopback HTTP/1.1 Range streaming (`127.0.0.1` `206 Partial Content` + lossless MP3 `Xing`/`Info` remuxing) across Linux WebKitGTK and Windows WebView2, `DENSE_TIMELINE_DOM_CLIP_LIMIT = 180` canvas virtualization, and cursor-anchored wheel zoom up to `2000%`.
+11. **Defense-in-Depth Security & Supply-Chain Hardening (`storage.rs`, `setup_manager.rs`, `media_server.rs`, `ci.yml`, `release.yml`)**: Strict Tauri v2 CSP, OS Keyring + RAM session / opt-in DPAPI & encrypted local vault, `CustomOpenAi` HTTPS/SSRF validation with zero redirects, ephemeral `llama-server` bearer auth, `MediaServer` `MAX_REGISTERED_ENTRIES = 16` + Origin/Range hardening, SHA-256 + HTTPS download allowlists, SHA-pinned GitHub Actions, and `npm audit` + `cargo audit` CI gates.
+
+---
+
+## 5. Multi-Genre Serbian Linguistic Quality & Regression Rubric
+
+To evaluate prompt updates, segmenter changes, and local GGUF (`gemma-3-4b-it-Q4_K_M` or newer) vs. Cloud (`deepseek-chat`) translation parity without overfitting to any single sample clip, EasySRT Studio defines a standardized **6-Axis Serbian Linguistic Quality & Regression Rubric** across **4 representative genres**.
+
+### Evaluation Genres (Local Gitignored Corpus)
+Reference human subtitles and multi-genre test recordings are stored strictly outside tracked source, prompt, and documentation files (e.g., under gitignored `test/`). Production prompts, dictionaries, and docs must **never** embed verbatim test-clip sentences.
+
+| # | Genre | Key Evaluation Focus |
+| :-: | :--- | :--- |
+| **1** | **Broadcast Interview** | Press-conference / sports Q&A combining polite `Vi` addressing with living contemporary Ekavian spoken syntax (`da` + present). |
+| **2** | **Long-Form Podcast** | `45–60` min peer `ti` dialogue testing zero cross-batch `Vi`/`ti` drift, micro-cue coalescence, ASR echo dedupe, filler cleanup, and domain proper nouns. |
+| **3** | **Documentary / News** | Standard Ekavian broadcast register, impersonal/reflexive constructions, and zero English semantic calques. |
+| **4** | **Narrative Monologue** | Expressive cadence, Wackernagel enclitic rhythm, cross-cue capitalization, and natural Serbian clause wrapping. |
+
+### 6-Axis Quality Rubric (`1–5` Score per Axis per Clip)
+
+| Axis | Evaluation Criteria |
+| :--- | :--- |
+| **1. Register & Address Consistency** | Accurate project-locked `Vi` vs. `ti` selection (`Auto` probe or explicit override) with zero intra-turn or cross-batch address drift. |
+| **2. Ekavian Purity & Morphology** | Zero Ijekavian/Croatian lexical leakage; correct Serbian verb transitivity, case government, `-ov/-ev/-in` possessive capitalization, and unpalatalized foreign masculine `-k/-g/-h` vocatives. |
+| **3. Anti-Calque & Idiomatic Naturalness** | Pragmatic idiomatic Serbian instead of literal English verb/phrase calques or stacked adverb pleonasms. |
+| **4. Enclitic Placement & Segmentation Integrity** | Wackernagel second-slot enclitic fidelity, micro-cue coalescence (`coalesce_same_speaker_micro_cues`), bound-prefix protection (`is_bound_prefix_token`), dangling function-word shifting, and zero ASR echo duplicates. |
+| **5. Serbian Orthography & Punctuation** | Clean Serbian punctuation with zero English initial-conjunction commas (`I,`, `Tako da,`), accurate cross-cue sentence capitalization (`fix_cross_cue_sentence_capitalization`), and consistent direct-speech quotes / optional dialogue dashes (`- `). |
+| **6. Subtitle Readability & CPS Compliance** | Balanced `1–4` line wrapping (`<= 42` chars Standard / `<= 20` chars Reels), `>= 80 ms` inter-cue breathing gaps, and comfortable reading speed within target CPS budgets. |

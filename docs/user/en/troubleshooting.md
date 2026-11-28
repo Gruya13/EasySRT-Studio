@@ -37,14 +37,22 @@ Quick solutions for GPU acceleration, local AI memory limits, API key security, 
 
 ---
 
-## 4. Audio Playback, Waveforms & Session Recovery
+## 4. Audio Playback, Multi-Clip Timeline & Window Controls
 
+- **Long MP3 / audio playback stalls or refuses to seek on Linux WebKitGTK:**
+  - Long audio and video files stream from an ephemeral `127.0.0.1` HTTP/1.1 byte-range (`206 Partial Content`) server protected by a per-session token and Origin validation rather than `blob:` URLs or full-file IPC copies.
+  - MP3 files encoded without a `Xing` / `Info` / `VBRI` seek header are losslessly remuxed via FFmpeg (`-c:a copy -write_xing 1`) so GStreamer `playbin3` seeks accurately without dropping past ~25 minutes. Make sure `ffmpeg` is installed on Linux (or run **Settings → Models → Manager**).
 - **Waveform or audio playback does not start or triggers unexpected background resume:**
   - Ensure system `ffmpeg` is installed. EasySRT Studio uses lazy `<audio>` attachment, clears `navigator.mediaSession` when paused (`MPRIS` / Windows `SMTC` isolation), and suspends its Web `AudioContext` on pause so external media keys or dictation tools cannot resume background audio unexpectedly.
-- **Duplicate titlebars on Windows 10/11:**
-  - Studio uses a frameless custom titlebar (`decorations: false`) maximized into the OS taskbar work area cleanly.
+- **Multi-clip sequence boundaries, reordering, or Split Per Clip export:**
+  - Multi-part clips (`01.mp3`, `02.mp3`, …) placed on Track 1 snap magnetically (`gapBeforeMs = 0`) and are concatenated into one unified `16 kHz` WAV during transcription so sentences spanning file cuts are preserved intact.
+  - If you reorder or remove clips *after* cues were already generated, confirm the timeline prompt (or re-run **Run Sequence**) so timestamps stay aligned with Track 1. For separate per-file subtitles starting at `00:00:00,000`, switch Export Mode to **`Split Per Clip`**.
+  - On dense projects (`> 180` visible cues), the timeline automatically virtualizes DOM cue nodes onto the HiDPI canvas overview—zoom in with the mouse wheel or toolbar zoom slider to inspect individual handles smoothly.
+- **Windows 11 borderless dragging, taskbar fit, or timeline zoom / `Space` shortcuts:**
+  - Drag any empty region of the custom frameless top bar (`38 px`) with the left mouse button to move the window, or double-click empty header space to maximize/restore. Restored windows clamp default height (`720 px`) so they fit cleanly above the Windows 11 taskbar on `1366×768` / `1280×800` laptops.
+  - Zoom the timeline from **100% to 2000%** using the **mouse wheel** over the timeline or the **`-` / `+` buttons and zoom slider** in the timeline toolbar. Pressing `Space` / `Shift+Space` outside text fields (including virtual/on-screen keyboards) always controls timeline playback.
 - **What happens if the app closes or my PC restarts mid-job?**
-  - Every transcription and every translated batch is saved atomically to your local `checkpoints/` folder (and manual cue edits autosave after `600 ms`). Reopen EasySRT Studio and resume your project from the **Checkpoints / History** view without re-running finished batches.
+  - Every transcription and every translated batch is saved atomically to your local `checkpoints/` folder (and manual cue edits autosave after `600 ms`). Reopen EasySRT Studio and resume your project from **Settings → General → Saved Sessions** without re-running finished batches.
 
 ---
 
@@ -63,8 +71,8 @@ Quick solutions for GPU acceleration, local AI memory limits, API key security, 
   - Launch EasySRT Studio with either **`DO_NOT_TRACK=1`** or **`EASYSRT_TELEMETRY_URL=off`** (also accepts `""`, `none`, or `disabled`).
   - Both kill-switches immediately block all crash, performance, structural, and edit-pair uploads, suppress automatic 24-hour startup update checks, and route manual **Check for Updates** requests directly to GitHub Releases (`github.com`) instead of `easysrt-telemetry.ig-systems.rs`.
 - **How do I turn off automatic 24-hour update checks in the UI?**
-  - Open **Settings → General** and toggle off **Automatically check for updates on startup (once every 24h)** (`autoCheckUpdates`). You can still check manually anytime from the **Updates** modal.
+  - Open **Settings → Privacy** and toggle off **Automatically check for updates on startup (once every 24h)** (`autoCheckUpdates`). You can still check manually anytime from **Settings → General → Updates** or the version pill in the top bar.
 - **Why did automatic crash reporting turn off after upgrading from `v0.4.0`?**
-  - Starting in `v0.5.0`, crash reports and all telemetry tiers require explicit opt-in consent (`privacyConsentVersion >= 1`). Open **Settings → General** to review the live JSON sample inspector and enable only the tiers you wish to share.
+  - Starting in `v0.5.0`, crash reports and all telemetry tiers require explicit opt-in consent (`privacyConsentVersion >= 1`). Open **Settings → Privacy** to review the live JSON sample inspector and enable only the tiers you wish to share.
 - **What if the telemetry update proxy is unreachable on my network?**
   - The Rust backend updater automatically falls back from `easysrt-telemetry.ig-systems.rs/v1/update/latest.json` to `https://github.com/Gruya13/EasySRT-Studio/releases/latest/download/latest.json` and verifies `minisign` signatures identically.
