@@ -2,11 +2,12 @@
 
 use crate::media_server::MediaServerState;
 use crate::models::{
-    ApiKeyStatus, AppConfig, BugReportRequest, CatalogItemKind, CatalogManifest,
+    AddressForm, ApiKeyStatus, AppConfig, BugReportRequest, CatalogItemKind, CatalogManifest,
     CrashReportRequest, CustomModelEntry, DiagnosticsPreview, ExportOptions, ExportResult,
     InstalledComponentStatus, JobOptions, MediaProbeResult, PlaybackMediaSource,
     ReportSubmitResult, SegmentRules, SerbianScript, SetupStatus, SubtitleCue, SubtitleProject,
-    TelemetrySamplePayloads, TranslationProviderKind, UpdateCheckResult, WaveformPreviewData,
+    TelemetrySamplePayloads, TimelineAudioClip, TranslationProviderKind, UpdateCheckResult,
+    WaveformPreviewData,
 };
 use crate::pipeline::{self, PipelineState};
 use crate::{diagnostics, setup_manager, storage};
@@ -182,6 +183,7 @@ pub async fn try_load_companion_subtitles(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn transcribe_audio(
     app: AppHandle,
     state: State<'_, PipelineState>,
@@ -189,10 +191,21 @@ pub async fn transcribe_audio(
     options: JobOptions,
     job_id: Option<String>,
     topic_context: Option<String>,
+    timeline_clips: Option<Vec<TimelineAudioClip>>,
+    suggested_address: Option<AddressForm>,
 ) -> Result<SubtitleProject, String> {
-    pipeline::transcribe_audio(&app, state.inner(), audio_path, options, job_id, topic_context)
-        .await
-        .map_err(map_err)
+    let _ = suggested_address;
+    pipeline::transcribe_audio(
+        &app,
+        state.inner(),
+        audio_path,
+        options,
+        job_id,
+        topic_context,
+        timeline_clips,
+    )
+    .await
+    .map_err(map_err)
 }
 
 #[tauri::command]
@@ -208,8 +221,9 @@ pub async fn translate_project(
     app: AppHandle,
     state: State<'_, PipelineState>,
     project: SubtitleProject,
+    suggested_address: Option<AddressForm>,
 ) -> Result<SubtitleProject, String> {
-    pipeline::translate_project(&app, state.inner(), project)
+    pipeline::translate_project(&app, state.inner(), project, suggested_address)
         .await
         .map_err(map_err)
 }
@@ -237,6 +251,7 @@ pub async fn condense_project_cps(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn run_full_pipeline(
     app: AppHandle,
     state: State<'_, PipelineState>,
@@ -244,10 +259,21 @@ pub async fn run_full_pipeline(
     options: JobOptions,
     job_id: Option<String>,
     topic_context: Option<String>,
+    timeline_clips: Option<Vec<TimelineAudioClip>>,
+    suggested_address: Option<AddressForm>,
 ) -> Result<SubtitleProject, String> {
-    pipeline::run_full_pipeline(&app, state.inner(), audio_path, options, job_id, topic_context)
-        .await
-        .map_err(map_err)
+    pipeline::run_full_pipeline(
+        &app,
+        state.inner(),
+        audio_path,
+        options,
+        job_id,
+        topic_context,
+        timeline_clips,
+        suggested_address,
+    )
+    .await
+    .map_err(map_err)
 }
 
 #[tauri::command]

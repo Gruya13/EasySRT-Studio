@@ -15,10 +15,10 @@ pub mod translator;
 pub mod whisper;
 
 use crate::models::{
-    AddressForm, AppConfig, CatalogItemKind, ExportOptions, ExportResult, JobMetricsPayload,
-    JobOptions, JobPhase, JobProgressEvent, SegmentPreset, SegmentRules, SerbianScript,
-    SubtitleCue, SubtitleProject, TranslationProviderKind, TranslationStyle, VramTier,
-    EVENT_JOB_PROGRESS,
+    recompute_magnetic_clip_offsets, AddressForm, AppConfig, CatalogItemKind, ExportOptions,
+    ExportResult, JobMetricsPayload, JobOptions, JobPhase, JobProgressEvent, SegmentPreset,
+    SegmentRules, SerbianScript, SubtitleCue, SubtitleProject, TimelineAudioClip,
+    TranslationProviderKind, TranslationStyle, VramTier, EVENT_JOB_PROGRESS,
 };
 use crate::pipeline::translator::{BatchOperation, LlmEndpointConfig};
 use crate::{diagnostics, hardware, setup_manager, storage};
@@ -435,12 +435,21 @@ fn annotate_speaker_changes(wav_path: &Path, whisper_out: &mut whisper::WhisperO
     }
 }
 
+struct TempWavGuard(std::path::PathBuf);
+
+impl Drop for TempWavGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
 async fn transcribe_audio_with_flag(
     app: &AppHandle,
     job_id: &str,
     audio_path: &str,
     options: JobOptions,
     topic_context: Option<String>,
+    timeline_clips: Option<Vec<TimelineAudioClip>>,
     cancel_flag: &Arc<AtomicBool>,
 ) -> Result<(SubtitleProject, WhisperStageStats)> {
     let ffmpeg_bin = setup_manager::resolve_binary_path(app, CatalogItemKind::Ffmpeg)?;
@@ -450,27 +459,76 @@ async fn transcribe_audio_with_flag(
     let vad_model = setup_manager::resolve_vad_model_path(app)?;
     let storage_paths = storage::resolve_storage_paths(app, None)?;
 
-    let input_path = Path::new(audio_path);
+    let mut normalized_clips = timeline_clips.unwrap_or_default();
+    if !normalized_clips.is_empty() {
+        recompute_magnetic_clip_offsets(&mut normalized_clips);
+    }
+
+    let use_multiclip_concat = normalized_clips.len() > 1
+        || normalized_clips
+            .first()
+            .is_some_and(|clip| clip.gap_before_ms > 0);
+
+    let effective_audio_path = if !audio_path.trim().is_empty() {
+        audio_path.to_string()
+    } else if let Some(first) = normalized_clips.first() {
+        first.audio_path.clone()
+    } else {
+        return Err(anyhow!("No audio path or timeline clips provided"));
+    };
+
+    let input_path = Path::new(&effective_audio_path);
     let audio_file_name = input_path
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("audio.wav")
         .to_string();
 
-    emit_job_progress(
-        app,
-        job_id,
-        JobPhase::ConvertingAudio,
-        5.0,
-        format!("Converting {audio_file_name} to 16 kHz mono WAV..."),
-    );
-
-    let temp_wav = Path::new(&storage_paths.data_dir)
-        .join("temp")
-        .join(format!("{job_id}.16k.wav"));
-
-    let converted =
-        ffmpeg::convert_to_16khz_mono_wav(&ffmpeg_bin, input_path, &temp_wav, cancel_flag).await?;
+    let temp_dir = Path::new(&storage_paths.data_dir).join("temp");
+    let (temp_wav, converted_duration_ms) = if use_multiclip_concat {
+        emit_job_progress(
+            app,
+            job_id,
+            JobPhase::ConvertingAudio,
+            5.0,
+            format!(
+                "Assembling {} clips into 16 kHz mono WAV sequence...",
+                normalized_clips.len()
+            ),
+        );
+        let seq_wav = temp_dir.join(format!("{job_id}.seq.16k.wav"));
+        let ffmpeg_for_concat = ffmpeg_bin.clone();
+        let clips_for_concat = normalized_clips.clone();
+        let seq_wav_for_concat = seq_wav.clone();
+        let cancel_for_concat = Arc::clone(cancel_flag);
+        tokio::task::spawn_blocking(move || {
+            ffmpeg::concat_clips_to_16khz_mono_wav(
+                &ffmpeg_for_concat,
+                &clips_for_concat,
+                &seq_wav_for_concat,
+                &cancel_for_concat,
+            )
+        })
+        .await
+        .map_err(|e| anyhow!("Multi-clip FFmpeg task panicked: {e}"))??;
+        let meta = fs::metadata(&seq_wav)?;
+        let dur_ms = ffmpeg::compute_pcm16_mono_16khz_duration_ms(meta.len());
+        (seq_wav, dur_ms)
+    } else {
+        emit_job_progress(
+            app,
+            job_id,
+            JobPhase::ConvertingAudio,
+            5.0,
+            format!("Converting {audio_file_name} to 16 kHz mono WAV..."),
+        );
+        let single_wav = temp_dir.join(format!("{job_id}.16k.wav"));
+        let converted =
+            ffmpeg::convert_to_16khz_mono_wav(&ffmpeg_bin, input_path, &single_wav, cancel_flag)
+                .await?;
+        (converted.wav_path, converted.duration_ms)
+    };
+    let _temp_wav_guard = TempWavGuard(temp_wav.clone());
 
     emit_job_progress(
         app,
@@ -491,7 +549,7 @@ async fn transcribe_audio_with_flag(
         &whisper_bin,
         &whisper_model,
         vad_model.as_deref(),
-        &converted.wav_path,
+        &temp_wav,
         &options.source_language,
         &options.glossary,
         clean_topic_context.as_deref(),
@@ -507,15 +565,14 @@ async fn transcribe_audio_with_flag(
     let whisper_res = match whisper_res {
         Ok(mut whisper_out) => {
             let diarizer_started = Instant::now();
-            annotate_speaker_changes(&converted.wav_path, &mut whisper_out);
+            annotate_speaker_changes(&temp_wav, &mut whisper_out);
             diarizer_elapsed_ms = diarizer_started.elapsed().as_millis() as u64;
             Ok(whisper_out)
         }
         Err(err) => Err(err),
     };
 
-    // Always clean up temporary 16 kHz WAV file
-    let _ = fs::remove_file(&converted.wav_path);
+    drop(_temp_wav_guard);
 
     let whisper_out = whisper_res?;
 
@@ -534,13 +591,42 @@ async fn transcribe_audio_with_flag(
         .enumerate()
         .filter_map(|(idx, word)| word.speaker_change.then_some(idx))
         .collect();
-    let mut cues = segmenter::segment_words_with_options(
-        &whisper_out.words,
-        &rules,
-        &speaker_change_indices,
-        rules.split_on_speaker_change,
-        options.remove_fillers,
-    );
+    let speaker_change_boundaries_ms: Vec<u64> = whisper_out
+        .words
+        .iter()
+        .filter(|word| word.speaker_change)
+        .map(|word| word.start_ms)
+        .collect();
+    let mut cues = if !options.remove_fillers {
+        segmenter::segment_words_with_dialogue_dashes(
+            job_id,
+            &effective_audio_path,
+            &whisper_out.words,
+            &options.target_language,
+            &rules,
+            &whisper_out.vad_intervals,
+            &speaker_change_boundaries_ms,
+            rules.dialogue_dashes,
+        )?
+        .cues
+    } else {
+        let mut raw_cues = segmenter::segment_words_with_options(
+            &whisper_out.words,
+            &rules,
+            &speaker_change_indices,
+            rules.split_on_speaker_change || rules.dialogue_dashes,
+            true,
+        );
+        if rules.dialogue_dashes {
+            segmenter::apply_dialogue_dashes(
+                &mut raw_cues,
+                &speaker_change_boundaries_ms,
+                &rules,
+                true,
+            );
+        }
+        raw_cues
+    };
 
     let detected_or_source = whisper_out
         .detected_language
@@ -550,11 +636,21 @@ async fn transcribe_audio_with_flag(
         cues = convert_cues_script(cues, options.script)?;
     }
 
+    let persisted_clips = if normalized_clips.len() > 1
+        || normalized_clips
+            .first()
+            .is_some_and(|clip| clip.gap_before_ms > 0)
+    {
+        normalized_clips
+    } else {
+        Vec::new()
+    };
+
     let project = SubtitleProject {
         job_id: job_id.to_string(),
-        audio_path: audio_path.to_string(),
+        audio_path: effective_audio_path,
         audio_file_name,
-        duration_ms: converted.duration_ms,
+        duration_ms: converted_duration_ms,
         detected_language: whisper_out.detected_language,
         options: JobOptions {
             segment_rules: rules,
@@ -566,6 +662,7 @@ async fn transcribe_audio_with_flag(
         completed_translation_batches: 0,
         topic_context: clean_topic_context,
         completed_translation_style: None,
+        timeline_clips: persisted_clips,
         error_message: None,
         updated_at: chrono::Utc::now().to_rfc3339(),
     };
@@ -691,18 +788,31 @@ pub(crate) fn resolve_cloud_endpoint(
     }
 }
 
+fn resolve_effective_address_override(
+    configured: AddressForm,
+    suggested_address: Option<AddressForm>,
+) -> Option<AddressForm> {
+    if configured == AddressForm::Auto {
+        suggested_address.filter(|addr| *addr != AddressForm::Auto)
+    } else {
+        None
+    }
+}
+
 async fn execute_llm_operation_with_brief(
     app: &AppHandle,
     project: &mut SubtitleProject,
     operation: BatchOperation,
     phase: JobPhase,
     endpoint: &LlmEndpointConfig,
+    suggested_address: Option<AddressForm>,
     cancel_flag: &Arc<AtomicBool>,
 ) -> Result<()> {
     let job_id = project.job_id.clone();
     let remove_fillers = project.options.remove_fillers;
     let mut merged_glossary: Option<std::collections::BTreeMap<String, String>> = None;
-    let mut inferred_address: Option<AddressForm> = None;
+    let mut inferred_address: Option<AddressForm> =
+        resolve_effective_address_override(project.options.address_form, suggested_address);
 
     if matches!(
         operation,
@@ -731,8 +841,10 @@ async fn execute_llm_operation_with_brief(
                         &brief.domain_glossary,
                     ));
                 }
-                if project.options.address_form == AddressForm::Auto {
-                    inferred_address = brief.suggested_address;
+                if project.options.address_form == AddressForm::Auto && inferred_address.is_none() {
+                    inferred_address = brief
+                        .suggested_address
+                        .filter(|addr| *addr != AddressForm::Auto);
                 }
             }
             Err(err) => {
@@ -769,6 +881,7 @@ async fn run_project_llm_stage_with_asr_stats(
     app: &AppHandle,
     project: &mut SubtitleProject,
     operation: BatchOperation,
+    suggested_address: Option<AddressForm>,
     cancel_flag: &Arc<AtomicBool>,
     asr_stats: Option<&WhisperStageStats>,
 ) -> Result<()> {
@@ -832,7 +945,16 @@ async fn run_project_llm_stage_with_asr_stats(
             other => resolve_cloud_endpoint(app, &config, other)?,
         };
 
-        execute_llm_operation_with_brief(app, project, operation, phase, &endpoint, cancel_flag).await
+        execute_llm_operation_with_brief(
+            app,
+            project,
+            operation,
+            phase,
+            &endpoint,
+            suggested_address,
+            cancel_flag,
+        )
+        .await
     }
     .await;
     let llm_elapsed_ms = llm_started.elapsed().as_millis() as u64;
@@ -879,9 +1001,11 @@ async fn run_project_llm_stage(
     app: &AppHandle,
     project: &mut SubtitleProject,
     operation: BatchOperation,
+    suggested_address: Option<AddressForm>,
     cancel_flag: &Arc<AtomicBool>,
 ) -> Result<()> {
-    run_project_llm_stage_with_asr_stats(app, project, operation, cancel_flag, None).await
+    run_project_llm_stage_with_asr_stats(app, project, operation, suggested_address, cancel_flag, None)
+        .await
 }
 
 pub fn import_subtitle_file(
@@ -908,6 +1032,7 @@ pub async fn transcribe_audio(
     options: JobOptions,
     job_id: Option<String>,
     topic_context: Option<String>,
+    timeline_clips: Option<Vec<TimelineAudioClip>>,
 ) -> Result<SubtitleProject> {
     let _ = state.cancel_active_probe(None).await;
 
@@ -923,6 +1048,7 @@ pub async fn transcribe_audio(
         &audio_path,
         options,
         topic_context,
+        timeline_clips,
         &cancel_flag,
     )
     .await;
@@ -968,13 +1094,42 @@ pub fn resegment_project(
             .enumerate()
             .filter_map(|(idx, word)| word.speaker_change.then_some(idx))
             .collect();
-        let mut new_cues = segmenter::segment_words_with_options(
-            &project.words,
-            &normalized,
-            &speaker_change_indices,
-            normalized.split_on_speaker_change,
-            project.options.remove_fillers,
-        );
+        let speaker_change_boundaries_ms: Vec<u64> = project
+            .words
+            .iter()
+            .filter(|word| word.speaker_change)
+            .map(|word| word.start_ms)
+            .collect();
+        let mut new_cues = if !project.options.remove_fillers {
+            segmenter::segment_words_with_dialogue_dashes(
+                &project.job_id,
+                &project.audio_path,
+                &project.words,
+                &project.options.target_language,
+                &normalized,
+                &[],
+                &speaker_change_boundaries_ms,
+                normalized.dialogue_dashes,
+            )?
+            .cues
+        } else {
+            let mut raw_cues = segmenter::segment_words_with_options(
+                &project.words,
+                &normalized,
+                &speaker_change_indices,
+                normalized.split_on_speaker_change || normalized.dialogue_dashes,
+                true,
+            );
+            if normalized.dialogue_dashes {
+                segmenter::apply_dialogue_dashes(
+                    &mut raw_cues,
+                    &speaker_change_boundaries_ms,
+                    &normalized,
+                    true,
+                );
+            }
+            raw_cues
+        };
         let detected_or_source = project
             .detected_language
             .as_deref()
@@ -1021,13 +1176,20 @@ pub async fn translate_project(
     app: &AppHandle,
     state: &PipelineState,
     mut project: SubtitleProject,
+    suggested_address: Option<AddressForm>,
 ) -> Result<SubtitleProject> {
     let _ = state.cancel_active_probe(None).await;
 
     let job_id = project.job_id.clone();
     let cancel_flag = state.register_job(&job_id).await;
-    let res =
-        run_project_llm_stage(app, &mut project, BatchOperation::Translate, &cancel_flag).await;
+    let res = run_project_llm_stage(
+        app,
+        &mut project,
+        BatchOperation::Translate,
+        suggested_address,
+        &cancel_flag,
+    )
+    .await;
     state.finish_job(&job_id).await;
     res?;
 
@@ -1050,8 +1212,14 @@ pub async fn polish_project(
 
     let job_id = project.job_id.clone();
     let cancel_flag = state.register_job(&job_id).await;
-    let res =
-        run_project_llm_stage(app, &mut project, BatchOperation::PolishSerbian, &cancel_flag).await;
+    let res = run_project_llm_stage(
+        app,
+        &mut project,
+        BatchOperation::PolishSerbian,
+        None,
+        &cancel_flag,
+    )
+    .await;
     state.finish_job(&job_id).await;
     res?;
 
@@ -1074,8 +1242,14 @@ pub async fn condense_project_cps(
 
     let job_id = project.job_id.clone();
     let cancel_flag = state.register_job(&job_id).await;
-    let res =
-        run_project_llm_stage(app, &mut project, BatchOperation::CondenseCps, &cancel_flag).await;
+    let res = run_project_llm_stage(
+        app,
+        &mut project,
+        BatchOperation::CondenseCps,
+        None,
+        &cancel_flag,
+    )
+    .await;
     state.finish_job(&job_id).await;
     res?;
 
@@ -1089,6 +1263,7 @@ pub async fn condense_project_cps(
     Ok(project)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn run_full_pipeline(
     app: &AppHandle,
     state: &PipelineState,
@@ -1096,6 +1271,8 @@ pub async fn run_full_pipeline(
     options: JobOptions,
     job_id: Option<String>,
     topic_context: Option<String>,
+    timeline_clips: Option<Vec<TimelineAudioClip>>,
+    suggested_address: Option<AddressForm>,
 ) -> Result<SubtitleProject> {
     let _ = state.cancel_active_probe(None).await;
 
@@ -1113,6 +1290,7 @@ pub async fn run_full_pipeline(
             &audio_path,
             options,
             topic_context,
+            timeline_clips,
             &cancel_flag,
         )
         .await?;
@@ -1125,6 +1303,7 @@ pub async fn run_full_pipeline(
                     app,
                     &mut project,
                     operation,
+                    suggested_address,
                     &cancel_flag,
                     Some(&asr_stats),
                 )
@@ -1327,6 +1506,7 @@ pub async fn run_local_llm_batch(
                     operation,
                     phase,
                     &endpoint,
+                    None,
                     cancel_flag,
                 )
                 .await;
@@ -1582,6 +1762,7 @@ mod tests {
             completed_translation_batches: 0,
             topic_context: None,
             completed_translation_style: None,
+            timeline_clips: Vec::new(),
             error_message: None,
             updated_at: "2026-11-22T18:00:00Z".to_string(),
         };
@@ -1914,6 +2095,7 @@ EOF
             completed_translation_batches: 0,
             topic_context: None,
             completed_translation_style: None,
+            timeline_clips: Vec::new(),
             error_message: None,
             updated_at: chrono::Utc::now().to_rfc3339(),
         };
@@ -1996,6 +2178,7 @@ EOF
             include_source_srt: true,
             formats: vec![ExportFormat::Srt, ExportFormat::Vtt, ExportFormat::Txt],
             utf8_bom: true,
+            multi_clip_mode: crate::models::MultiClipExportMode::Unified,
         };
         let export_res = exporter::export_project_files(&project, &export_opts).unwrap();
         assert_eq!(export_res.written_files.len(), 4);
@@ -2081,6 +2264,7 @@ EOF
             completed_translation_batches: 0,
             topic_context: None,
             completed_translation_style: None,
+            timeline_clips: Vec::new(),
             error_message: None,
             updated_at: "2026-11-22T22:00:00Z".to_string(),
         };
@@ -2229,6 +2413,7 @@ http.server.HTTPServer(("127.0.0.1", port), Handler).serve_forever()
             completed_translation_batches: 0,
             topic_context: None,
             completed_translation_style: None,
+            timeline_clips: Vec::new(),
             error_message: None,
             updated_at: "2026-11-22T22:00:00Z".to_string(),
         };
@@ -2255,6 +2440,7 @@ http.server.HTTPServer(("127.0.0.1", port), Handler).serve_forever()
             completed_translation_batches: 0,
             topic_context: None,
             completed_translation_style: None,
+            timeline_clips: Vec::new(),
             error_message: None,
             updated_at: "2026-11-22T22:00:00Z".to_string(),
         };
@@ -2341,6 +2527,7 @@ http.server.HTTPServer(("127.0.0.1", port), Handler).serve_forever()
             completed_translation_batches: 0,
             topic_context: None,
             completed_translation_style: None,
+            timeline_clips: Vec::new(),
             error_message: None,
             updated_at: "2026-11-24T22:00:00Z".to_string(),
         };
@@ -2462,6 +2649,7 @@ http.server.HTTPServer(("127.0.0.1", port), Handler).serve_forever()
             completed_translation_batches: 0,
             topic_context: None,
             completed_translation_style: None,
+            timeline_clips: Vec::new(),
             error_message: None,
             updated_at: "2026-11-25T10:00:00Z".to_string(),
         };
@@ -2527,5 +2715,134 @@ http.server.HTTPServer(("127.0.0.1", port), Handler).serve_forever()
             resolve_llm_model_label(&cfg, TranslationProviderKind::DeepSeek),
             "deepseek-chat"
         );
+    }
+
+    #[test]
+    fn resolve_effective_address_override_locks_probe_only_when_auto() {
+        assert_eq!(
+            resolve_effective_address_override(AddressForm::Auto, Some(AddressForm::PoliteVi)),
+            Some(AddressForm::PoliteVi)
+        );
+        assert_eq!(
+            resolve_effective_address_override(AddressForm::Auto, Some(AddressForm::InformalTi)),
+            Some(AddressForm::InformalTi)
+        );
+        assert_eq!(
+            resolve_effective_address_override(AddressForm::Auto, Some(AddressForm::Auto)),
+            None
+        );
+        assert_eq!(
+            resolve_effective_address_override(AddressForm::Auto, None),
+            None
+        );
+        // Explicit user choice must not be overridden by probe suggestion
+        assert_eq!(
+            resolve_effective_address_override(
+                AddressForm::InformalTi,
+                Some(AddressForm::PoliteVi)
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_effective_address_override(
+                AddressForm::PoliteVi,
+                Some(AddressForm::InformalTi)
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn temp_wav_guard_removes_sequence_file_on_drop() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "easysrt_temp_wav_guard_{}",
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir_all(&temp_dir).unwrap();
+        let seq_wav = temp_dir.join("job-123.seq.16k.wav");
+        fs::write(&seq_wav, b"RIFF").unwrap();
+        assert!(seq_wav.is_file());
+
+        {
+            let _guard = TempWavGuard(seq_wav.clone());
+        }
+        assert!(!seq_wav.exists());
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn resegment_project_preserves_dialogue_dashes_and_applies_speaker_dashes() {
+        let mut words = vec![
+            TimedWord {
+                start_ms: 0,
+                end_ms: 300,
+                text: "Ćao,".to_string(),
+                probability: 0.99,
+                speaker_change: false,
+            },
+            TimedWord {
+                start_ms: 320,
+                end_ms: 700,
+                text: "Marko.".to_string(),
+                probability: 0.99,
+                speaker_change: false,
+            },
+            TimedWord {
+                start_ms: 900,
+                end_ms: 1200,
+                text: "Ćao,".to_string(),
+                probability: 0.99,
+                speaker_change: true,
+            },
+            TimedWord {
+                start_ms: 1220,
+                end_ms: 1650,
+                text: "Ana!".to_string(),
+                probability: 0.99,
+                speaker_change: false,
+            },
+        ];
+        words[2].speaker_change = true;
+
+        let project = SubtitleProject {
+            job_id: "job-dashes-reseg".to_string(),
+            audio_path: "/tmp/dialog.wav".to_string(),
+            audio_file_name: "dialog.wav".to_string(),
+            duration_ms: 2000,
+            detected_language: Some("sr".to_string()),
+            options: JobOptions::default(),
+            words,
+            cues: vec![],
+            phase: JobPhase::Completed,
+            completed_translation_batches: 0,
+            topic_context: None,
+            completed_translation_style: None,
+            timeline_clips: Vec::new(),
+            error_message: None,
+            updated_at: "2026-11-28T12:00:00Z".to_string(),
+        };
+
+        let dashed = resegment_project(
+            project.clone(),
+            SegmentRules {
+                preset: SegmentPreset::Standard,
+                dialogue_dashes: true,
+                ..SegmentRules::default()
+            },
+        )
+        .unwrap();
+        assert!(dashed.options.segment_rules.dialogue_dashes);
+        assert!(
+            dashed
+                .cues
+                .iter()
+                .any(|c| c.source_text.contains("- Ćao, Ana!")),
+            "expected dialogue dash when dialogue_dashes=true, got: {:?}",
+            dashed.cues
+        );
+
+        let plain = resegment_project(project, SegmentRules::default()).unwrap();
+        assert!(!plain.options.segment_rules.dialogue_dashes);
+        assert!(plain.cues.iter().all(|c| !c.source_text.starts_with("- ")));
     }
 }

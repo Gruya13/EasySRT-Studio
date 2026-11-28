@@ -163,6 +163,8 @@ pub struct SegmentRules {
     pub max_cps: f64,
     #[serde(default = "default_split_on_speaker_change")]
     pub split_on_speaker_change: bool,
+    #[serde(default)]
+    pub dialogue_dashes: bool,
 }
 
 impl Default for SegmentRules {
@@ -175,6 +177,7 @@ impl Default for SegmentRules {
             max_duration_ms: 7000,
             max_cps: 17.0,
             split_on_speaker_change: default_split_on_speaker_change(),
+            dialogue_dashes: false,
         }
     }
 }
@@ -255,6 +258,14 @@ pub enum ExportFormat {
     Txt,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum MultiClipExportMode {
+    #[default]
+    Unified,
+    SplitPerClip,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExportOptions {
@@ -263,6 +274,8 @@ pub struct ExportOptions {
     pub include_source_srt: bool,
     pub formats: Vec<ExportFormat>,
     pub utf8_bom: bool,
+    #[serde(default)]
+    pub multi_clip_mode: MultiClipExportMode,
 }
 
 impl Default for ExportOptions {
@@ -273,6 +286,7 @@ impl Default for ExportOptions {
             include_source_srt: false,
             formats: vec![ExportFormat::Srt],
             utf8_bom: false,
+            multi_clip_mode: MultiClipExportMode::default(),
         }
     }
 }
@@ -481,6 +495,18 @@ pub enum JobPhase {
     Failed,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TimelineAudioClip {
+    pub clip_id: String,
+    pub audio_path: String,
+    pub audio_file_name: String,
+    pub timeline_start_ms: u64,
+    pub duration_ms: u64,
+    #[serde(default)]
+    pub gap_before_ms: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SubtitleProject {
@@ -498,8 +524,48 @@ pub struct SubtitleProject {
     pub topic_context: Option<String>,
     #[serde(default)]
     pub completed_translation_style: Option<TranslationStyle>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub timeline_clips: Vec<TimelineAudioClip>,
     pub error_message: Option<String>,
     pub updated_at: String,
+}
+
+/// Returns the effective clip sequence for `project`, synthesizing a 1-clip entry from
+/// `audio_path` / `audio_file_name` / `duration_ms` for legacy single-file checkpoints.
+pub fn effective_timeline_clips(project: &SubtitleProject) -> Vec<TimelineAudioClip> {
+    if !project.timeline_clips.is_empty() {
+        return project.timeline_clips.clone();
+    }
+    if project.audio_path.trim().is_empty() {
+        return Vec::new();
+    }
+    let audio_file_name = if !project.audio_file_name.trim().is_empty() {
+        project.audio_file_name.clone()
+    } else {
+        std::path::Path::new(&project.audio_path)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("audio")
+            .to_string()
+    };
+    vec![TimelineAudioClip {
+        clip_id: format!("{}-clip-0", project.job_id),
+        audio_path: project.audio_path.clone(),
+        audio_file_name,
+        timeline_start_ms: 0,
+        duration_ms: project.duration_ms,
+        gap_before_ms: 0,
+    }]
+}
+
+/// Recomputes each clip's `timeline_start_ms` magnetically (`prev_end_ms + clip.gap_before_ms`).
+pub fn recompute_magnetic_clip_offsets(clips: &mut [TimelineAudioClip]) {
+    let mut cursor_ms = 0u64;
+    for clip in clips.iter_mut() {
+        cursor_ms = cursor_ms.saturating_add(clip.gap_before_ms);
+        clip.timeline_start_ms = cursor_ms;
+        cursor_ms = cursor_ms.saturating_add(clip.duration_ms);
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1160,5 +1226,143 @@ mod tests {
             serde_json::from_value::<PlaybackMediaSource>(playback_val).unwrap(),
             playback_src
         );
+    }
+
+    #[test]
+    fn v060_multiclip_and_dialogue_dashes_contracts_and_legacy_compat() {
+        // 1. SegmentRules.dialogue_dashes defaults to false (even when omitted in legacy JSON)
+        let default_rules = SegmentRules::default();
+        assert!(!default_rules.dialogue_dashes);
+
+        let legacy_rules: SegmentRules = serde_json::from_value(json!({
+            "preset": "standard",
+            "maxCharsPerLine": 42,
+            "maxLines": 2,
+            "minDurationMs": 1000,
+            "maxDurationMs": 7000,
+            "maxCps": 17.0
+        }))
+        .unwrap();
+        assert!(!legacy_rules.dialogue_dashes);
+        assert_eq!(
+            serde_json::to_value(&legacy_rules).unwrap().get("dialogueDashes"),
+            Some(&json!(false))
+        );
+
+        let enabled_dashes: SegmentRules = serde_json::from_value(json!({
+            "preset": "standard",
+            "maxCharsPerLine": 42,
+            "maxLines": 2,
+            "minDurationMs": 1000,
+            "maxDurationMs": 7000,
+            "maxCps": 17.0,
+            "dialogueDashes": true
+        }))
+        .unwrap();
+        assert!(enabled_dashes.dialogue_dashes);
+
+        // 2. MultiClipExportMode camelCase + ExportOptions backward compat
+        assert_eq!(MultiClipExportMode::default(), MultiClipExportMode::Unified);
+        assert_eq!(
+            serde_json::to_value(MultiClipExportMode::Unified).unwrap(),
+            json!("unified")
+        );
+        assert_eq!(
+            serde_json::to_value(MultiClipExportMode::SplitPerClip).unwrap(),
+            json!("splitPerClip")
+        );
+        let legacy_export: ExportOptions = serde_json::from_value(json!({
+            "outputDir": null,
+            "saveBesideAudio": true,
+            "includeSourceSrt": false,
+            "formats": ["srt"],
+            "utf8Bom": false
+        }))
+        .unwrap();
+        assert_eq!(legacy_export.multi_clip_mode, MultiClipExportMode::Unified);
+        assert_eq!(
+            serde_json::to_value(&legacy_export).unwrap().get("multiClipMode"),
+            Some(&json!("unified"))
+        );
+
+        // 3. TimelineAudioClip serde roundtrip & magnetic offset calculation
+        let mut clips = vec![
+            TimelineAudioClip {
+                clip_id: "c1".to_string(),
+                audio_path: "/media/part1.mp3".to_string(),
+                audio_file_name: "part1.mp3".to_string(),
+                timeline_start_ms: 123,
+                duration_ms: 5_000,
+                gap_before_ms: 0,
+            },
+            TimelineAudioClip {
+                clip_id: "c2".to_string(),
+                audio_path: "/media/part2.wav".to_string(),
+                audio_file_name: "part2.wav".to_string(),
+                timeline_start_ms: 0,
+                duration_ms: 4_000,
+                gap_before_ms: 250,
+            },
+            TimelineAudioClip {
+                clip_id: "c3".to_string(),
+                audio_path: "/media/part3.mp3".to_string(),
+                audio_file_name: "part3.mp3".to_string(),
+                timeline_start_ms: 0,
+                duration_ms: 3_000,
+                gap_before_ms: 0,
+            },
+        ];
+        recompute_magnetic_clip_offsets(&mut clips);
+        assert_eq!(clips[0].timeline_start_ms, 0);
+        assert_eq!(clips[1].timeline_start_ms, 5_250);
+        assert_eq!(clips[2].timeline_start_ms, 9_250);
+
+        let clip_val = serde_json::to_value(&clips[1]).unwrap();
+        assert_eq!(clip_val.get("clipId"), Some(&json!("c2")));
+        assert_eq!(clip_val.get("audioPath"), Some(&json!("/media/part2.wav")));
+        assert_eq!(clip_val.get("audioFileName"), Some(&json!("part2.wav")));
+        assert_eq!(clip_val.get("timelineStartMs"), Some(&json!(5_250)));
+        assert_eq!(clip_val.get("durationMs"), Some(&json!(4_000)));
+        assert_eq!(clip_val.get("gapBeforeMs"), Some(&json!(250)));
+        assert_eq!(
+            serde_json::from_value::<TimelineAudioClip>(clip_val).unwrap(),
+            clips[1]
+        );
+
+        // 4. SubtitleProject legacy checkpoint omits timelineClips on serialize when empty & synthesizes 1-clip sequence
+        let legacy_proj: SubtitleProject = serde_json::from_value(json!({
+            "jobId": "legacy-one",
+            "audioPath": "/tmp/solo.mp3",
+            "audioFileName": "solo.mp3",
+            "durationMs": 8500,
+            "detectedLanguage": "en",
+            "options": JobOptions::default(),
+            "words": [],
+            "cues": [],
+            "phase": "completed",
+            "completedTranslationBatches": 0,
+            "errorMessage": null,
+            "updatedAt": "2026-11-28T10:00:00Z"
+        }))
+        .unwrap();
+        assert!(legacy_proj.timeline_clips.is_empty());
+        assert!(serde_json::to_value(&legacy_proj)
+            .unwrap()
+            .get("timelineClips")
+            .is_none());
+        let eff_legacy = effective_timeline_clips(&legacy_proj);
+        assert_eq!(eff_legacy.len(), 1);
+        assert_eq!(eff_legacy[0].audio_path, "/tmp/solo.mp3");
+        assert_eq!(eff_legacy[0].duration_ms, 8500);
+        assert_eq!(eff_legacy[0].timeline_start_ms, 0);
+
+        let mut multi_proj = legacy_proj;
+        multi_proj.timeline_clips = clips.clone();
+        multi_proj.duration_ms = 12_250;
+        let multi_val = serde_json::to_value(&multi_proj).unwrap();
+        assert!(multi_val.get("timelineClips").is_some());
+        let roundtripped: SubtitleProject = serde_json::from_value(multi_val).unwrap();
+        assert_eq!(roundtripped.timeline_clips, clips);
+        assert_eq!(effective_timeline_clips(&roundtripped), clips);
     }
 }

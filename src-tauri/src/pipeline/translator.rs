@@ -2588,6 +2588,7 @@ mod tests {
             completed_translation_batches: 0,
             topic_context: None,
             completed_translation_style: None,
+            timeline_clips: Vec::new(),
             error_message: None,
             updated_at: "2026-11-22T18:00:00Z".to_string(),
         }
@@ -3110,6 +3111,7 @@ mod tests {
             completed_translation_batches: 0,
             topic_context: None,
             completed_translation_style: None,
+            timeline_clips: Vec::new(),
             error_message: None,
             updated_at: "2026-11-22T22:00:00Z".to_string(),
         };
@@ -4187,6 +4189,7 @@ mod tests {
             max_duration_ms: 3500,
             max_cps: 18.0,
             split_on_speaker_change: true,
+            dialogue_dashes: false,
         };
         let mut full_next = vec![
             SubtitleCue {

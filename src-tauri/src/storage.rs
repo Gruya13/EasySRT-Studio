@@ -1522,6 +1522,7 @@ mod tests {
             completed_translation_batches: 1,
             topic_context: None,
             completed_translation_style: Some(crate::models::TranslationStyle::Natural),
+            timeline_clips: Vec::new(),
             error_message: None,
             updated_at: "2026-11-22T10:00:00Z".to_string(),
         }
@@ -2157,6 +2158,93 @@ mod tests {
             .unwrap()
             .exists());
         assert!(save_baseline_cues_for_paths(&paths, "../escape", &baseline).is_err());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn timeline_clips_roundtrip_and_legacy_checkpoint_compatibility() {
+        use crate::models::{
+            effective_timeline_clips, recompute_magnetic_clip_offsets, TimelineAudioClip,
+        };
+
+        let base = make_temp_dir("multiclip_cp");
+        let paths = resolve_storage_paths_from_root(&base, StorageMode::Installed, None).unwrap();
+
+        let mut clips = vec![
+            TimelineAudioClip {
+                clip_id: "clip-1".to_string(),
+                audio_path: "/tmp/01.mp3".to_string(),
+                audio_file_name: "01.mp3".to_string(),
+                timeline_start_ms: 999,
+                duration_ms: 4_000,
+                gap_before_ms: 0,
+            },
+            TimelineAudioClip {
+                clip_id: "clip-2".to_string(),
+                audio_path: "/tmp/02.mp3".to_string(),
+                audio_file_name: "02.mp3".to_string(),
+                timeline_start_ms: 999,
+                duration_ms: 3_500,
+                gap_before_ms: 500,
+            },
+        ];
+        recompute_magnetic_clip_offsets(&mut clips);
+        assert_eq!(clips[0].timeline_start_ms, 0);
+        assert_eq!(clips[1].timeline_start_ms, 4_500);
+
+        let mut multi_proj = sample_project("job-multiclip-01");
+        multi_proj.duration_ms = 8_000;
+        multi_proj.timeline_clips = clips.clone();
+        save_checkpoint_for_paths(&paths, &multi_proj).unwrap();
+
+        let loaded = load_checkpoint_for_paths(&paths, "job-multiclip-01").unwrap();
+        assert_eq!(loaded.timeline_clips, clips);
+        assert_eq!(effective_timeline_clips(&loaded), clips);
+
+        // Legacy 1-file checkpoint without `timelineClips` or `dialogueDashes`
+        let cp_path = Path::new(&paths.data_dir)
+            .join("checkpoints")
+            .join("legacy-single-clip.easysrt.json");
+        let legacy_json = serde_json::json!({
+            "jobId": "legacy-single-clip",
+            "audioPath": "/tmp/legacy.mp3",
+            "audioFileName": "legacy.mp3",
+            "durationMs": 12000,
+            "detectedLanguage": "en",
+            "options": {
+                "sourceLanguage": "en",
+                "targetLanguage": "sr",
+                "script": "latin",
+                "segmentRules": {
+                    "preset": "standard",
+                    "maxCharsPerLine": 42,
+                    "maxLines": 2,
+                    "minDurationMs": 1000,
+                    "maxDurationMs": 7000,
+                    "maxCps": 17.0
+                },
+                "glossary": {},
+                "polishSerbian": true,
+                "providerOverride": null
+            },
+            "words": [],
+            "cues": [],
+            "phase": "completed",
+            "completedTranslationBatches": 0,
+            "errorMessage": null,
+            "updatedAt": "2026-11-22T12:00:00Z"
+        });
+        fs::write(&cp_path, serde_json::to_vec_pretty(&legacy_json).unwrap()).unwrap();
+
+        let legacy_loaded = load_checkpoint_for_paths(&paths, "legacy-single-clip").unwrap();
+        assert!(!legacy_loaded.options.segment_rules.dialogue_dashes);
+        assert!(legacy_loaded.timeline_clips.is_empty());
+        let effective = effective_timeline_clips(&legacy_loaded);
+        assert_eq!(effective.len(), 1);
+        assert_eq!(effective[0].audio_path, "/tmp/legacy.mp3");
+        assert_eq!(effective[0].timeline_start_ms, 0);
+        assert_eq!(effective[0].duration_ms, 12000);
 
         let _ = fs::remove_dir_all(&base);
     }

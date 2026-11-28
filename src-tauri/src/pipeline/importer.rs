@@ -329,6 +329,7 @@ pub fn import_subtitle_path(path: &Path, options: &JobOptions) -> Result<Subtitl
         completed_translation_batches: 0,
         topic_context: None,
         completed_translation_style: None,
+        timeline_clips: Vec::new(),
         error_message: None,
         updated_at: chrono::Utc::now().to_rfc3339(),
     })
@@ -608,6 +609,7 @@ pub fn try_load_companion_subtitles(
         completed_translation_batches: 0,
         topic_context: None,
         completed_translation_style: has_translations.then_some(options.translation_style),
+        timeline_clips: Vec::new(),
         error_message: None,
         updated_at: chrono::Utc::now().to_rfc3339(),
     }))

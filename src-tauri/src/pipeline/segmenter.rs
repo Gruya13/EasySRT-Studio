@@ -64,6 +64,7 @@ pub fn normalize_rules(rules: &SegmentRules) -> SegmentRules {
                 rules.max_cps
             },
             split_on_speaker_change: rules.split_on_speaker_change,
+            dialogue_dashes: rules.dialogue_dashes,
         },
         SegmentPreset::Reels => SegmentRules {
             preset: SegmentPreset::Reels,
@@ -93,6 +94,7 @@ pub fn normalize_rules(rules: &SegmentRules) -> SegmentRules {
                 rules.max_cps
             },
             split_on_speaker_change: rules.split_on_speaker_change,
+            dialogue_dashes: rules.dialogue_dashes,
         },
         SegmentPreset::Custom => SegmentRules {
             preset: SegmentPreset::Custom,
@@ -106,6 +108,7 @@ pub fn normalize_rules(rules: &SegmentRules) -> SegmentRules {
                 rules.max_cps
             },
             split_on_speaker_change: rules.split_on_speaker_change,
+            dialogue_dashes: rules.dialogue_dashes,
         },
     }
 }
@@ -1585,6 +1588,7 @@ pub fn segment_words_with_dialogue_dashes(
         completed_translation_batches: 0,
         topic_context: None,
         completed_translation_style: None,
+        timeline_clips: Vec::new(),
         error_message: None,
         updated_at: chrono::Utc::now().to_rfc3339(),
     })
@@ -3030,6 +3034,7 @@ mod tests {
             max_duration_ms: 3000,
             max_cps: 18.0,
             split_on_speaker_change: true,
+            dialogue_dashes: false,
         };
         let cues = segment_words(&words, &rules);
         assert!(cues.len() >= 2);
@@ -4437,6 +4442,7 @@ mod tests {
             max_duration_ms: 5000,
             max_cps: 18.0,
             split_on_speaker_change: true,
+            dialogue_dashes: false,
         };
         let words = vec![
             word(0, 350, "Bio"),
