@@ -6,6 +6,7 @@ import { readFileSync } from "node:fs";
 import { describe, it } from "node:test";
 import {
   CHECKPOINT_AUTOSAVE_DEBOUNCE_MS,
+  DEFAULT_SEGMENT_RULES,
   createAppStore,
   getTranslationStyleCacheStatus,
   type AppStoreDeps,
@@ -590,8 +591,13 @@ describe("appStore v0.4.0 behaviors", () => {
       suggestedStyle: "natural",
       error: null,
     });
+    assert.equal(
+      store.getState().activeProject,
+      null,
+      "enqueueAudioFiles must stage in Media Bin without auto-loading onto empty timeline",
+    );
     assert.equal(store.getState().probeResults[firstJobId]?.estimatedSpeakers, 2);
-    assert.equal(store.getState().activeProject?.topicContext, "AI podcast");
+    assert.equal(store.getState().probeResults[firstJobId]?.topic, "AI podcast");
 
     // Clicking Run MUST call cancelMediaProbe(null) BEFORE starting transcription
     await store.getState().startBatchPipeline("full");
@@ -1151,5 +1157,165 @@ describe("appStore v0.4.0 behaviors", () => {
       true,
       "Switching to customOpenAi should auto-enable correctSourceAsr",
     );
+  });
+
+  it("defaults dialogueDashes to false and export.multiClipMode to unified on initApp", async () => {
+    assert.equal(DEFAULT_SEGMENT_RULES.dialogueDashes, false);
+
+    const legacyCfg = makeBaseConfig();
+    delete legacyCfg.defaultSegmentRules.dialogueDashes;
+    delete legacyCfg.export.multiClipMode;
+
+    const store = createAppStore(
+      makeNoopDeps({
+        getConfig: async () => legacyCfg,
+      }),
+    );
+
+    await store.getState().initApp();
+    assert.equal(store.getState().config.defaultSegmentRules.dialogueDashes, false);
+    assert.equal(store.getState().jobOptions.segmentRules.dialogueDashes, false);
+    assert.equal(store.getState().config.export.multiClipMode, "unified");
+
+    // Switching presets preserves dialogueDashes setting cleanly
+    store.getState().updateSegmentRules({ dialogueDashes: true });
+    store.getState().setSegmentPreset("reels");
+    assert.equal(store.getState().jobOptions.segmentRules.dialogueDashes, true);
+  });
+
+  it("stages Media Bin without auto-loading, assembles/reorders magnetic clips, and forwards suggestedAddress", async () => {
+    const observedPipelineArgs: Array<{
+      fn: string;
+      clipCount: number;
+      suggestedAddress: string | null | undefined;
+    }> = [];
+
+    const store = createAppStore(
+      makeNoopDeps({
+        getConfig: async () => makeBaseConfig({ autoProbeOnImport: false }),
+        runFullPipeline: async (
+          audioPath,
+          options,
+          jobId,
+          topicContext,
+          timelineClips,
+          suggestedAddress,
+        ) => {
+          observedPipelineArgs.push({
+            fn: "runFullPipeline",
+            clipCount: timelineClips?.length ?? 0,
+            suggestedAddress,
+          });
+          return makeSampleProject({
+            jobId: jobId ?? "seq-01",
+            audioPath,
+            options,
+            topicContext: topicContext ?? null,
+            timelineClips: timelineClips ?? undefined,
+          });
+        },
+        translateProject: async (project, suggestedAddress) => {
+          observedPipelineArgs.push({
+            fn: "translateProject",
+            clipCount: project.timelineClips?.length ?? 0,
+            suggestedAddress,
+          });
+          return { ...project, phase: "completed" };
+        },
+      }),
+    );
+
+    await store.getState().initApp();
+    store
+      .getState()
+      .enqueueAudioFiles(["/media/part_01.mp3", "/media/part_02.mp3"]);
+
+    // Decoupled Media Bin: timeline remains empty until explicitly added
+    assert.equal(store.getState().batchQueue.length, 2);
+    assert.equal(store.getState().activeProject, null);
+    assert.equal(store.getState().activeJobId, null);
+
+    const [q1, q2] = store.getState().batchQueue;
+    store.setState({
+      probeResults: {
+        [q1.jobId]: {
+          jobId: q1.jobId,
+          audioPath: q1.audioPath,
+          stage: "completed",
+          durationMs: 10000,
+          speechRatio: 0.8,
+          estimatedSpeakers: 2,
+          detectedLanguage: "en",
+          topic: "Interview Part 1",
+          suggestedStyle: "formal",
+          suggestedAddress: "politeVi",
+          error: null,
+        },
+        [q2.jobId]: {
+          jobId: q2.jobId,
+          audioPath: q2.audioPath,
+          stage: "completed",
+          durationMs: 15000,
+          speechRatio: 0.85,
+          estimatedSpeakers: 2,
+          detectedLanguage: "en",
+          topic: "Interview Part 2",
+          suggestedStyle: "formal",
+          suggestedAddress: "politeVi",
+          error: null,
+        },
+      },
+    });
+
+    // Assemble multi-clip sequence onto timeline
+    store.getState().addMediaToTimeline([q1.jobId, q2.jobId]);
+    let seqProj = store.getState().activeProject!;
+    assert.ok(seqProj);
+    assert.equal(seqProj.timelineClips?.length, 2);
+    assert.equal(seqProj.durationMs, 25000);
+    assert.deepEqual(
+      seqProj.timelineClips?.map((c) => [c.audioFileName, c.timelineStartMs]),
+      [
+        ["part_01.mp3", 0],
+        ["part_02.mp3", 10000],
+      ],
+    );
+
+    // Reorder clips magnetically
+    store.getState().reorderTimelineClips(1, 0);
+    seqProj = store.getState().activeProject!;
+    assert.deepEqual(
+      seqProj.timelineClips?.map((c) => [c.audioFileName, c.timelineStartMs]),
+      [
+        ["part_02.mp3", 0],
+        ["part_01.mp3", 15000],
+      ],
+    );
+
+    // Insert gap before second clip
+    const secondClipId = seqProj.timelineClips![1].clipId;
+    store.getState().setTimelineClipGap(secondClipId, 500);
+    assert.equal(store.getState().activeProject?.timelineClips?.[1].timelineStartMs, 15500);
+    assert.equal(store.getState().activeProject?.durationMs, 25500);
+
+    // Run sequence -> forwards timelineClips & suggestedAddress ("politeVi") when addressForm === "auto"
+    await store.getState().runTimelineSequence("full");
+    assert.equal(observedPipelineArgs[0].fn, "runFullPipeline");
+    assert.equal(observedPipelineArgs[0].clipCount, 2);
+    assert.equal(observedPipelineArgs[0].suggestedAddress, "politeVi");
+
+    // Explicit user override ("informalTi") suppresses probe suggestedAddress forwarding
+    store.getState().setJobOptions({ addressForm: "informalTi" });
+    await store.getState().translateActiveProject();
+    assert.equal(observedPipelineArgs[1].fn, "translateProject");
+    assert.equal(observedPipelineArgs[1].suggestedAddress, null);
+
+    // Remove clip from timeline -> shrinks back to 1 clip, removing last clears activeProject
+    const firstClipId = store.getState().activeProject!.timelineClips![0].clipId;
+    store.getState().removeTimelineClip(firstClipId);
+    assert.equal(store.getState().activeProject?.timelineClips?.length, 1);
+    const remainingClipId = store.getState().activeProject!.timelineClips![0].clipId;
+    store.getState().removeTimelineClip(remainingClipId);
+    assert.equal(store.getState().activeProject, null);
   });
 });

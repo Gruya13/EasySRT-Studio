@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import type {
+  AddressForm,
   ApiKeyStatus,
   AppConfig,
   BugReportRequest,
@@ -25,6 +26,7 @@ import type {
   SubtitleCue,
   SubtitleProject,
   TelemetrySamplePayloads,
+  TimelineAudioClip,
   TranslationProviderKind,
   UpdateCheckResult,
   WaveformPreviewData,
@@ -184,6 +186,8 @@ export function transcribeAudio(
   options: JobOptions,
   jobId?: string | null,
   topicContext?: string | null,
+  timelineClips?: TimelineAudioClip[] | null,
+  suggestedAddress?: AddressForm | null,
 ): Promise<SubtitleProject> {
   if (!isTauriRuntime()) {
     return browserFallback.transcribeAudio(
@@ -191,6 +195,8 @@ export function transcribeAudio(
       options,
       jobId,
       topicContext,
+      timelineClips,
+      suggestedAddress,
     );
   }
   return invoke<SubtitleProject>("transcribe_audio", {
@@ -198,6 +204,8 @@ export function transcribeAudio(
     options,
     jobId: jobId ?? null,
     topicContext: topicContext ?? null,
+    timelineClips: timelineClips ?? null,
+    suggestedAddress: suggestedAddress ?? null,
   });
 }
 
@@ -213,11 +221,15 @@ export function resegmentProject(
 
 export function translateProject(
   project: SubtitleProject,
+  suggestedAddress?: AddressForm | null,
 ): Promise<SubtitleProject> {
   if (!isTauriRuntime()) {
-    return browserFallback.translateProject(project);
+    return browserFallback.translateProject(project, suggestedAddress);
   }
-  return invoke<SubtitleProject>("translate_project", { project });
+  return invoke<SubtitleProject>("translate_project", {
+    project,
+    suggestedAddress: suggestedAddress ?? null,
+  });
 }
 
 export function polishProject(
@@ -243,6 +255,8 @@ export function runFullPipeline(
   options: JobOptions,
   jobId?: string | null,
   topicContext?: string | null,
+  timelineClips?: TimelineAudioClip[] | null,
+  suggestedAddress?: AddressForm | null,
 ): Promise<SubtitleProject> {
   if (!isTauriRuntime()) {
     return browserFallback.runFullPipeline(
@@ -250,6 +264,8 @@ export function runFullPipeline(
       options,
       jobId,
       topicContext,
+      timelineClips,
+      suggestedAddress,
     );
   }
   return invoke<SubtitleProject>("run_full_pipeline", {
@@ -257,6 +273,8 @@ export function runFullPipeline(
     options,
     jobId: jobId ?? null,
     topicContext: topicContext ?? null,
+    timelineClips: timelineClips ?? null,
+    suggestedAddress: suggestedAddress ?? null,
   });
 }
 

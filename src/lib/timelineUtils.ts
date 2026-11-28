@@ -1,4 +1,8 @@
-import type { SubtitleCue, SubtitleProject } from "../types/models.ts";
+import type {
+  SubtitleCue,
+  SubtitleProject,
+  TimelineAudioClip,
+} from "../types/models.ts";
 
 export interface ModalFlagsSnapshot {
   isSettingsOpen: boolean;
@@ -82,13 +86,14 @@ export function isTextEntryElement(target: unknown): boolean {
  */
 export function shouldCaptureTimelineSpace(input: {
   code: string;
+  key?: string;
   ctrlKey: boolean;
   metaKey: boolean;
   altKey: boolean;
   target: unknown;
   modalState: ModalFlagsSnapshot;
 }): boolean {
-  if (input.code !== "Space") return false;
+  if (input.code !== "Space" && input.key !== " ") return false;
   if (input.ctrlKey || input.metaKey || input.altKey) return false;
   if (isAnyModalOpen(input.modalState)) return false;
   if (isTextEntryElement(input.target)) return false;
@@ -353,7 +358,7 @@ function extractFileName(path: string): string {
 export function resolveTimelineMediaState(input: {
   activeProject: Pick<
     SubtitleProject,
-    "audioPath" | "audioFileName" | "cues"
+    "audioPath" | "audioFileName" | "cues" | "timelineClips"
   > | null;
   selectedQueueItem: {
     audioPath: string;
@@ -373,13 +378,16 @@ export function resolveTimelineMediaState(input: {
     };
   }
 
+  const firstClip = activeProject?.timelineClips?.[0];
   const rawPath = (
     activeProject?.audioPath?.trim() ||
+    firstClip?.audioPath?.trim() ||
     selectedQueueItem?.audioPath?.trim() ||
     ""
   ).trim();
   const rawName = (
     activeProject?.audioFileName?.trim() ||
+    firstClip?.audioFileName?.trim() ||
     selectedQueueItem?.audioFileName?.trim() ||
     ""
   ).trim();
@@ -592,4 +600,156 @@ export function shouldDecodeIntoWebAudio(input: {
     return false;
   }
   return true;
+}
+
+// ---------------------------------------------------------------------------
+// Multi-Clip Magnetic Timeline Layout Helpers
+// ---------------------------------------------------------------------------
+
+export const MEDIA_BIN_DRAG_MIME = "application/x-easysrt-clips";
+
+export function serializeMediaBinDragPayload(jobIds: string[]): string {
+  return JSON.stringify(jobIds.filter((id) => typeof id === "string" && id.trim().length > 0));
+}
+
+export function parseMediaBinDragPayload(raw: string | null | undefined): string[] {
+  if (!raw || !raw.trim()) return [];
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter((item): item is string => typeof item === "string" && item.trim().length > 0);
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Recomputes `timelineStartMs` deterministically across a clip list (`prevEndMs + gapBeforeMs`)
+ * so magnetic sequences stay free of accidental floating-point or manual drag gaps.
+ */
+export function recomputeMagneticClips(
+  clips: TimelineAudioClip[],
+): TimelineAudioClip[] {
+  let cursorMs = 0;
+  return clips.map((clip) => {
+    const gapBeforeMs =
+      Number.isFinite(clip.gapBeforeMs) && clip.gapBeforeMs > 0
+        ? Math.round(clip.gapBeforeMs)
+        : 0;
+    const durationMs =
+      Number.isFinite(clip.durationMs) && clip.durationMs > 0
+        ? Math.round(clip.durationMs)
+        : 0;
+    const timelineStartMs = cursorMs + gapBeforeMs;
+    cursorMs = timelineStartMs + durationMs;
+    return {
+      ...clip,
+      gapBeforeMs,
+      durationMs,
+      timelineStartMs,
+    };
+  });
+}
+
+/**
+ * Resolves the effective clip sequence for a `SubtitleProject`, transparently wrapping
+ * legacy single-file audio projects (`timelineClips` absent/empty) as a 1-clip sequence.
+ */
+export function getEffectiveTimelineClips(
+  project:
+    | Pick<
+        SubtitleProject,
+        "jobId" | "audioPath" | "audioFileName" | "durationMs" | "timelineClips"
+      >
+    | null
+    | undefined,
+): TimelineAudioClip[] {
+  if (!project) return [];
+  if (project.timelineClips && project.timelineClips.length > 0) {
+    return recomputeMagneticClips(project.timelineClips);
+  }
+  const rawPath = project.audioPath?.trim() ?? "";
+  if (!rawPath || isSubtitleOnlyPath(rawPath)) {
+    return [];
+  }
+  return [
+    {
+      clipId: `clip-${project.jobId || "primary"}`,
+      audioPath: rawPath,
+      audioFileName: project.audioFileName?.trim() || extractFileName(rawPath),
+      timelineStartMs: 0,
+      durationMs:
+        Number.isFinite(project.durationMs) && project.durationMs > 0
+          ? Math.round(project.durationMs)
+          : 0,
+      gapBeforeMs: 0,
+    },
+  ];
+}
+
+export function getTimelineClipsTotalDurationMs(
+  clips: TimelineAudioClip[],
+): number {
+  let maxEnd = 0;
+  for (const clip of clips) {
+    const end = Math.max(0, clip.timelineStartMs) + Math.max(0, clip.durationMs);
+    if (end > maxEnd) maxEnd = end;
+  }
+  return maxEnd;
+}
+
+export interface ClipTimeMatch {
+  clip: TimelineAudioClip;
+  index: number;
+  localMs: number;
+}
+
+/**
+ * Locates the active `TimelineAudioClip`, its array index, and clip-local offset (`localMs`)
+ * for a sequence-global timestamp `ms`. Returns `null` when `ms` falls inside an explicit silence gap.
+ */
+export function findClipForTime(
+  clips: TimelineAudioClip[],
+  ms: number,
+): ClipTimeMatch | null {
+  if (clips.length === 0 || !Number.isFinite(ms)) return null;
+  const safeMs = Math.max(0, ms);
+  for (let i = 0; i < clips.length; i += 1) {
+    const clip = clips[i];
+    const start = Math.max(0, clip.timelineStartMs);
+    const dur = Math.max(0, clip.durationMs);
+    const end = start + dur;
+    const isLast = i === clips.length - 1;
+    if (safeMs >= start && (safeMs < end || (isLast && safeMs <= end))) {
+      return {
+        clip,
+        index: i,
+        localMs: Math.max(0, Math.min(dur, safeMs - start)),
+      };
+    }
+  }
+  return null;
+}
+
+/** Moves clip at `fromIdx` to `toIdx` and recomputes magnetic timeline offsets. */
+export function reorderMagneticClips(
+  clips: TimelineAudioClip[],
+  fromIdx: number,
+  toIdx: number,
+): TimelineAudioClip[] {
+  if (
+    clips.length <= 1 ||
+    fromIdx === toIdx ||
+    fromIdx < 0 ||
+    fromIdx >= clips.length ||
+    toIdx < 0 ||
+    toIdx >= clips.length
+  ) {
+    return recomputeMagneticClips(clips);
+  }
+  const next = [...clips];
+  const [moved] = next.splice(fromIdx, 1);
+  next.splice(toIdx, 0, moved);
+  return recomputeMagneticClips(next);
 }

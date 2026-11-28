@@ -6,6 +6,7 @@ import {
   DENSE_TIMELINE_DOM_CLIP_LIMIT,
   MAX_CANVAS_BACKING_WIDTH,
   MAX_TIMELINE_ZOOM_PCT,
+  MEDIA_BIN_DRAG_MIME,
   MIN_TIMELINE_ZOOM_PCT,
   clearMediaSession,
   computeButtonZoomPct,
@@ -13,13 +14,20 @@ import {
   computeSafeCanvasSize,
   computeVisibleTimeWindow,
   computeWheelZoomPct,
+  findClipForTime,
   findCueForTime,
   formatRulerTimestamp,
+  getEffectiveTimelineClips,
+  getTimelineClipsTotalDurationMs,
   getVisibleCueRange,
   inferAudioMimeType,
   isAnyModalOpen,
   isTextEntryElement,
+  parseMediaBinDragPayload,
+  recomputeMagneticClips,
+  reorderMagneticClips,
   resolveTimelineMediaState,
+  serializeMediaBinDragPayload,
   shouldCaptureTimelineSpace,
   shouldDecodeIntoWebAudio,
 } from "../timelineUtils.ts";
@@ -302,6 +310,32 @@ describe("timelineUtils", () => {
       }),
       false,
     );
+
+    // Win11 QA: synthetic/on-screen/SendKeys keyboards may omit e.code (""/"Unidentified") while sending key: " "
+    assert.equal(
+      shouldCaptureTimelineSpace({
+        code: "",
+        key: " ",
+        ctrlKey: false,
+        metaKey: false,
+        altKey: false,
+        target: { tagName: "BUTTON" },
+        modalState: closedModals,
+      }),
+      true,
+    );
+    assert.equal(
+      shouldCaptureTimelineSpace({
+        code: "Unidentified",
+        key: " ",
+        ctrlKey: false,
+        metaKey: false,
+        altKey: false,
+        target: { tagName: "INPUT", type: "text" },
+        modalState: closedModals,
+      }),
+      false,
+    );
   });
 
   it("holds nearest preceding cue across breathing gaps and pages viewport during Follow Playhead", () => {
@@ -466,5 +500,98 @@ describe("timelineUtils", () => {
       startIndex: 0,
       endIndex: 0,
     });
+  });
+
+  it("recomputes magnetic clips, wraps legacy single-file projects, reorders, and resolves clip time", () => {
+    // 1. Legacy single-file audio project wraps transparently as 1-clip sequence
+    const legacyClips = getEffectiveTimelineClips({
+      jobId: "job-legacy",
+      audioPath: "/media/part1.mp3",
+      audioFileName: "part1.mp3",
+      durationMs: 12000,
+    });
+    assert.equal(legacyClips.length, 1);
+    assert.equal(legacyClips[0].timelineStartMs, 0);
+    assert.equal(legacyClips[0].durationMs, 12000);
+    assert.equal(legacyClips[0].audioFileName, "part1.mp3");
+
+    // Standalone .srt returns []
+    assert.deepEqual(
+      getEffectiveTimelineClips({
+        jobId: "job-srt",
+        audioPath: "/subs/movie.srt",
+        audioFileName: "movie.srt",
+        durationMs: 9000,
+      }),
+      [],
+    );
+
+    // 2. Magnetic offset recomputation across multi-clip sequence with optional gap
+    const recomputed = recomputeMagneticClips([
+      {
+        clipId: "c1",
+        audioPath: "/m/01.mp3",
+        audioFileName: "01.mp3",
+        timelineStartMs: 999,
+        durationMs: 10000,
+        gapBeforeMs: 0,
+      },
+      {
+        clipId: "c2",
+        audioPath: "/m/02.mp3",
+        audioFileName: "02.mp3",
+        timelineStartMs: 0,
+        durationMs: 15000,
+        gapBeforeMs: 0,
+      },
+      {
+        clipId: "c3",
+        audioPath: "/m/03.mp3",
+        audioFileName: "03.mp3",
+        timelineStartMs: 0,
+        durationMs: 5000,
+        gapBeforeMs: 500,
+      },
+    ]);
+    assert.deepEqual(
+      recomputed.map((c) => [c.clipId, c.timelineStartMs, c.durationMs]),
+      [
+        ["c1", 0, 10000],
+        ["c2", 10000, 15000],
+        ["c3", 25500, 5000],
+      ],
+    );
+    assert.equal(getTimelineClipsTotalDurationMs(recomputed), 30500);
+
+    // 3. findClipForTime resolves boundaries, local offsets, and silence gaps
+    assert.equal(findClipForTime(recomputed, 0)?.clip.clipId, "c1");
+    assert.equal(findClipForTime(recomputed, 9999)?.localMs, 9999);
+    assert.deepEqual(
+      (() => {
+        const m = findClipForTime(recomputed, 10000);
+        return m ? [m.clip.clipId, m.index, m.localMs] : null;
+      })(),
+      ["c2", 1, 0],
+    );
+    assert.equal(findClipForTime(recomputed, 25200), null);
+    assert.equal(findClipForTime(recomputed, 25500)?.clip.clipId, "c3");
+    assert.equal(findClipForTime(recomputed, 30500)?.clip.clipId, "c3");
+
+    // 4. reorderMagneticClips moves clips cleanly and recalculates timelineStartMs
+    const reordered = reorderMagneticClips(recomputed, 2, 0);
+    assert.deepEqual(
+      reordered.map((c) => [c.clipId, c.timelineStartMs]),
+      [
+        ["c3", 500],
+        ["c1", 5500],
+        ["c2", 15500],
+      ],
+    );
+
+    // Drag payload roundtrip
+    assert.equal(MEDIA_BIN_DRAG_MIME, "application/x-easysrt-clips");
+    const serialized = serializeMediaBinDragPayload(["job-1", "job-2"]);
+    assert.deepEqual(parseMediaBinDragPayload(serialized), ["job-1", "job-2"]);
+    assert.deepEqual(parseMediaBinDragPayload("invalid-json"), []);
   });
 });
