@@ -253,9 +253,15 @@ fn apply_topic_classification_to_probe_result(
     result: &mut MediaProbeResult,
     classification: translator::MediaTopicClassification,
 ) {
+    let resolved_addr = translator::resolve_auto_address_from_context(
+        result.duration_ms,
+        Some(&classification.topic),
+        Some(classification.suggested_style == crate::models::TranslationStyle::Formal),
+        classification.suggested_address,
+    );
     result.topic = Some(classification.topic);
     result.suggested_style = Some(classification.suggested_style);
-    if let Some(addr) = classification.suggested_address {
+    if let Some(addr) = resolved_addr {
         result.suggested_address = Some(addr);
     }
     if let Some(llm_speakers) = classification.estimated_speakers {
@@ -930,6 +936,51 @@ mod tests {
             Some(crate::models::AddressForm::InformalTi)
         );
         assert_eq!(result.estimated_speakers, Some(2));
+
+        // Long casual podcast (>= 20 min) in Auto resolves to InformalTi
+        let mut long_podcast = MediaProbeResult {
+            job_id: "probe-addr-2".to_string(),
+            audio_path: "/tmp/podcast.wav".to_string(),
+            stage: "asr".to_string(),
+            duration_ms: Some(25 * 60 * 1000),
+            speech_ratio: Some(0.9),
+            estimated_speakers: Some(2),
+            detected_language: Some("en".to_string()),
+            topic: None,
+            suggested_style: None,
+            suggested_address: None,
+            error: None,
+        };
+        apply_topic_classification_to_probe_result(
+            &mut long_podcast,
+            translator::MediaTopicClassification {
+                topic: "Tech discussion between hosts".to_string(),
+                suggested_style: crate::models::TranslationStyle::Natural,
+                suggested_address: Some(crate::models::AddressForm::Auto),
+                estimated_speakers: Some(2),
+            },
+        );
+        assert_eq!(
+            long_podcast.suggested_address,
+            Some(crate::models::AddressForm::InformalTi)
+        );
+
+        // Long TV/press interview in Auto resolves to PoliteVi
+        let mut tv_interview = long_podcast.clone();
+        tv_interview.suggested_address = None;
+        apply_topic_classification_to_probe_result(
+            &mut tv_interview,
+            translator::MediaTopicClassification {
+                topic: "TV press interview with coach".to_string(),
+                suggested_style: crate::models::TranslationStyle::Natural,
+                suggested_address: Some(crate::models::AddressForm::Auto),
+                estimated_speakers: Some(2),
+            },
+        );
+        assert_eq!(
+            tv_interview.suggested_address,
+            Some(crate::models::AddressForm::PoliteVi)
+        );
     }
 
     #[test]

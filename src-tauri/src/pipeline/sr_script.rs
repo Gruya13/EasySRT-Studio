@@ -1321,6 +1321,386 @@ pub fn clean_serbian_conjunction_commas(text: &str) -> String {
     out
 }
 
+fn tako_da_da_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r#"(?i)(^|[\s"'„“”‚‘’«(\[—–-])(tako\s+da|тако\s+да)((?:(?:\s*,\s*|\s+)(?:da|да))+)"#,
+        )
+        .expect("valid tako da da regex")
+    })
+}
+
+fn collapse_tako_da_da_segment(segment: &str) -> String {
+    let re = tako_da_da_regex();
+    let mut out = String::with_capacity(segment.len());
+    let mut last_end = 0;
+
+    for caps in re.captures_iter(segment) {
+        let whole = caps.get(0).unwrap();
+        let prefix = caps.get(1).unwrap().as_str();
+        let tako_da = caps.get(2).unwrap().as_str();
+        let extra_das = caps.get(3).unwrap().as_str();
+        let after = &segment[whole.end()..];
+
+        // Require word boundary after the trailing `da`/`да`
+        if after.chars().next().is_some_and(|c| c.is_alphanumeric()) {
+            continue;
+        }
+
+        // Guard genuine interrogative `"Tako da, da li..."` when only one `da` precedes `li`/`ли`
+        let extra_da_count = extra_das
+            .split(|c: char| !c.is_alphabetic())
+            .filter(|w| !w.is_empty())
+            .count();
+        let next_word = after
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .trim_matches(|c: char| !c.is_alphabetic());
+        let followed_by_li = to_latin(next_word).eq_ignore_ascii_case("li");
+
+        if followed_by_li && extra_da_count == 1 {
+            continue;
+        }
+
+        out.push_str(&segment[last_end..whole.start()]);
+        out.push_str(prefix);
+        out.push_str(tako_da);
+        if followed_by_li && extra_da_count > 1 {
+            let is_cyr = tako_da.chars().any(is_cyrillic_alpha);
+            out.push_str(if is_cyr { ", да" } else { ", da" });
+        }
+        last_end = whole.end();
+    }
+
+    if last_end < segment.len() {
+        out.push_str(&segment[last_end..]);
+    }
+    out
+}
+
+fn is_emphatic_reduplication_word(lower_latin: &str) -> bool {
+    matches!(
+        lower_latin,
+        "da" | "ne"
+            | "jako"
+            | "mnogo"
+            | "teška"
+            | "teško"
+            | "baš"
+            | "dobro"
+            | "polako"
+            | "brzo"
+            | "malo"
+            | "dugo"
+            | "nikad"
+            | "uvek"
+    )
+}
+
+fn is_stutter_separator_gap(gap: &str) -> bool {
+    !gap.is_empty()
+        && gap.chars().all(|c| c.is_whitespace() || c == ',')
+        && gap.chars().filter(|&c| c == ',').count() <= 1
+}
+
+struct AlphaNumToken {
+    start: usize,
+    end: usize,
+    is_pure_alpha: bool,
+    lower_latin: String,
+}
+
+fn scan_alphanum_tokens(segment: &str) -> Vec<AlphaNumToken> {
+    let mut tokens = Vec::new();
+    let mut tok_start: Option<usize> = None;
+
+    for (idx, ch) in segment.char_indices() {
+        if ch.is_alphanumeric() {
+            if tok_start.is_none() {
+                tok_start = Some(idx);
+            }
+        } else if let Some(start) = tok_start.take() {
+            let slice = &segment[start..idx];
+            let is_pure_alpha = slice.chars().all(|c| c.is_alphabetic());
+            let lower_latin = if is_pure_alpha {
+                to_latin(slice).to_lowercase()
+            } else {
+                String::new()
+            };
+            tokens.push(AlphaNumToken {
+                start,
+                end: idx,
+                is_pure_alpha,
+                lower_latin,
+            });
+        }
+    }
+
+    if let Some(start) = tok_start {
+        let slice = &segment[start..];
+        let is_pure_alpha = slice.chars().all(|c| c.is_alphabetic());
+        let lower_latin = if is_pure_alpha {
+            to_latin(slice).to_lowercase()
+        } else {
+            String::new()
+        };
+        tokens.push(AlphaNumToken {
+            start,
+            end: segment.len(),
+            is_pure_alpha,
+            lower_latin,
+        });
+    }
+
+    tokens
+}
+
+fn collapse_spoken_stutters_segment(segment: &str) -> String {
+    let step1 = collapse_tako_da_da_segment(segment);
+    let tokens = scan_alphanum_tokens(&step1);
+    if tokens.len() < 2 {
+        return step1;
+    }
+
+    let mut out = String::with_capacity(step1.len());
+    let mut cursor = 0usize;
+    let mut i = 0usize;
+
+    while i < tokens.len() {
+        if !tokens[i].is_pure_alpha {
+            out.push_str(&step1[cursor..tokens[i].end]);
+            cursor = tokens[i].end;
+            i += 1;
+            continue;
+        }
+
+        let mut j = i + 1;
+        while j < tokens.len()
+            && tokens[j].is_pure_alpha
+            && tokens[j].lower_latin == tokens[i].lower_latin
+            && is_stutter_separator_gap(&step1[tokens[j - 1].end..tokens[j].start])
+        {
+            j += 1;
+        }
+
+        let run_len = j - i;
+        if run_len == 1 {
+            out.push_str(&step1[cursor..tokens[i].end]);
+            cursor = tokens[i].end;
+            i += 1;
+        } else if run_len == 2 && is_emphatic_reduplication_word(&tokens[i].lower_latin) {
+            out.push_str(&step1[cursor..tokens[i + 1].end]);
+            cursor = tokens[i + 1].end;
+            i += 2;
+        } else {
+            out.push_str(&step1[cursor..tokens[i].end]);
+            cursor = tokens[j - 1].end;
+            i = j;
+        }
+    }
+
+    if cursor < step1.len() {
+        out.push_str(&step1[cursor..]);
+    }
+    out
+}
+
+/// Deterministically collapses spoken word stutters (`Imam, imam, imam, imam` -> `Imam`,
+/// `nego nego` -> `nego`, `te te` -> `te`) and `Tako da da` / `Tako da, da` / `Тако да да`
+/// disfluencies (Latin & Cyrillic) while preserving intentional 2-word emphatic reduplications
+/// (`da`, `ne`, `jako`, `mnogo`, `teška`, `teško`, `baš`, `dobro`, `polako`, `brzo`, `malo`,
+/// `dugo`, `nikad`, `uvek` and Cyrillic equivalents) and protected spans.
+pub fn collapse_spoken_stutters(text: &str) -> String {
+    let re = protected_span_regex();
+    let mut out = String::with_capacity(text.len());
+    let mut last_end = 0;
+
+    for m in re.find_iter(text) {
+        if m.start() > last_end {
+            out.push_str(&collapse_spoken_stutters_segment(
+                &text[last_end..m.start()],
+            ));
+        }
+        out.push_str(m.as_str());
+        last_end = m.end();
+    }
+
+    if last_end < text.len() {
+        out.push_str(&collapse_spoken_stutters_segment(&text[last_end..]));
+    }
+
+    out
+}
+
+fn is_accusative_plural_trenere_context(
+    tokens: &[AlphaNumToken],
+    idx: usize,
+    segment: &str,
+) -> bool {
+    if idx > 0 {
+        let prev = &tokens[idx - 1];
+        let gap_before = &segment[prev.end..tokens[idx].start];
+        if !gap_before.is_empty() && gap_before.chars().all(char::is_whitespace) && prev.is_pure_alpha
+        {
+            let prev_l = prev.lower_latin.as_str();
+            if matches!(
+                prev_l,
+                "za" | "na"
+                    | "uz"
+                    | "kroz"
+                    | "među"
+                    | "medju"
+                    | "pod"
+                    | "pred"
+                    | "nad"
+                    | "sve"
+                    | "ove"
+                    | "te"
+                    | "one"
+                    | "naše"
+                    | "vaše"
+                    | "svoje"
+                    | "njihove"
+                    | "dobre"
+                    | "loše"
+                    | "nove"
+                    | "stare"
+                    | "mlade"
+                    | "strane"
+                    | "domaće"
+                    | "druge"
+                    | "neke"
+                    | "mnoge"
+                    | "ostale"
+                    | "glavne"
+                    | "pomoćne"
+                    | "iskusne"
+                    | "poznate"
+                    | "brojne"
+                    | "sjajne"
+                    | "odlične"
+                    | "vrhunske"
+                    | "sportske"
+                    | "fudbalske"
+                    | "košarkaške"
+                    | "teniske"
+                    | "imamo"
+                    | "imate"
+                    | "imaju"
+                    | "vidimo"
+                    | "vidite"
+                    | "tražimo"
+                    | "tražite"
+                    | "pitamo"
+                    | "pitajte"
+                    | "zovemo"
+                    | "poštujemo"
+                    | "poštujete"
+                    | "cenimo"
+                    | "cenite"
+                    | "podržavamo"
+                    | "menjamo"
+                    | "plaćamo"
+                    | "šaljemo"
+                    | "učimo"
+                    | "obučavamo"
+                    | "pozdravljamo"
+                    | "čekamo"
+                    | "gledamo"
+                    | "volimo"
+            ) {
+                return true;
+            }
+        }
+    }
+
+    if idx + 1 < tokens.len() {
+        let next = &tokens[idx + 1];
+        let gap_after = &segment[tokens[idx].end..next.start];
+        if !gap_after.is_empty() && gap_after.chars().all(char::is_whitespace) && next.is_pure_alpha
+        {
+            let next_l = next.lower_latin.as_str();
+            if matches!(next_l, "su" | "smo" | "ste" | "će") {
+                return true;
+            }
+            if idx > 0
+                && segment[tokens[idx - 1].end..tokens[idx].start].contains(',')
+                && matches!(next_l, "i" | "ili")
+            {
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
+fn normalize_serbian_vocatives_segment(segment: &str) -> String {
+    let tokens = scan_alphanum_tokens(segment);
+    if tokens.is_empty() {
+        return segment.to_string();
+    }
+
+    let mut out = String::with_capacity(segment.len());
+    let mut cursor = 0usize;
+
+    for (idx, tok) in tokens.iter().enumerate() {
+        if tok.is_pure_alpha
+            && tok.lower_latin == "trenere"
+            && !is_accusative_plural_trenere_context(&tokens, idx, segment)
+        {
+            let orig = &segment[tok.start..tok.end];
+            let was_cyrillic = orig.chars().any(is_cyrillic_alpha);
+            let latin = if was_cyrillic {
+                to_latin(orig)
+            } else {
+                orig.to_string()
+            };
+            let cased = apply_case_pattern(&latin, "treneru");
+            let replacement = if was_cyrillic {
+                to_cyrillic(&cased)
+            } else {
+                cased
+            };
+            out.push_str(&segment[cursor..tok.start]);
+            out.push_str(&replacement);
+            cursor = tok.end;
+        }
+    }
+
+    if cursor < segment.len() {
+        out.push_str(&segment[cursor..]);
+    }
+    out
+}
+
+/// Normalizes erroneous Serbian title vocative `Trenere` / `Тренере` to `Treneru` / `Тренеру`
+/// (preserving casing, Cyrillic/Latin script, and protected spans while guarding plural accusative
+/// uses such as `dobre trenere` or `za trenere`).
+pub fn normalize_serbian_vocatives(text: &str) -> String {
+    let re = protected_span_regex();
+    let mut out = String::with_capacity(text.len());
+    let mut last_end = 0;
+
+    for m in re.find_iter(text) {
+        if m.start() > last_end {
+            out.push_str(&normalize_serbian_vocatives_segment(
+                &text[last_end..m.start()],
+            ));
+        }
+        out.push_str(m.as_str());
+        last_end = m.end();
+    }
+
+    if last_end < text.len() {
+        out.push_str(&normalize_serbian_vocatives_segment(&text[last_end..]));
+    }
+
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1825,6 +2205,127 @@ mod tests {
         assert_eq!(
             clean_serbian_conjunction_commas("stali, pa krenuli; mapa, a ne plan."),
             "stali, pa krenuli; mapa, a ne plan."
+        );
+    }
+
+    #[test]
+    fn collapses_spoken_stutters_and_tako_da_da_while_preserving_emphatics() {
+        // Basic repeated words with or without commas, preserving leading case & trailing punct
+        assert_eq!(collapse_spoken_stutters("Imam, imam, imam, imam"), "Imam");
+        assert_eq!(
+            collapse_spoken_stutters("Imam, imam, imam, imam problem!"),
+            "Imam problem!"
+        );
+        assert_eq!(collapse_spoken_stutters("nego nego"), "nego");
+        assert_eq!(collapse_spoken_stutters("te te"), "te");
+        assert_eq!(collapse_spoken_stutters("sedeti, sedeti."), "sedeti.");
+        assert_eq!(collapse_spoken_stutters("takav, takav,"), "takav,");
+        assert_eq!(collapse_spoken_stutters("ono, ono"), "ono");
+        assert_eq!(
+            collapse_spoken_stutters("Имам, имам, имам, имам разлог."),
+            "Имам разлог."
+        );
+
+        // Intentional 2-word emphatic reduplications preserved when repeated exactly twice
+        for pair in [
+            "Da, da!",
+            "da da",
+            "Ne, ne.",
+            "Jako, jako dobro.",
+            "Mnogo, mnogo posla.",
+            "Teška, teška odluka.",
+            "Teško, teško pitanje.",
+            "Baš, baš lepo.",
+            "Dobro, dobro.",
+            "Polako, polako.",
+            "Brzo, brzo!",
+            "Malo, malo.",
+            "Dugo, dugo.",
+            "Nikad, nikad.",
+            "Uvek, uvek.",
+            "Да, да!",
+            "Не, не.",
+            "Јако, јако добро.",
+            "Тешко, тешко.",
+            "Полако, полако.",
+        ] {
+            assert_eq!(collapse_spoken_stutters(pair), pair, "failed on {pair}");
+        }
+
+        // 3+ repetitions of emphatic words collapse to 1
+        assert_eq!(collapse_spoken_stutters("Da, da, da!"), "Da!");
+        assert_eq!(collapse_spoken_stutters("Ne ne ne."), "Ne.");
+        assert_eq!(collapse_spoken_stutters("Teško, teško, teško."), "Teško.");
+        assert_eq!(collapse_spoken_stutters("Да, да, да!"), "Да!");
+        assert_eq!(collapse_spoken_stutters("Полако, полако, полако."), "Полако.");
+
+        // Sentence boundaries and dialogue dashes are not collapsed
+        assert_eq!(collapse_spoken_stutters("Da. Da."), "Da. Da.");
+        assert_eq!(collapse_spoken_stutters("- Da\n- Da"), "- Da\n- Da");
+
+        // Tako da da disfluency (Latin & Cyrillic)
+        assert_eq!(collapse_spoken_stutters("Tako da da"), "Tako da");
+        assert_eq!(collapse_spoken_stutters("tako da da idemo."), "tako da idemo.");
+        assert_eq!(collapse_spoken_stutters("Tako da, da, idemo."), "Tako da, idemo.");
+        assert_eq!(collapse_spoken_stutters("Tako da, da."), "Tako da.");
+        assert_eq!(collapse_spoken_stutters("Тако да да идемо."), "Тако да идемо.");
+        assert_eq!(
+            collapse_spoken_stutters("Tako da, da li je to tačno?"),
+            "Tako da, da li je to tačno?"
+        );
+
+        // Protected spans untouched
+        let protected = "<i>Imam, imam</i> https://example.com/da/da [DA, DA] test@da.rs";
+        assert_eq!(
+            collapse_spoken_stutters(protected),
+            "<i>Imam</i> https://example.com/da/da [DA, DA] test@da.rs"
+        );
+    }
+
+    #[test]
+    fn normalizes_serbian_title_vocatives_preserving_case_script_and_accusative_plural() {
+        assert_eq!(
+            normalize_serbian_vocatives("Trenere, šta mislite o utakmici?"),
+            "Treneru, šta mislite o utakmici?"
+        );
+        assert_eq!(
+            normalize_serbian_vocatives("Hvala, trenere!"),
+            "Hvala, treneru!"
+        );
+        assert_eq!(normalize_serbian_vocatives("TRENERE!"), "TRENERU!");
+        assert_eq!(
+            normalize_serbian_vocatives("Тренере, имамо питање."),
+            "Тренеру, имамо питање."
+        );
+        assert_eq!(normalize_serbian_vocatives("ТРЕНЕРЕ!"), "ТРЕНЕРУ!");
+        assert_eq!(
+            normalize_serbian_vocatives("Izvinite trenere, jedno pitanje."),
+            "Izvinite treneru, jedno pitanje."
+        );
+
+        // Plural accusative contexts must remain untouched
+        assert_eq!(
+            normalize_serbian_vocatives("Imamo dobre trenere u ligi."),
+            "Imamo dobre trenere u ligi."
+        );
+        assert_eq!(
+            normalize_serbian_vocatives("Za trenere je ovo koristan seminar."),
+            "Za trenere je ovo koristan seminar."
+        );
+        assert_eq!(
+            normalize_serbian_vocatives("Pozdravljamo igrače, trenere i navijače."),
+            "Pozdravljamo igrače, trenere i navijače."
+        );
+        assert_eq!(
+            normalize_serbian_vocatives("Trenere su pohvalili posle meča."),
+            "Trenere su pohvalili posle meča."
+        );
+
+        // Protected spans untouched
+        let protected = "https://example.com/trenere [TRENERE] <i>Trenere</i>, idemo!";
+        assert_eq!(
+            normalize_serbian_vocatives(protected),
+            "https://example.com/trenere [TRENERE] <i>Treneru</i>, idemo!"
         );
     }
 }
