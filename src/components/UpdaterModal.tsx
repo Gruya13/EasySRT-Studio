@@ -1,5 +1,5 @@
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { relaunch } from "@tauri-apps/plugin-process";
-import { check, type Update } from "@tauri-apps/plugin-updater";
 import {
   CheckCircle2,
   Download,
@@ -17,6 +17,11 @@ import {
   formatBytes,
   isTauriRuntime,
 } from "../lib/subtitleUtils";
+import {
+  APP_UPDATE_PROGRESS_EVENT,
+  installAppUpdate,
+  type AppUpdateProgressEvent,
+} from "../lib/tauri";
 import { toSafeExternalHttpsUrl } from "../lib/urlSafety";
 import { useAppStore } from "../stores/appStore";
 import type { UpdateCheckResult } from "../types/models";
@@ -35,7 +40,6 @@ export function UpdaterModal() {
 
   const [checking, setChecking] = useState(false);
   const [checkedOnce, setCheckedOnce] = useState(false);
-  const [updateObj, setUpdateObj] = useState<Update | null>(null);
   const [ipcResult, setIpcResult] = useState<UpdateCheckResult | null>(null);
   const [downloading, setDownloading] = useState(false);
   const [downloadedBytes, setDownloadedBytes] = useState(0);
@@ -48,60 +52,8 @@ export function UpdaterModal() {
     setErrorMessage(null);
 
     try {
-      const ipcPromise = checkAppUpdate(true)
-        .then(
-          (
-            result,
-          ): {
-            result: UpdateCheckResult | null;
-            error: string | null;
-          } => ({
-            result,
-            error: null,
-          }),
-        )
-        .catch(
-          (
-            err,
-          ): {
-            result: UpdateCheckResult | null;
-            error: string | null;
-          } => ({
-            result: null,
-            error: err instanceof Error ? err.message : String(err),
-          }),
-        );
-
-      const tauriPromise = isTauriRuntime()
-        ? check()
-            .then(
-              (update): { update: Update | null; error: string | null } => ({
-                update,
-                error: null,
-              }),
-            )
-            .catch(
-              (err): { update: Update | null; error: string | null } => ({
-                update: null,
-                error: err instanceof Error ? err.message : String(err),
-              }),
-            )
-        : Promise.resolve<{ update: Update | null; error: string | null }>({
-            update: null,
-            error: null,
-          });
-
-      const [ipcCheck, tauriResult] = await Promise.all([
-        ipcPromise,
-        tauriPromise,
-      ]);
-      const latestIpc = ipcCheck.result;
-      const tauriUpdate = tauriResult.update;
-      const tauriCheckErr = tauriResult.error;
-      const ipcErr = ipcCheck.error;
-
+      const latestIpc = await checkAppUpdate(true);
       setIpcResult(latestIpc);
-      setUpdateObj(tauriUpdate);
       setCheckedOnce(true);
 
       const ipcVersion = latestIpc?.latestVersion?.replace(/^v/i, "") ?? null;
@@ -111,24 +63,16 @@ export function UpdaterModal() {
           compareSemver(ipcVersion, appVersion) > 0,
       );
 
-      if (tauriUpdate) {
-        setAvailableUpdateVersion(tauriUpdate.version.replace(/^v/i, ""));
-      } else if (ipcHasUpdate && ipcVersion) {
+      if (ipcHasUpdate && ipcVersion) {
         setAvailableUpdateVersion(ipcVersion);
       } else {
         setAvailableUpdateVersion(null);
-        if (tauriCheckErr && ipcErr) {
-          setErrorMessage(tauriCheckErr);
-        } else if (
-          tauriCheckErr &&
-          !tauriCheckErr.toLowerCase().includes("up to date") &&
-          !tauriCheckErr.toLowerCase().includes("valid release json")
-        ) {
-          setErrorMessage(tauriCheckErr);
-        } else if (ipcErr && !isTauriRuntime()) {
-          setErrorMessage(ipcErr);
-        }
       }
+    } catch (err) {
+      setIpcResult(null);
+      setCheckedOnce(true);
+      setAvailableUpdateVersion(null);
+      setErrorMessage(err instanceof Error ? err.message : String(err));
     } finally {
       setChecking(false);
     }
@@ -148,40 +92,64 @@ export function UpdaterModal() {
   const t = getDictionary(lang);
 
   const ipcLatestVersion = ipcResult?.latestVersion?.replace(/^v/i, "") ?? null;
-  const ipcHasNewer = Boolean(
-    !updateObj &&
-      ipcResult?.updateAvailable &&
+  const hasAvailableUpdate = Boolean(
+    ipcResult?.updateAvailable &&
       ipcLatestVersion &&
       compareSemver(ipcLatestVersion, appVersion) > 0,
   );
   const isUpToDate = Boolean(
-    !updateObj && !ipcHasNewer && checkedOnce && !errorMessage,
+    !hasAvailableUpdate && checkedOnce && !errorMessage,
   );
 
   const handleDownloadAndInstall = async () => {
-    if (!updateObj) {
+    if (!hasAvailableUpdate) {
       return;
     }
     setDownloading(true);
     setErrorMessage(null);
+    setDownloadedBytes(0);
+    setTotalBytes(0);
     let accumulated = 0;
+    let unlisten: UnlistenFn | null = null;
     try {
-      await updateObj.downloadAndInstall((event) => {
-        if (event.event === "Started") {
-          setTotalBytes(event.data.contentLength ?? 0);
-          accumulated = 0;
-          setDownloadedBytes(0);
-        } else if (event.event === "Progress") {
-          accumulated += event.data.chunkLength;
-          setDownloadedBytes(accumulated);
-        } else if (event.event === "Finished") {
-          setReadyToRestart(true);
+      if (isTauriRuntime()) {
+        unlisten = await listen<AppUpdateProgressEvent>(
+          APP_UPDATE_PROGRESS_EVENT,
+          (ev) => {
+            const payload = ev.payload;
+            if (payload.event === "started") {
+              setTotalBytes(payload.contentLength ?? 0);
+              accumulated = 0;
+              setDownloadedBytes(0);
+            } else if (payload.event === "progress") {
+              if (typeof payload.downloadedBytes === "number") {
+                accumulated = payload.downloadedBytes;
+              } else if (typeof payload.chunkLength === "number") {
+                accumulated += payload.chunkLength;
+              }
+              if (typeof payload.contentLength === "number") {
+                setTotalBytes(payload.contentLength);
+              }
+              setDownloadedBytes(accumulated);
+            } else if (payload.event === "finished") {
+              setReadyToRestart(true);
+            }
+          },
+        );
+      }
+      const installed = await installAppUpdate();
+      if (installed) {
+        setReadyToRestart(true);
+        if (isTauriRuntime()) {
+          await relaunch();
         }
-      });
-      setReadyToRestart(true);
+      }
     } catch (err) {
       setErrorMessage(err instanceof Error ? err.message : String(err));
     } finally {
+      if (unlisten) {
+        unlisten();
+      }
       setDownloading(false);
     }
   };
@@ -196,9 +164,8 @@ export function UpdaterModal() {
     totalBytes > 0
       ? Math.min(100, Math.round((downloadedBytes / totalBytes) * 100))
       : 0;
-  const displayLatestVersion =
-    updateObj?.version.replace(/^v/i, "") ?? ipcLatestVersion;
-  const releaseNotes = updateObj?.body || ipcResult?.releaseNotes || "";
+  const displayLatestVersion = ipcLatestVersion;
+  const releaseNotes = ipcResult?.releaseNotes || "";
   const safeTagReleaseUrl = displayLatestVersion
     ? toSafeExternalHttpsUrl(
         `${GITHUB_RELEASES_URL}/tag/v${encodeURIComponent(displayLatestVersion)}`,
@@ -282,7 +249,7 @@ export function UpdaterModal() {
             </div>
           )}
 
-          {(updateObj || ipcHasNewer) && (
+          {hasAvailableUpdate && (
             <div className="studio-modal-alert cyan space-y-3 p-3.5">
               <div className="flex items-center justify-between">
                 <span className="inline-flex items-center gap-1.5 font-bold text-cyan-300">
@@ -304,7 +271,7 @@ export function UpdaterModal() {
                 </div>
               )}
 
-              {updateObj ? (
+              {isTauriRuntime() ? (
                 <>
                   {downloading && (
                     <div className="space-y-1">

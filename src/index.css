@@ -347,7 +347,8 @@
     inset 0 0 26px rgba(56, 189, 248, 0.1);
 }
 
-.files-head {
+.files-head,
+.mb-header {
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -357,6 +358,23 @@
   background: #0c0f17;
   border-bottom: 1px solid rgba(255, 255, 255, 0.06);
   flex-shrink: 0;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.files-head .ec-head-left,
+.mb-header .ec-head-left {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.files-head .ec-title,
+.mb-header .ec-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .files-head-icon {
@@ -367,7 +385,8 @@
   flex-shrink: 0;
 }
 
-.files-summary-pill {
+.files-summary-pill,
+.mb-count-pill {
   padding: 1px 7px;
   border-radius: 999px;
   background: rgba(16, 185, 129, 0.11);
@@ -378,6 +397,7 @@
   font-weight: 600;
   color: #6ee7b7;
   white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .files-head-actions {
@@ -385,6 +405,7 @@
   align-items: center;
   gap: 6px;
   flex-shrink: 0;
+  min-width: 0;
 }
 
 .files-run-btn {
@@ -757,9 +778,12 @@
 }
 
 .file-meta-line {
-  display: flex;
-  align-items: center;
-  gap: 6px;
+  display: block;
+  min-width: 0;
+  max-width: 100%;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
   font-size: 10px;
@@ -1250,7 +1274,7 @@
 .s-toggle-grid {
   display: grid;
   grid-template-columns: 1fr 1fr;
-  gap: 5px 8px;
+  gap: 4px 8px;
 }
 
 .s-toggle-card {
@@ -1412,10 +1436,21 @@ input:checked + .s-switch::after {
   min-width: 0;
 }
 
+.s-privacy-stack {
+  gap: 4px;
+  padding: 5px 8px;
+}
+
+.s-privacy-stack .s-toggle-card {
+  height: 26px;
+  padding: 0 8px;
+  gap: 8px;
+}
+
 .s-privacy-copy {
   margin: 0;
-  font-size: 10.5px;
-  line-height: 1.4;
+  font-size: 10px;
+  line-height: 1.32;
   color: #94a3b8;
 }
 
@@ -3604,6 +3639,54 @@ input:checked + .s-switch::after {
   }
 }
 
+@media (max-width: 1020px) {
+  .files-head,
+  .mb-header {
+    gap: 6px;
+    padding: 0 8px;
+  }
+
+  .files-head .ec-head-left,
+  .mb-header .ec-head-left {
+    gap: 5px;
+  }
+
+  .files-head .ec-title,
+  .mb-header .ec-title {
+    font-size: 11px;
+  }
+
+  .files-summary-pill,
+  .mb-count-pill {
+    padding: 1px 5px;
+    font-size: 9.5px;
+  }
+
+  .files-head-actions {
+    gap: 4px;
+  }
+
+  .mb-mode-switch {
+    height: 22px;
+    padding: 1.5px;
+  }
+
+  .mb-mode-btn {
+    height: 17px;
+    padding: 0 5px;
+    font-size: 9.5px;
+  }
+
+  .files-run-btn,
+  .files-stop-btn,
+  .files-add-btn,
+  .mb-add-selected-btn {
+    height: 22px;
+    padding: 0 6px;
+    font-size: 10px;
+  }
+}
+
 @media (max-height: 768px) {
   .window-shell {
     grid-template-rows: 36px minmax(0, 1fr) 28px;
@@ -3656,6 +3739,10 @@ input:checked + .s-switch::after {
     height: 180px;
   }
 
+  .tl-viewport {
+    height: 180px;
+  }
+
   .tl-headers-col {
     grid-template-rows: 22px repeat(3, 52px);
   }
@@ -3673,18 +3760,48 @@ input:checked + .s-switch::after {
   }
 }
 
-@media (max-height: 670px) {
+@media (max-height: 700px) {
+  .window-shell {
+    grid-template-rows: 34px minmax(0, 1fr) 26px;
+  }
+
+  #titlebar,
+  .window-controls,
+  .win-btn {
+    height: 34px;
+  }
+
   #canvas {
-    grid-template-rows: minmax(0, 1fr) 196px 192px;
+    grid-template-rows: minmax(0, 1fr) 190px 180px;
+  }
+
+  #canvas-stage {
+    padding: 6px 12px 4px 12px;
+    gap: 10px;
   }
 
   #editor-band {
-    height: 196px;
+    height: 190px;
+    padding: 4px 12px 6px 12px;
+    gap: 10px;
+  }
+
+  .editor-card-head {
+    height: 30px;
+  }
+
+  .editor-card-body {
+    margin: 4px 6px;
+    padding: 6px 10px;
+  }
+
+  .editor-card-foot {
+    height: 30px;
   }
 
   #timeline-panel {
-    height: 192px;
-    grid-template-rows: 28px 164px;
+    height: 180px;
+    grid-template-rows: 28px 152px;
   }
 
   .tl-toolbar {
@@ -3692,11 +3809,15 @@ input:checked + .s-switch::after {
   }
 
   .tl-body {
-    height: 164px;
+    height: 152px;
+  }
+
+  .tl-viewport {
+    height: 152px;
   }
 
   .tl-headers-col {
-    grid-template-rows: 20px repeat(3, 48px);
+    grid-template-rows: 20px repeat(3, 44px);
   }
 
   .tl-content {
@@ -3705,5 +3826,19 @@ input:checked + .s-switch::after {
 
   #tl-ruler {
     height: 20px;
+  }
+
+  .mp3-clip {
+    top: 4px;
+    bottom: 4px;
+  }
+
+  .sub-clip {
+    top: 4px;
+    bottom: 4px;
+  }
+
+  #footer {
+    height: 26px;
   }
 }

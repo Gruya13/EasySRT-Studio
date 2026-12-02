@@ -194,6 +194,7 @@ export function SettingsPanel() {
 
   const segFlashTimerRef = useRef<number | null>(null);
   const modelImportInputRef = useRef<HTMLInputElement | null>(null);
+  const payloadPreRef = useRef<HTMLPreElement | null>(null);
 
   const lang = normalizeUiLanguage(config.uiLanguage);
   const t = getDictionary(lang);
@@ -248,6 +249,21 @@ export function SettingsPanel() {
         .finally(() => setLoadingPayloads(false));
     }
   };
+
+  useEffect(() => {
+    if (!showPayloadInspector || loadingPayloads) {
+      return;
+    }
+    const rafId = window.requestAnimationFrame(() => {
+      payloadPreRef.current?.scrollIntoView({
+        behavior: "smooth",
+        block: "nearest",
+      });
+    });
+    return () => {
+      window.cancelAnimationFrame(rafId);
+    };
+  }, [showPayloadInspector, loadingPayloads]);
 
   const [lastOnlineProvider, setLastOnlineProvider] = useState<
     "deepSeek" | "customOpenAi"
@@ -2095,7 +2111,7 @@ export function SettingsPanel() {
               </div>
             )}
 
-            <div className="s-glossary-box">
+            <div className="s-glossary-box s-privacy-stack">
               <div className="s-glossary-top">
                 <span className="s-label">{t.privacy.sectionTitle}</span>
                 <button
@@ -2138,6 +2154,8 @@ export function SettingsPanel() {
                     void updateConfig({
                       privacyConsentVersion: CURRENT_PRIVACY_CONSENT_VERSION,
                       autoSendCrashReports: e.target.checked,
+                      shareAnonymousUsageMetrics: effectiveMetrics,
+                      shareAnonymizedTranslationEdits: effectiveTraining,
                     })
                   }
                   hidden
@@ -2161,7 +2179,9 @@ export function SettingsPanel() {
                   onChange={(e) =>
                     void updateConfig({
                       privacyConsentVersion: CURRENT_PRIVACY_CONSENT_VERSION,
+                      autoSendCrashReports: effectiveCrash,
                       shareAnonymousUsageMetrics: e.target.checked,
+                      shareAnonymizedTranslationEdits: effectiveTraining,
                     })
                   }
                   hidden
@@ -2185,6 +2205,8 @@ export function SettingsPanel() {
                   onChange={(e) =>
                     void updateConfig({
                       privacyConsentVersion: CURRENT_PRIVACY_CONSENT_VERSION,
+                      autoSendCrashReports: effectiveCrash,
+                      shareAnonymousUsageMetrics: effectiveMetrics,
                       shareAnonymizedTranslationEdits: e.target.checked,
                     })
                   }
@@ -2244,7 +2266,7 @@ export function SettingsPanel() {
                           </button>
                         ))}
                       </div>
-                      <pre className="s-payload-pre">
+                      <pre ref={payloadPreRef} className="s-payload-pre">
                         {JSON.stringify(
                           sampleTab === "crash"
                             ? samplePayloads?.crashReport

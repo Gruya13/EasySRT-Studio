@@ -479,7 +479,7 @@ export function FilesPanel() {
       onDragLeave={() => setIsDragging(false)}
       onDrop={handleDrop}
     >
-      <header className="files-head">
+      <header className="files-head mb-header">
         <div className="ec-head-left">
           <span className="files-head-icon" aria-hidden="true">
             <svg
@@ -501,7 +501,10 @@ export function FilesPanel() {
           <span className="ec-title">
             {lang === "en" ? "Media Bin" : "Medijska korpa"}
           </span>
-          <span id="files-summary" className="files-summary-pill">
+          <span
+            id="files-summary"
+            className="files-summary-pill mb-count-pill"
+          >
             {doneCount}/{displayRows.length}{" "}
             {lang === "en" ? "done" : "završeno"}
           </span>

@@ -37,6 +37,14 @@ import { isTauriRuntime } from "./subtitleUtils.ts";
 export const DOWNLOAD_PROGRESS_EVENT = "download-progress" as const;
 export const JOB_PROGRESS_EVENT = "job-progress" as const;
 export const PROBE_PROGRESS_EVENT = "probe-progress" as const;
+export const APP_UPDATE_PROGRESS_EVENT = "app-update-progress" as const;
+
+export interface AppUpdateProgressEvent {
+  event: "started" | "progress" | "finished";
+  contentLength?: number | null;
+  chunkLength?: number;
+  downloadedBytes?: number;
+}
 
 // ---------------------------------------------------------------------------
 // Setup & Catalog Commands
@@ -488,6 +496,13 @@ export function checkAppUpdate(force: boolean): Promise<UpdateCheckResult> {
     return browserFallback.checkAppUpdate(force);
   }
   return invoke<UpdateCheckResult>("check_app_update", { force });
+}
+
+export function installAppUpdate(): Promise<boolean> {
+  if (!isTauriRuntime()) {
+    return browserFallback.installAppUpdate();
+  }
+  return invoke<boolean>("install_app_update");
 }
 
 export function getTelemetrySamplePayloads(): Promise<TelemetrySamplePayloads> {

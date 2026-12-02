@@ -240,6 +240,7 @@ export function WaveformTimeline() {
   const viewportWidthRef = useRef(viewportWidth);
   viewportWidthRef.current = viewportWidth;
   const [trimDrag, setTrimDrag] = useState<TrimDragState | null>(null);
+  const trimDragRef = useRef<TrimDragState | null>(null);
   const [isMediaDropActive, setIsMediaDropActive] = useState(false);
   const [draggedClipIdx, setDraggedClipIdx] = useState<number | null>(null);
   const [dropTargetClipIdx, setDropTargetClipIdx] = useState<number | null>(
@@ -1992,6 +1993,77 @@ export function WaveformTimeline() {
   };
 
   // Clip trim drag handlers
+  const finalizeTrimDrag = useCallback(() => {
+    const current = trimDragRef.current;
+    if (!current) return;
+    trimDragRef.current = null;
+    setTrimDrag(null);
+    const { cueId, previewStartMs, previewEndMs, origStartMs, origEndMs } =
+      current;
+    setActiveCueId(cueId);
+    if (previewStartMs !== origStartMs || previewEndMs !== origEndMs) {
+      updateCue(cueId, {
+        startMs: previewStartMs,
+        endMs: previewEndMs,
+      });
+    }
+  }, [setActiveCueId, updateCue]);
+
+  const applyTrimMove = useCallback(
+    (clientX: number) => {
+      const current = trimDragRef.current;
+      const totMs = totalMsRef.current;
+      if (!current || totMs <= 0) return;
+      const dx = clientX - current.startClientX;
+      const deltaMs = (dx / current.contentWidthPx) * totMs;
+      if (current.edge === "start") {
+        const nextStart = Math.max(
+          0,
+          Math.min(
+            current.origEndMs - 200,
+            Math.round(current.origStartMs + deltaMs),
+          ),
+        );
+        const nextDrag = { ...current, previewStartMs: nextStart };
+        trimDragRef.current = nextDrag;
+        setTrimDrag(nextDrag);
+      } else {
+        const nextEnd = Math.min(
+          totMs,
+          Math.max(
+            current.origStartMs + 200,
+            Math.round(current.origEndMs + deltaMs),
+          ),
+        );
+        const nextDrag = { ...current, previewEndMs: nextEnd };
+        trimDragRef.current = nextDrag;
+        setTrimDrag(nextDrag);
+      }
+    },
+    [],
+  );
+
+  const isTrimDragging = trimDrag !== null;
+  useEffect(() => {
+    if (!isTrimDragging) return;
+    const handleWindowMove = (ev: PointerEvent) => {
+      applyTrimMove(ev.clientX);
+    };
+    const handleWindowEnd = () => {
+      finalizeTrimDrag();
+    };
+    window.addEventListener("pointermove", handleWindowMove);
+    window.addEventListener("pointerup", handleWindowEnd);
+    window.addEventListener("pointercancel", handleWindowEnd);
+    window.addEventListener("blur", handleWindowEnd);
+    return () => {
+      window.removeEventListener("pointermove", handleWindowMove);
+      window.removeEventListener("pointerup", handleWindowEnd);
+      window.removeEventListener("pointercancel", handleWindowEnd);
+      window.removeEventListener("blur", handleWindowEnd);
+    };
+  }, [isTrimDragging, applyTrimMove, finalizeTrimDrag]);
+
   const beginTrimDrag = (
     e: React.PointerEvent<HTMLDivElement>,
     cue: SubtitleCue,
@@ -2007,9 +2079,13 @@ export function WaveformTimeline() {
     const contentEl = contentRef.current;
     if (!contentEl) return;
 
-    e.currentTarget.setPointerCapture(e.pointerId);
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // Ignore if pointer capture is unavailable; window listeners still finalize drag
+    }
     const rect = contentEl.getBoundingClientRect();
-    setTrimDrag({
+    const nextDrag: TrimDragState = {
       cueId: cue.id,
       edge,
       startClientX: e.clientX,
@@ -2018,51 +2094,28 @@ export function WaveformTimeline() {
       contentWidthPx: Math.max(1, rect.width),
       previewStartMs: cue.startMs,
       previewEndMs: cue.endMs,
-    });
+    };
+    trimDragRef.current = nextDrag;
+    setTrimDrag(nextDrag);
   };
 
   const moveTrimDrag = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (!trimDrag || totalMs <= 0) return;
+    if (!trimDragRef.current && !trimDrag) return;
     e.stopPropagation();
-    const dx = e.clientX - trimDrag.startClientX;
-    const deltaMs = (dx / trimDrag.contentWidthPx) * totalMs;
-    if (trimDrag.edge === "start") {
-      const nextStart = Math.max(
-        0,
-        Math.min(
-          trimDrag.origEndMs - 200,
-          Math.round(trimDrag.origStartMs + deltaMs),
-        ),
-      );
-      setTrimDrag({ ...trimDrag, previewStartMs: nextStart });
-    } else {
-      const nextEnd = Math.min(
-        totalMs,
-        Math.max(
-          trimDrag.origStartMs + 200,
-          Math.round(trimDrag.origEndMs + deltaMs),
-        ),
-      );
-      setTrimDrag({ ...trimDrag, previewEndMs: nextEnd });
-    }
+    applyTrimMove(e.clientX);
   };
 
   const endTrimDrag = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (!trimDrag) return;
+    if (!trimDragRef.current && !trimDrag) return;
     e.stopPropagation();
-    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
-      e.currentTarget.releasePointerCapture(e.pointerId);
+    try {
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+    } catch {
+      // Ignore pointer capture release errors
     }
-    const { cueId, previewStartMs, previewEndMs, origStartMs, origEndMs } =
-      trimDrag;
-    setTrimDrag(null);
-    setActiveCueId(cueId);
-    if (previewStartMs !== origStartMs || previewEndMs !== origEndMs) {
-      updateCue(cueId, {
-        startMs: previewStartMs,
-        endMs: previewEndMs,
-      });
-    }
+    finalizeTrimDrag();
   };
 
   const requestReorderClip = (fromIdx: number, toIdx: number) => {
@@ -2160,13 +2213,14 @@ export function WaveformTimeline() {
     const contentWidthPx = viewportWidth * (zoomPct / 100);
 
     return slice.map((cue) => {
-      const isTrimming = trimDrag?.cueId === cue.id;
-      const startMs = isTrimming ? trimDrag.previewStartMs : cue.startMs;
-      const endMs = isTrimming ? trimDrag.previewEndMs : cue.endMs;
+      const isThisCueTrimming = trimDrag?.cueId === cue.id;
+      const startMs = isThisCueTrimming ? trimDrag.previewStartMs : cue.startMs;
+      const endMs = isThisCueTrimming ? trimDrag.previewEndMs : cue.endMs;
       const leftPct = (startMs / totalMs) * 100;
       const widthPct = Math.max(0.05, ((endMs - startMs) / totalMs) * 100);
       const clipWidthPx = ((endMs - startMs) / totalMs) * contentWidthPx;
-      const showTrimHandles = clipWidthPx >= 26 && !tracks[kind].locked;
+      const showTrimHandles =
+        (clipWidthPx >= 26 || isThisCueTrimming) && !tracks[kind].locked;
       const showClipLabel = clipWidthPx >= 16;
       const isSelected = cue.id === activeCue?.id;
       const rawText =
@@ -2180,7 +2234,7 @@ export function WaveformTimeline() {
           data-clip-id={cue.id}
           data-track={kind}
           className={`sub-clip ${kind}${isSelected ? " selected" : ""}${
-            isTrimming ? " dragging" : ""
+            isThisCueTrimming ? " dragging" : ""
           }`}
           style={{ left: `${leftPct}%`, width: `${widthPct}%` }}
           title={`#${cue.id} (${formatRulerSec(startMs)}–${formatRulerSec(endMs)}): ${rawText}`}

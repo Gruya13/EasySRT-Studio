@@ -1318,4 +1318,137 @@ describe("appStore v0.4.0 behaviors", () => {
     store.getState().removeTimelineClip(remainingClipId);
     assert.equal(store.getState().activeProject, null);
   });
+
+  it("updates source Media Bin items to completed without inserting duplicate seq-... rows after runTimelineSequence + cue edits (QA-051-M2)", async () => {
+    const store = createAppStore(
+      makeNoopDeps({
+        getConfig: async () => makeBaseConfig({ autoProbeOnImport: false }),
+        runFullPipeline: async (
+          audioPath,
+          options,
+          jobId,
+          topicContext,
+          timelineClips,
+        ) =>
+          makeSampleProject({
+            jobId: jobId ?? "seq-01",
+            audioPath,
+            options,
+            topicContext: topicContext ?? null,
+            timelineClips: timelineClips ?? undefined,
+            durationMs: 25000,
+            cues: [
+              {
+                id: 1,
+                startMs: 500,
+                endMs: 3500,
+                sourceText: "Clip A cue",
+                translatedText: "Titl klipa A",
+                translatedVariants: { natural: "Titl klipa A" },
+                cps: 4.3,
+                warnings: [],
+              },
+              {
+                id: 2,
+                startMs: 11000,
+                endMs: 14000,
+                sourceText: "Clip B first cue",
+                translatedText: "Prvi titl klipa B",
+                translatedVariants: { natural: "Prvi titl klipa B" },
+                cps: 5.7,
+                warnings: [],
+              },
+              {
+                id: 3,
+                startMs: 16000,
+                endMs: 21000,
+                sourceText: "Clip B second cue",
+                translatedText: "Drugi titl klipa B",
+                translatedVariants: { natural: "Drugi titl klipa B" },
+                cps: 3.8,
+                warnings: [],
+              },
+            ],
+          }),
+        translateProject: async (project) => ({
+          ...project,
+          phase: "completed",
+        }),
+      }),
+    );
+
+    await store.getState().initApp();
+    store
+      .getState()
+      .enqueueAudioFiles(["/media/clip_a.mp3", "/media/clip_b.mp3"]);
+    const [q1, q2] = store.getState().batchQueue;
+    store.setState({
+      probeResults: {
+        [q1.jobId]: {
+          jobId: q1.jobId,
+          audioPath: q1.audioPath,
+          stage: "completed",
+          durationMs: 10000,
+          speechRatio: 0.8,
+          estimatedSpeakers: 1,
+          detectedLanguage: "en",
+          topic: "Part A",
+          suggestedStyle: "natural",
+          error: null,
+        },
+        [q2.jobId]: {
+          jobId: q2.jobId,
+          audioPath: q2.audioPath,
+          stage: "completed",
+          durationMs: 15000,
+          speechRatio: 0.8,
+          estimatedSpeakers: 1,
+          detectedLanguage: "en",
+          topic: "Part B",
+          suggestedStyle: "natural",
+          error: null,
+        },
+      },
+    });
+
+    store.getState().addMediaToTimeline([q1.jobId, q2.jobId]);
+    assert.ok(store.getState().activeProject?.jobId.startsWith("seq-"));
+
+    await store.getState().runTimelineSequence("full");
+
+    let queue = store.getState().batchQueue;
+    assert.equal(queue.length, 2, "Must not add synthetic seq-... row to batchQueue");
+    assert.ok(queue.every((item) => !item.jobId.startsWith("seq-")));
+    const rowA = queue.find((item) => item.audioPath === "/media/clip_a.mp3")!;
+    const rowB = queue.find((item) => item.audioPath === "/media/clip_b.mp3")!;
+    assert.equal(rowA.phase, "completed");
+    assert.equal(rowB.phase, "completed");
+    assert.equal(rowA.project?.cues.length, 1);
+    assert.equal(rowB.project?.cues.length, 2);
+
+    // Edit cue, split cue in clip B, and re-translate active sequence
+    store.getState().updateCue(1, { translatedText: "Izmenjen titl klipa A" });
+    store.getState().splitCueAtMidpoint(2, 12500);
+    await store.getState().translateActiveProject();
+
+    queue = store.getState().batchQueue;
+    assert.equal(
+      queue.length,
+      2,
+      "Cue edits and re-translation on seq-... must never add a duplicate row",
+    );
+    assert.ok(queue.every((item) => !item.jobId.startsWith("seq-")));
+    assert.equal(
+      queue.find((item) => item.audioPath === "/media/clip_a.mp3")?.project?.cues.length,
+      1,
+    );
+    assert.equal(
+      queue.find((item) => item.audioPath === "/media/clip_b.mp3")?.project?.cues.length,
+      3,
+    );
+    assert.equal(
+      store.getState().activeProject?.cues[0].translatedText,
+      "Izmenjen titl klipa A",
+    );
+  });
 });

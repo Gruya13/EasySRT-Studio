@@ -292,6 +292,34 @@ export function isEffectiveCrashReportingEnabled(cfg: AppConfig): boolean {
   );
 }
 
+export function materializePrivacyConsentPatch(
+  prevConfig: Pick<
+    AppConfig,
+    | "privacyConsentVersion"
+    | "autoSendCrashReports"
+    | "shareAnonymousUsageMetrics"
+    | "shareAnonymizedTranslationEdits"
+  >,
+  patch: Partial<AppConfig>,
+): Partial<AppConfig> {
+  const prevVersion = prevConfig.privacyConsentVersion ?? 0;
+  const nextVersion = patch.privacyConsentVersion ?? prevVersion;
+  if (
+    prevVersion < CURRENT_PRIVACY_CONSENT_VERSION &&
+    nextVersion >= CURRENT_PRIVACY_CONSENT_VERSION
+  ) {
+    return {
+      ...patch,
+      privacyConsentVersion: nextVersion,
+      autoSendCrashReports: patch.autoSendCrashReports === true,
+      shareAnonymousUsageMetrics: patch.shareAnonymousUsageMetrics === true,
+      shareAnonymizedTranslationEdits:
+        patch.shareAnonymizedTranslationEdits === true,
+    };
+  }
+  return patch;
+}
+
 export const DEFAULT_SEGMENT_RULES: SegmentRules = {
   ...getPresetSegmentRules("standard"),
   dialogueDashes: false,
@@ -856,6 +884,62 @@ export function createAppStore(depsOverrides?: Partial<AppStoreDeps>) {
     return match ? match.id : null;
   };
 
+  const buildSequenceClipQueueProject = (
+    item: BatchQueueItem,
+    seqProject: SubtitleProject,
+  ): SubtitleProject => {
+    const timelineClips = seqProject.timelineClips ?? [];
+    const matchingClips = timelineClips.filter(
+      (c) => c.audioPath === item.audioPath,
+    );
+    const hasTimedClips =
+      timelineClips.length > 0 &&
+      matchingClips.length > 0 &&
+      timelineClips.every((c) => c.durationMs > 0);
+
+    let clipCues: SubtitleCue[];
+    if (hasTimedClips) {
+      const matchingIds = new Set(matchingClips.map((c) => c.clipId));
+      const matched: SubtitleCue[] = [];
+      for (const cue of seqProject.cues) {
+        const mid = (cue.startMs + cue.endMs) / 2;
+        const ownerClip =
+          timelineClips.find(
+            (c, idx) =>
+              mid >= c.timelineStartMs &&
+              (idx === timelineClips.length - 1
+                ? mid <= c.timelineStartMs + c.durationMs
+                : mid < c.timelineStartMs + c.durationMs),
+          ) ?? null;
+        if (ownerClip && matchingIds.has(ownerClip.clipId)) {
+          matched.push({
+            ...cue,
+            startMs: Math.max(0, cue.startMs - ownerClip.timelineStartMs),
+            endMs: Math.max(200, cue.endMs - ownerClip.timelineStartMs),
+          });
+        }
+      }
+      clipCues = matched.map((c, idx) => ({ ...c, id: idx + 1 }));
+    } else {
+      clipCues = seqProject.cues;
+    }
+
+    const durationMs =
+      matchingClips.length > 0 && matchingClips.every((c) => c.durationMs > 0)
+        ? matchingClips.reduce((sum, c) => sum + c.durationMs, 0)
+        : (item.project?.durationMs ?? seqProject.durationMs);
+
+    return {
+      ...seqProject,
+      jobId: item.jobId,
+      audioPath: item.audioPath,
+      audioFileName: item.audioFileName,
+      durationMs,
+      timelineClips: undefined,
+      cues: clipCues,
+    };
+  };
+
   const syncProjectIntoQueueAndState = (
     rawProject: SubtitleProject,
     options?: { forceActivate?: boolean },
@@ -865,6 +949,17 @@ export function createAppStore(depsOverrides?: Partial<AppStoreDeps>) {
       const existsInQueue = state.batchQueue.some(
         (item) => item.jobId === project.jobId,
       );
+      const isSequenceProject = project.jobId.startsWith("seq-");
+      const seqClipPaths = new Set(
+        (project.timelineClips && project.timelineClips.length > 0
+          ? project.timelineClips.map((c) => c.audioPath)
+          : [project.audioPath]
+        ).filter(Boolean),
+      );
+      const hasMatchingSourceInQueue =
+        isSequenceProject &&
+        state.batchQueue.some((item) => seqClipPaths.has(item.audioPath));
+
       const updatedQueue = existsInQueue
         ? state.batchQueue.map((item) =>
             item.jobId === project.jobId
@@ -877,19 +972,34 @@ export function createAppStore(depsOverrides?: Partial<AppStoreDeps>) {
                 }
               : item,
           )
-        : [
-            {
-              jobId: project.jobId,
-              audioPath: project.audioPath,
-              audioFileName: project.audioFileName,
-              phase: project.phase,
-              percent: project.phase === "completed" ? 100 : 0,
-              detail: project.phase,
-              project,
-              errorMessage: project.errorMessage,
-            },
-            ...state.batchQueue,
-          ];
+        : hasMatchingSourceInQueue
+          ? project.phase === "completed"
+            ? state.batchQueue.map((item) =>
+                seqClipPaths.has(item.audioPath)
+                  ? {
+                      ...item,
+                      phase: "completed" as const,
+                      percent: 100,
+                      detail: "completed",
+                      project: buildSequenceClipQueueProject(item, project),
+                      errorMessage: null,
+                    }
+                  : item,
+              )
+            : state.batchQueue
+          : [
+              {
+                jobId: project.jobId,
+                audioPath: project.audioPath,
+                audioFileName: project.audioFileName,
+                phase: project.phase,
+                percent: project.phase === "completed" ? 100 : 0,
+                detail: project.phase,
+                project,
+                errorMessage: project.errorMessage,
+              },
+              ...state.batchQueue,
+            ];
 
       const updatedCheckpoints = [
         project,
@@ -1195,31 +1305,33 @@ export function createAppStore(depsOverrides?: Partial<AppStoreDeps>) {
     },
 
     updateConfig: async (patch) => {
-      const prevProvider = get().config.translation.provider;
+      const prevConfig = get().config;
+      const effectivePatch = materializePrivacyConsentPatch(prevConfig, patch);
+      const prevProvider = prevConfig.translation.provider;
       const nextConfig: AppConfig = {
-        ...get().config,
-        ...patch,
+        ...prevConfig,
+        ...effectivePatch,
         defaultSegmentRules: normalizeStoreSegmentRules(
-          patch.defaultSegmentRules ?? get().config.defaultSegmentRules,
+          effectivePatch.defaultSegmentRules ?? prevConfig.defaultSegmentRules,
         ),
         export: {
-          ...get().config.export,
-          ...(patch.export ?? {}),
+          ...prevConfig.export,
+          ...(effectivePatch.export ?? {}),
           multiClipMode:
-            patch.export?.multiClipMode ??
-            get().config.export.multiClipMode ??
+            effectivePatch.export?.multiClipMode ??
+            prevConfig.export.multiClipMode ??
             "unified",
         },
         editorSourceFontSize: clampEditorFontSize(
           "source",
-          patch.editorSourceFontSize ??
-            get().config.editorSourceFontSize ??
+          effectivePatch.editorSourceFontSize ??
+            prevConfig.editorSourceFontSize ??
             EDITOR_SOURCE_FONT_DEFAULT,
         ),
         editorTranslatedFontSize: clampEditorFontSize(
           "translated",
-          patch.editorTranslatedFontSize ??
-            get().config.editorTranslatedFontSize ??
+          effectivePatch.editorTranslatedFontSize ??
+            prevConfig.editorTranslatedFontSize ??
             EDITOR_TRANSLATED_FONT_DEFAULT,
         ),
       };
@@ -3366,18 +3478,8 @@ export function createAppStore(depsOverrides?: Partial<AppStoreDeps>) {
                   errorMessage: null,
                 },
               });
-            } else if (isInQueue) {
-              syncProjectIntoQueueAndState(completed, { forceActivate: true });
             } else {
-              set((s) => ({
-                activeJobId: completed.jobId,
-                activeProject: completed,
-                activeCueId: findCueIdAtPlayheadZero(completed.cues),
-                checkpoints: [
-                  completed,
-                  ...s.checkpoints.filter((c) => c.jobId !== completed.jobId),
-                ],
-              }));
+              syncProjectIntoQueueAndState(completed, { forceActivate: true });
             }
           } catch (err) {
             const cancelled =

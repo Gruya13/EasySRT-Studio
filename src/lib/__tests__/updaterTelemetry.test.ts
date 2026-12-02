@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url";
 import {
   createAppStore,
   isEffectiveCrashReportingEnabled,
+  materializePrivacyConsentPatch,
   type AppStoreDeps,
 } from "../../stores/appStore.ts";
 import { getPresetSegmentRules } from "../subtitleUtils.ts";
@@ -326,6 +327,68 @@ describe("v0.5.0 privacy consent & CSP-safe updater (store)", () => {
     await store.getState().runExportSubtitles(store.getState().config.export);
     assert.deepEqual(seen, [true, undefined]);
   });
+
+  it("resets legacy autoSendCrashReports: true to false when transitioning privacyConsentVersion 0 -> 1 via another toggle (QA-051-H3)", async () => {
+    const legacy = makeLegacyConfig({
+      privacyConsentVersion: 0,
+      autoSendCrashReports: true,
+      shareAnonymousUsageMetrics: false,
+      shareAnonymizedTranslationEdits: false,
+    });
+
+    const materialized = materializePrivacyConsentPatch(legacy, {
+      privacyConsentVersion: 1,
+      shareAnonymousUsageMetrics: true,
+    });
+    assert.deepEqual(materialized, {
+      privacyConsentVersion: 1,
+      autoSendCrashReports: false,
+      shareAnonymousUsageMetrics: true,
+      shareAnonymizedTranslationEdits: false,
+    });
+
+    // Once already at v1, toggling another flag preserves explicit crash reporting opt-in
+    const alreadyV1 = makeLegacyConfig({
+      privacyConsentVersion: 1,
+      autoSendCrashReports: true,
+      shareAnonymousUsageMetrics: false,
+      shareAnonymizedTranslationEdits: false,
+    });
+    const subsequentPatch = materializePrivacyConsentPatch(alreadyV1, {
+      privacyConsentVersion: 1,
+      shareAnonymousUsageMetrics: true,
+    });
+    assert.equal(subsequentPatch.autoSendCrashReports, undefined);
+
+    const savedConfigs: AppConfig[] = [];
+    const store = createAppStore(
+      makeDeps(legacy, {
+        saveConfig: async (cfg) => {
+          savedConfigs.push(cfg);
+          return cfg;
+        },
+        checkAppUpdate: async () => makeUpdateResult({ checked: false }),
+      }),
+    );
+    await store.getState().initApp();
+    assert.equal(store.getState().config.privacyConsentVersion, 0);
+    assert.equal(store.getState().config.autoSendCrashReports, true);
+    assert.equal(isEffectiveCrashReportingEnabled(store.getState().config), false);
+
+    await store.getState().updateConfig({
+      privacyConsentVersion: CURRENT_PRIVACY_CONSENT_VERSION,
+      shareAnonymousUsageMetrics: true,
+    });
+
+    const updated = store.getState().config;
+    assert.equal(updated.privacyConsentVersion, 1);
+    assert.equal(updated.autoSendCrashReports, false);
+    assert.equal(updated.shareAnonymousUsageMetrics, true);
+    assert.equal(updated.shareAnonymizedTranslationEdits, false);
+    assert.equal(isEffectiveCrashReportingEnabled(updated), false);
+    assert.equal(savedConfigs[0]?.autoSendCrashReports, false);
+    assert.equal(savedConfigs[0]?.shareAnonymousUsageMetrics, true);
+  });
 });
 
 describe("v0.5.0 privacy i18n & source hygiene", () => {
@@ -378,6 +441,14 @@ describe("v0.5.0 privacy i18n & source hygiene", () => {
     const srcRoot = new URL("../../", import.meta.url);
     const offenders = walkSourceFiles(srcRoot).filter((file) =>
       readFileSync(file, "utf8").includes("api.github.com"),
+    );
+    assert.deepEqual(offenders, []);
+  });
+
+  it("has ZERO imports of @tauri-apps/plugin-updater anywhere in src/ (SEC-051-H2)", () => {
+    const srcRoot = new URL("../../", import.meta.url);
+    const offenders = walkSourceFiles(srcRoot).filter((file) =>
+      readFileSync(file, "utf8").includes("@tauri-apps/plugin-updater"),
     );
     assert.deepEqual(offenders, []);
   });

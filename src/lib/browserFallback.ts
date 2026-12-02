@@ -1421,6 +1421,10 @@ export const browserFallback = {
     };
   },
 
+  async installAppUpdate(): Promise<boolean> {
+    return false;
+  },
+
   async getTelemetrySamplePayloads(): Promise<TelemetrySamplePayloads> {
     return {
       telemetryDisabledByEnv: false,
