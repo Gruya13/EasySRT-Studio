@@ -133,6 +133,9 @@ export function SettingsPanel() {
   const isRunningBatch = useAppStore((s) => s.isRunningBatch);
 
   const setJobOptions = useAppStore((s) => s.setJobOptions);
+  const saveGlossaryProfile = useAppStore((s) => s.saveGlossaryProfile);
+  const applyGlossaryProfile = useAppStore((s) => s.applyGlossaryProfile);
+  const deleteGlossaryProfile = useAppStore((s) => s.deleteGlossaryProfile);
   const switchTranslationStyle = useAppStore((s) => s.switchTranslationStyle);
   const setEffectiveProvider = useAppStore((s) => s.setEffectiveProvider);
   const setSegmentPreset = useAppStore((s) => s.setSegmentPreset);
@@ -167,6 +170,7 @@ export function SettingsPanel() {
   const [activeTab, setActiveTab] = useState<SettingsTabId>("obrada");
   const [glossaryInput, setGlossaryInput] = useState("");
   const [glossaryExpanded, setGlossaryExpanded] = useState(false);
+  const [profileNameInput, setProfileNameInput] = useState("");
   const [segFlash, setSegFlash] = useState(false);
   const [modelsDirDraft, setModelsDirDraft] = useState(
     config.modelsDirOverride ?? "",
@@ -210,8 +214,22 @@ export function SettingsPanel() {
   const dialogueDashes: boolean = Boolean(
     jobOptions.segmentRules.dialogueDashes ??
       config.defaultSegmentRules.dialogueDashes ??
-      false,
+      true,
   );
+  const glossaryProfiles = config.glossaryProfiles ?? [];
+  const activeGlossaryProfile =
+    glossaryProfiles.find(
+      (p) => p.id === (config.activeGlossaryProfileId ?? null),
+    ) ?? null;
+  const isUpdatingActiveProfile = Boolean(
+    activeGlossaryProfile &&
+      profileNameInput.trim().toLowerCase() ===
+        activeGlossaryProfile.name.trim().toLowerCase(),
+  );
+
+  useEffect(() => {
+    setProfileNameInput(activeGlossaryProfile?.name ?? "");
+  }, [activeGlossaryProfile?.id, activeGlossaryProfile?.name]);
   const activeProbe =
     (activeJobId ? probeResults[activeJobId] : null) ??
     (activeProject?.jobId ? probeResults[activeProject.jobId] : null) ??
@@ -367,19 +385,33 @@ export function SettingsPanel() {
 
   const glossaryEntries = Object.entries(jobOptions.glossary);
 
+  const parseGlossaryInputEntries = (raw: string): Array<[string, string]> => {
+    const entries: Array<[string, string]> = [];
+    for (const chunk of raw.split(/[\r\n,;]+/)) {
+      const trimmed = chunk.trim();
+      if (!trimmed) continue;
+      const sepMatch = trimmed.match(/\s*(?:=>|->|=)\s*/);
+      if (sepMatch && sepMatch.index !== undefined) {
+        const key = trimmed.slice(0, sepMatch.index).trim();
+        if (!key) continue;
+        const val =
+          trimmed.slice(sepMatch.index + sepMatch[0].length).trim() || key;
+        entries.push([key, val]);
+      } else {
+        entries.push([trimmed, trimmed]);
+      }
+    }
+    return entries;
+  };
+
   const handleAddGlossaryTerm = () => {
-    const raw = glossaryInput.trim();
-    if (!raw) return;
-    const arrowParts = raw.split(/\s*(?:->|=)\s*/);
-    const key = arrowParts[0]?.trim();
-    if (!key) return;
-    const val = arrowParts[1]?.trim() || key;
-    setJobOptions({
-      glossary: {
-        ...jobOptions.glossary,
-        [key]: val,
-      },
-    });
+    const parsed = parseGlossaryInputEntries(glossaryInput);
+    if (parsed.length === 0) return;
+    const next = { ...jobOptions.glossary };
+    for (const [key, val] of parsed) {
+      next[key] = val;
+    }
+    setJobOptions({ glossary: next });
     setGlossaryInput("");
   };
 
@@ -969,6 +1001,81 @@ export function SettingsPanel() {
 
               {glossaryExpanded && (
                 <div className="s-glossary-drawer-body">
+                  <div className="s-action-row" style={{ gap: "6px" }}>
+                    <select
+                      id="s-glossary-profile-select"
+                      aria-label={t.workspace.glossaryProfileLabel}
+                      className="s-select"
+                      style={{ height: "26px", flex: "1 1 130px", minWidth: 0 }}
+                      value={activeGlossaryProfile?.id ?? ""}
+                      onChange={(e) => {
+                        const nextId = e.target.value || null;
+                        const selected =
+                          glossaryProfiles.find((p) => p.id === nextId) ?? null;
+                        setProfileNameInput(selected?.name ?? "");
+                        void applyGlossaryProfile(nextId);
+                      }}
+                    >
+                      <option value="">{t.workspace.glossaryProfileNone}</option>
+                      {glossaryProfiles.map((profile) => (
+                        <option key={profile.id} value={profile.id}>
+                          {profile.name} ({Object.keys(profile.terms).length})
+                        </option>
+                      ))}
+                    </select>
+                    <input
+                      id="s-glossary-profile-name"
+                      aria-label={t.workspace.glossaryProfileNamePlaceholder}
+                      className="s-input"
+                      style={{ flex: "1 1 110px", minWidth: 0 }}
+                      type="text"
+                      value={profileNameInput}
+                      onChange={(e) => setProfileNameInput(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" && profileNameInput.trim()) {
+                          e.preventDefault();
+                          void saveGlossaryProfile(profileNameInput.trim());
+                        }
+                      }}
+                      placeholder={t.workspace.glossaryProfileNamePlaceholder}
+                    />
+                    <button
+                      id="s-glossary-profile-save"
+                      type="button"
+                      className="s-mini-btn compact accent"
+                      disabled={!profileNameInput.trim()}
+                      title={
+                        isUpdatingActiveProfile
+                          ? t.workspace.glossaryProfileUpdate
+                          : t.workspace.glossaryProfileSave
+                      }
+                      onClick={() => {
+                        const trimmed = profileNameInput.trim();
+                        if (trimmed) {
+                          void saveGlossaryProfile(trimmed);
+                        }
+                      }}
+                    >
+                      {isUpdatingActiveProfile
+                        ? t.workspace.glossaryProfileUpdate
+                        : t.workspace.glossaryProfileSave}
+                    </button>
+                    {activeGlossaryProfile && (
+                      <button
+                        id="s-glossary-profile-delete"
+                        type="button"
+                        className="s-mini-btn compact danger"
+                        title={t.workspace.glossaryProfileDelete}
+                        onClick={() => {
+                          const deletingId = activeGlossaryProfile.id;
+                          setProfileNameInput("");
+                          void deleteGlossaryProfile(deletingId);
+                        }}
+                      >
+                        ×
+                      </button>
+                    )}
+                  </div>
                   <div className="s-inline-add full">
                     <input
                       id="s-glossary-input"
@@ -976,17 +1083,34 @@ export function SettingsPanel() {
                       type="text"
                       value={glossaryInput}
                       onChange={(e) => setGlossaryInput(e.target.value)}
+                      onPaste={(e) => {
+                        const pasted = e.clipboardData.getData("text");
+                        if (!/[\r\n]/.test(pasted)) return;
+                        e.preventDefault();
+                        const normalized = pasted
+                          .split(/[\r\n]+/)
+                          .map((line) => line.trim())
+                          .filter(Boolean)
+                          .join(", ");
+                        if (!normalized) return;
+                        const inputEl = e.currentTarget;
+                        const start =
+                          inputEl.selectionStart ?? glossaryInput.length;
+                        const end =
+                          inputEl.selectionEnd ?? glossaryInput.length;
+                        setGlossaryInput(
+                          glossaryInput.slice(0, start) +
+                            normalized +
+                            glossaryInput.slice(end),
+                        );
+                      }}
                       onKeyDown={(e) => {
                         if (e.key === "Enter") {
                           e.preventDefault();
                           handleAddGlossaryTerm();
                         }
                       }}
-                      placeholder={
-                        lang === "en"
-                          ? "Add term or A -> B..."
-                          : "Dodaj pojam (ili A -> B)..."
-                      }
+                      placeholder={t.workspace.glossaryInputPlaceholder}
                     />
                     <button
                       id="s-glossary-add"

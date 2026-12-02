@@ -2319,7 +2319,7 @@ mod tests {
         fs::write(&cp_path, serde_json::to_vec_pretty(&legacy_json).unwrap()).unwrap();
 
         let legacy_loaded = load_checkpoint_for_paths(&paths, "legacy-single-clip").unwrap();
-        assert!(!legacy_loaded.options.segment_rules.dialogue_dashes);
+        assert!(legacy_loaded.options.segment_rules.dialogue_dashes);
         assert!(legacy_loaded.timeline_clips.is_empty());
         let effective = effective_timeline_clips(&legacy_loaded);
         assert_eq!(effective.len(), 1);

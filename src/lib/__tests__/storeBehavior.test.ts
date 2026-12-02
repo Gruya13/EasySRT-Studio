@@ -1159,8 +1159,8 @@ describe("appStore v0.4.0 behaviors", () => {
     );
   });
 
-  it("defaults dialogueDashes to false and export.multiClipMode to unified on initApp", async () => {
-    assert.equal(DEFAULT_SEGMENT_RULES.dialogueDashes, false);
+  it("defaults dialogueDashes to true and export.multiClipMode to unified on initApp", async () => {
+    assert.equal(DEFAULT_SEGMENT_RULES.dialogueDashes, true);
 
     const legacyCfg = makeBaseConfig();
     delete legacyCfg.defaultSegmentRules.dialogueDashes;
@@ -1173,14 +1173,36 @@ describe("appStore v0.4.0 behaviors", () => {
     );
 
     await store.getState().initApp();
-    assert.equal(store.getState().config.defaultSegmentRules.dialogueDashes, false);
-    assert.equal(store.getState().jobOptions.segmentRules.dialogueDashes, false);
+    assert.equal(store.getState().config.defaultSegmentRules.dialogueDashes, true);
+    assert.equal(store.getState().jobOptions.segmentRules.dialogueDashes, true);
     assert.equal(store.getState().config.export.multiClipMode, "unified");
 
-    // Switching presets preserves dialogueDashes setting cleanly
-    store.getState().updateSegmentRules({ dialogueDashes: true });
+    // Switching presets preserves explicit false dialogueDashes setting cleanly
+    store.getState().updateSegmentRules({ dialogueDashes: false });
     store.getState().setSegmentPreset("reels");
-    assert.equal(store.getState().jobOptions.segmentRules.dialogueDashes, true);
+    assert.equal(store.getState().jobOptions.segmentRules.dialogueDashes, false);
+
+    // Explicit false in persisted config disables dialogueDashes cleanly
+    const disabledCfg = makeBaseConfig({
+      defaultSegmentRules: {
+        ...getPresetSegmentRules("standard"),
+        dialogueDashes: false,
+      },
+    });
+    const storeDisabled = createAppStore(
+      makeNoopDeps({
+        getConfig: async () => disabledCfg,
+      }),
+    );
+    await storeDisabled.getState().initApp();
+    assert.equal(
+      storeDisabled.getState().config.defaultSegmentRules.dialogueDashes,
+      false,
+    );
+    assert.equal(
+      storeDisabled.getState().jobOptions.segmentRules.dialogueDashes,
+      false,
+    );
   });
 
   it("stages Media Bin without auto-loading, assembles/reorders magnetic clips, and forwards suggestedAddress", async () => {
@@ -1450,5 +1472,112 @@ describe("appStore v0.4.0 behaviors", () => {
       store.getState().activeProject?.cues[0].translatedText,
       "Izmenjen titl klipa A",
     );
+  });
+
+  it("saves, applies, updates, and deletes GlossaryProfile presets with config persistence", async () => {
+    let persistedConfig = makeBaseConfig();
+    delete persistedConfig.glossaryProfiles;
+    delete persistedConfig.activeGlossaryProfileId;
+
+    const store = createAppStore(
+      makeNoopDeps({
+        getConfig: async () => persistedConfig,
+        saveConfig: async (cfg) => {
+          persistedConfig = cfg;
+          return cfg;
+        },
+      }),
+    );
+
+    await store.getState().initApp();
+    assert.deepEqual(store.getState().config.glossaryProfiles, []);
+    assert.equal(store.getState().config.activeGlossaryProfileId, null);
+    assert.deepEqual(store.getState().jobOptions.glossary, {});
+
+    // Save first profile from active jobOptions.glossary
+    store.getState().setJobOptions({
+      glossary: {
+        EasySRT: "EasySRT Studio",
+        CUDA: "CUDA",
+      },
+    });
+    await store.getState().saveGlossaryProfile("Broadcast Tech");
+
+    let profiles = store.getState().config.glossaryProfiles ?? [];
+    assert.equal(profiles.length, 1);
+    assert.equal(profiles[0].name, "Broadcast Tech");
+    assert.deepEqual(profiles[0].terms, {
+      EasySRT: "EasySRT Studio",
+      CUDA: "CUDA",
+    });
+    const firstId = profiles[0].id;
+    assert.equal(store.getState().config.activeGlossaryProfileId, firstId);
+    assert.equal(persistedConfig.activeGlossaryProfileId, firstId);
+
+    // Update active profile with new terms using the same name
+    store.getState().setJobOptions({
+      glossary: {
+        EasySRT: "EasySRT Studio",
+        Whisper: "whisper.cpp",
+      },
+    });
+    await store.getState().saveGlossaryProfile("Broadcast Tech");
+    profiles = store.getState().config.glossaryProfiles ?? [];
+    assert.equal(profiles.length, 1);
+    assert.equal(profiles[0].id, firstId);
+    assert.deepEqual(profiles[0].terms, {
+      EasySRT: "EasySRT Studio",
+      Whisper: "whisper.cpp",
+    });
+
+    // Save second profile
+    store.getState().setJobOptions({
+      glossary: {
+        Tanjug: "Танјуг",
+      },
+    });
+    await store.getState().saveGlossaryProfile("News Agency");
+    profiles = store.getState().config.glossaryProfiles ?? [];
+    assert.equal(profiles.length, 2);
+    const secondId = profiles[1].id;
+    assert.equal(store.getState().config.activeGlossaryProfileId, secondId);
+
+    // Switch back to first profile and verify jobOptions.glossary updates
+    await store.getState().applyGlossaryProfile(firstId);
+    assert.equal(store.getState().config.activeGlossaryProfileId, firstId);
+    assert.deepEqual(store.getState().jobOptions.glossary, {
+      EasySRT: "EasySRT Studio",
+      Whisper: "whisper.cpp",
+    });
+
+    // Switch to Custom/None (null)
+    await store.getState().applyGlossaryProfile(null);
+    assert.equal(store.getState().config.activeGlossaryProfileId, null);
+    assert.deepEqual(store.getState().jobOptions.glossary, {});
+
+    // Apply second profile and verify reload via initApp restores active glossary
+    await store.getState().applyGlossaryProfile(secondId);
+    const reloadedStore = createAppStore(
+      makeNoopDeps({
+        getConfig: async () => persistedConfig,
+      }),
+    );
+    await reloadedStore.getState().initApp();
+    assert.equal(reloadedStore.getState().config.activeGlossaryProfileId, secondId);
+    assert.deepEqual(reloadedStore.getState().jobOptions.glossary, {
+      Tanjug: "Танјуг",
+    });
+
+    // Delete active profile clears activeGlossaryProfileId and jobOptions.glossary
+    await store.getState().deleteGlossaryProfile(secondId);
+    profiles = store.getState().config.glossaryProfiles ?? [];
+    assert.equal(profiles.length, 1);
+    assert.equal(profiles[0].id, firstId);
+    assert.equal(store.getState().config.activeGlossaryProfileId, null);
+    assert.deepEqual(store.getState().jobOptions.glossary, {});
+
+    // Delete remaining non-active profile
+    await store.getState().deleteGlossaryProfile(firstId);
+    assert.deepEqual(store.getState().config.glossaryProfiles, []);
   });
 });

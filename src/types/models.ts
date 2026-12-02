@@ -143,6 +143,12 @@ export interface ExportOptions {
 
 export const CURRENT_PRIVACY_CONSENT_VERSION = 1;
 
+export interface GlossaryProfile {
+  id: string;
+  name: string;
+  terms: Record<string, string>;
+}
+
 export interface AppConfig {
   uiLanguage: string;
   modelsDirOverride: string | null;
@@ -168,6 +174,8 @@ export interface AppConfig {
   autoCheckpoints?: boolean;
   followPlayhead?: boolean;
   allowLocalEncryptedVault?: boolean;
+  glossaryProfiles?: GlossaryProfile[];
+  activeGlossaryProfileId?: string | null;
 }
 
 export interface UpdateCheckResult {

@@ -272,7 +272,7 @@ let mockConfig: AppConfig = {
   },
   defaultSegmentRules: {
     ...getPresetSegmentRules("standard"),
-    dialogueDashes: false,
+    dialogueDashes: true,
   },
   defaultScript: "latin",
   export: {
@@ -295,6 +295,8 @@ let mockConfig: AppConfig = {
   autoProbeOnImport: true,
   autoCheckpoints: true,
   allowLocalEncryptedVault: false,
+  glossaryProfiles: [],
+  activeGlossaryProfileId: null,
 };
 
 let mockApiKeyStatus: ApiKeyStatus = {
@@ -636,12 +638,16 @@ export const browserFallback = {
       ...config,
       defaultSegmentRules: {
         ...normalizeSegmentRules(config.defaultSegmentRules),
-        dialogueDashes: config.defaultSegmentRules?.dialogueDashes ?? false,
+        dialogueDashes: config.defaultSegmentRules?.dialogueDashes ?? true,
       },
       export: {
         ...config.export,
         multiClipMode: config.export?.multiClipMode ?? "unified",
       },
+      glossaryProfiles: Array.isArray(config.glossaryProfiles)
+        ? config.glossaryProfiles
+        : [],
+      activeGlossaryProfileId: config.activeGlossaryProfileId ?? null,
     };
     mockApiKeyStatus = {
       ...mockApiKeyStatus,

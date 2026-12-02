@@ -152,6 +152,10 @@ fn default_split_on_speaker_change() -> bool {
     true
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SegmentRules {
@@ -163,7 +167,7 @@ pub struct SegmentRules {
     pub max_cps: f64,
     #[serde(default = "default_split_on_speaker_change")]
     pub split_on_speaker_change: bool,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub dialogue_dashes: bool,
 }
 
@@ -177,7 +181,7 @@ impl Default for SegmentRules {
             max_duration_ms: 7000,
             max_cps: 17.0,
             split_on_speaker_change: default_split_on_speaker_change(),
-            dialogue_dashes: false,
+            dialogue_dashes: true,
         }
     }
 }
@@ -325,6 +329,15 @@ fn default_remove_fillers() -> bool {
     true
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GlossaryProfile {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub terms: BTreeMap<String, String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppConfig {
@@ -366,6 +379,10 @@ pub struct AppConfig {
     pub follow_playhead: bool,
     #[serde(default)]
     pub allow_local_encrypted_vault: bool,
+    #[serde(default)]
+    pub glossary_profiles: Vec<GlossaryProfile>,
+    #[serde(default)]
+    pub active_glossary_profile_id: Option<String>,
 }
 
 impl AppConfig {
@@ -413,6 +430,8 @@ impl Default for AppConfig {
             auto_checkpoints: default_auto_checkpoints(),
             follow_playhead: default_follow_playhead(),
             allow_local_encrypted_vault: false,
+            glossary_profiles: Vec::new(),
+            active_glossary_profile_id: None,
         }
     }
 }
@@ -1230,9 +1249,9 @@ mod tests {
 
     #[test]
     fn v060_multiclip_and_dialogue_dashes_contracts_and_legacy_compat() {
-        // 1. SegmentRules.dialogue_dashes defaults to false (even when omitted in legacy JSON)
+        // 1. SegmentRules.dialogue_dashes defaults to true (even when omitted in legacy JSON)
         let default_rules = SegmentRules::default();
-        assert!(!default_rules.dialogue_dashes);
+        assert!(default_rules.dialogue_dashes);
 
         let legacy_rules: SegmentRules = serde_json::from_value(json!({
             "preset": "standard",
@@ -1243,23 +1262,23 @@ mod tests {
             "maxCps": 17.0
         }))
         .unwrap();
-        assert!(!legacy_rules.dialogue_dashes);
+        assert!(legacy_rules.dialogue_dashes);
         assert_eq!(
             serde_json::to_value(&legacy_rules).unwrap().get("dialogueDashes"),
-            Some(&json!(false))
+            Some(&json!(true))
         );
 
-        let enabled_dashes: SegmentRules = serde_json::from_value(json!({
+        let disabled_dashes: SegmentRules = serde_json::from_value(json!({
             "preset": "standard",
             "maxCharsPerLine": 42,
             "maxLines": 2,
             "minDurationMs": 1000,
             "maxDurationMs": 7000,
             "maxCps": 17.0,
-            "dialogueDashes": true
+            "dialogueDashes": false
         }))
         .unwrap();
-        assert!(enabled_dashes.dialogue_dashes);
+        assert!(!disabled_dashes.dialogue_dashes);
 
         // 2. MultiClipExportMode camelCase + ExportOptions backward compat
         assert_eq!(MultiClipExportMode::default(), MultiClipExportMode::Unified);
@@ -1364,5 +1383,54 @@ mod tests {
         let roundtripped: SubtitleProject = serde_json::from_value(multi_val).unwrap();
         assert_eq!(roundtripped.timeline_clips, clips);
         assert_eq!(effective_timeline_clips(&roundtripped), clips);
+    }
+
+    #[test]
+    fn glossary_profiles_legacy_compat_and_roundtrip() {
+        let legacy_cfg: AppConfig = serde_json::from_value(json!({
+            "uiLanguage": "en",
+            "modelsDirOverride": null,
+            "activeWhisperModelId": null,
+            "activeLlmModelId": null,
+            "customModels": [],
+            "translation": TranslationConfig::default(),
+            "defaultSegmentRules": SegmentRules::default(),
+            "defaultScript": "latin",
+            "export": ExportOptions::default(),
+            "hasCompletedSetup": true
+        }))
+        .unwrap();
+        assert!(legacy_cfg.glossary_profiles.is_empty());
+        assert_eq!(legacy_cfg.active_glossary_profile_id, None);
+
+        let mut terms = BTreeMap::new();
+        terms.insert("EasySRT".to_string(), "EasySRT Studio".to_string());
+        terms.insert("CUDA".to_string(), "CUDA".to_string());
+        let cfg = AppConfig {
+            glossary_profiles: vec![GlossaryProfile {
+                id: "prof-1".to_string(),
+                name: "Studio Terms".to_string(),
+                terms,
+            }],
+            active_glossary_profile_id: Some("prof-1".to_string()),
+            ..Default::default()
+        };
+
+        let serialized = serde_json::to_value(&cfg).unwrap();
+        assert_eq!(
+            serialized.get("activeGlossaryProfileId"),
+            Some(&json!("prof-1"))
+        );
+        let profiles_json = serialized.get("glossaryProfiles").unwrap().as_array().unwrap();
+        assert_eq!(profiles_json.len(), 1);
+        assert_eq!(profiles_json[0].get("id"), Some(&json!("prof-1")));
+        assert_eq!(profiles_json[0].get("name"), Some(&json!("Studio Terms")));
+
+        let roundtripped: AppConfig = serde_json::from_value(serialized).unwrap();
+        assert_eq!(roundtripped.glossary_profiles, cfg.glossary_profiles);
+        assert_eq!(
+            roundtripped.active_glossary_profile_id,
+            Some("prof-1".to_string())
+        );
     }
 }

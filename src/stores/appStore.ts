@@ -71,6 +71,7 @@ import {
   type DownloadProgressEvent,
   type ExportOptions,
   type ExportResult,
+  type GlossaryProfile,
   type JobOptions,
   type JobPhase,
   type MediaProbeResult,
@@ -207,8 +208,43 @@ function normalizeStoreSegmentRules(
   });
   return {
     ...base,
-    dialogueDashes: rules?.dialogueDashes ?? false,
+    dialogueDashes: rules?.dialogueDashes ?? true,
   };
+}
+
+function normalizeGlossaryTerms(
+  terms?: Record<string, string> | null,
+): Record<string, string> {
+  if (!terms || typeof terms !== "object") return {};
+  const clean: Record<string, string> = {};
+  for (const [rawKey, rawVal] of Object.entries(terms)) {
+    const key = rawKey.trim();
+    if (!key) continue;
+    const val = typeof rawVal === "string" ? rawVal.trim() : "";
+    clean[key] = val || key;
+  }
+  return clean;
+}
+
+function normalizeGlossaryProfiles(
+  profiles?: GlossaryProfile[] | null,
+): GlossaryProfile[] {
+  if (!Array.isArray(profiles)) return [];
+  const result: GlossaryProfile[] = [];
+  const seenIds = new Set<string>();
+  for (const item of profiles) {
+    if (!item || typeof item !== "object") continue;
+    const id = typeof item.id === "string" ? item.id.trim() : "";
+    const name = typeof item.name === "string" ? item.name.trim() : "";
+    if (!id || !name || seenIds.has(id)) continue;
+    seenIds.add(id);
+    result.push({
+      id,
+      name,
+      terms: normalizeGlossaryTerms(item.terms),
+    });
+  }
+  return result;
 }
 
 export function seedProjectTranslatedVariants(
@@ -322,7 +358,7 @@ export function materializePrivacyConsentPatch(
 
 export const DEFAULT_SEGMENT_RULES: SegmentRules = {
   ...getPresetSegmentRules("standard"),
-  dialogueDashes: false,
+  dialogueDashes: true,
 };
 
 const DEFAULT_CONFIG: AppConfig = {
@@ -362,6 +398,8 @@ const DEFAULT_CONFIG: AppConfig = {
   autoCheckpoints: true,
   followPlayhead: true,
   allowLocalEncryptedVault: false,
+  glossaryProfiles: [],
+  activeGlossaryProfileId: null,
 };
 
 const DEFAULT_JOB_OPTIONS: JobOptions = {
@@ -548,6 +586,9 @@ export interface AppStoreState {
   runClearApiKey: (provider: TranslationProviderKind) => Promise<void>;
 
   setJobOptions: (patch: Partial<JobOptions>) => void;
+  saveGlossaryProfile: (name: string) => Promise<void>;
+  applyGlossaryProfile: (profileId: string | null) => Promise<void>;
+  deleteGlossaryProfile: (profileId: string) => Promise<void>;
   switchTranslationStyle: (style: TranslationStyle) => void;
   setEffectiveProvider: (provider: TranslationProviderKind) => Promise<void>;
   setSegmentPreset: (preset: SegmentPreset) => void;
@@ -653,47 +694,61 @@ export function createAppStore(depsOverrides?: Partial<AppStoreDeps>) {
   const normalizeLoadedConfig = (
     loaded: AppConfig,
     fallbackSplitOnSpeakerChange?: boolean,
-  ): AppConfig => ({
-    ...DEFAULT_CONFIG,
-    ...loaded,
-    defaultSegmentRules: normalizeStoreSegmentRules(
-      loaded.defaultSegmentRules,
-      fallbackSplitOnSpeakerChange,
-    ),
-    export: {
-      ...DEFAULT_CONFIG.export,
-      ...(loaded.export ?? {}),
-      multiClipMode: loaded.export?.multiClipMode ?? "unified",
-    },
-    privacyConsentVersion:
-      typeof loaded.privacyConsentVersion === "number" &&
-      Number.isFinite(loaded.privacyConsentVersion)
-        ? Math.max(0, Math.floor(loaded.privacyConsentVersion))
-        : 0,
-    autoSendCrashReports: loaded.autoSendCrashReports ?? false,
-    shareAnonymousUsageMetrics: loaded.shareAnonymousUsageMetrics ?? false,
-    shareAnonymizedTranslationEdits:
-      loaded.shareAnonymizedTranslationEdits ?? false,
-    autoCheckUpdates: loaded.autoCheckUpdates ?? true,
-    lastUpdateCheckEpochSec:
-      typeof loaded.lastUpdateCheckEpochSec === "number" &&
-      Number.isFinite(loaded.lastUpdateCheckEpochSec)
-        ? Math.max(0, Math.floor(loaded.lastUpdateCheckEpochSec))
-        : 0,
-    editorSourceFontSize: clampEditorFontSize(
-      "source",
-      loaded.editorSourceFontSize ?? EDITOR_SOURCE_FONT_DEFAULT,
-    ),
-    editorTranslatedFontSize: clampEditorFontSize(
-      "translated",
-      loaded.editorTranslatedFontSize ?? EDITOR_TRANSLATED_FONT_DEFAULT,
-    ),
-    autoProbeOnImport: loaded.autoProbeOnImport ?? true,
-    autoCheckpoints: loaded.autoCheckpoints ?? true,
-    followPlayhead: loaded.followPlayhead ?? true,
-    allowLocalEncryptedVault: loaded.allowLocalEncryptedVault ?? false,
-    uiLanguage: normalizeUiLanguage(loaded.uiLanguage),
-  });
+  ): AppConfig => {
+    const glossaryProfiles = normalizeGlossaryProfiles(loaded.glossaryProfiles);
+    const rawActiveProfileId =
+      typeof loaded.activeGlossaryProfileId === "string"
+        ? loaded.activeGlossaryProfileId.trim()
+        : "";
+    const activeGlossaryProfileId =
+      rawActiveProfileId &&
+      glossaryProfiles.some((p) => p.id === rawActiveProfileId)
+        ? rawActiveProfileId
+        : null;
+    return {
+      ...DEFAULT_CONFIG,
+      ...loaded,
+      defaultSegmentRules: normalizeStoreSegmentRules(
+        loaded.defaultSegmentRules,
+        fallbackSplitOnSpeakerChange,
+      ),
+      export: {
+        ...DEFAULT_CONFIG.export,
+        ...(loaded.export ?? {}),
+        multiClipMode: loaded.export?.multiClipMode ?? "unified",
+      },
+      privacyConsentVersion:
+        typeof loaded.privacyConsentVersion === "number" &&
+        Number.isFinite(loaded.privacyConsentVersion)
+          ? Math.max(0, Math.floor(loaded.privacyConsentVersion))
+          : 0,
+      autoSendCrashReports: loaded.autoSendCrashReports ?? false,
+      shareAnonymousUsageMetrics: loaded.shareAnonymousUsageMetrics ?? false,
+      shareAnonymizedTranslationEdits:
+        loaded.shareAnonymizedTranslationEdits ?? false,
+      autoCheckUpdates: loaded.autoCheckUpdates ?? true,
+      lastUpdateCheckEpochSec:
+        typeof loaded.lastUpdateCheckEpochSec === "number" &&
+        Number.isFinite(loaded.lastUpdateCheckEpochSec)
+          ? Math.max(0, Math.floor(loaded.lastUpdateCheckEpochSec))
+          : 0,
+      editorSourceFontSize: clampEditorFontSize(
+        "source",
+        loaded.editorSourceFontSize ?? EDITOR_SOURCE_FONT_DEFAULT,
+      ),
+      editorTranslatedFontSize: clampEditorFontSize(
+        "translated",
+        loaded.editorTranslatedFontSize ?? EDITOR_TRANSLATED_FONT_DEFAULT,
+      ),
+      autoProbeOnImport: loaded.autoProbeOnImport ?? true,
+      autoCheckpoints: loaded.autoCheckpoints ?? true,
+      followPlayhead: loaded.followPlayhead ?? true,
+      allowLocalEncryptedVault: loaded.allowLocalEncryptedVault ?? false,
+      glossaryProfiles,
+      activeGlossaryProfileId,
+      uiLanguage: normalizeUiLanguage(loaded.uiLanguage),
+    };
+  };
 
   const flushCheckpointAutosave = async (): Promise<void> => {
     if (autosaveTimer !== null) {
@@ -1200,11 +1255,19 @@ export function createAppStore(depsOverrides?: Partial<AppStoreDeps>) {
 
         const config = normalizeLoadedConfig(loadedConfig);
         const checkpoints = rawCheckpoints.map(seedProjectTranslatedVariants);
+        const activeGlossaryProfile = config.activeGlossaryProfileId
+          ? (config.glossaryProfiles ?? []).find(
+              (p) => p.id === config.activeGlossaryProfileId,
+            ) ?? null
+          : null;
 
         const jobOptions: JobOptions = {
           ...DEFAULT_JOB_OPTIONS,
           script: config.defaultScript,
           segmentRules: config.defaultSegmentRules,
+          glossary: activeGlossaryProfile
+            ? { ...activeGlossaryProfile.terms }
+            : {},
           correctSourceAsr: isCloudTranslationProvider(
             config.translation.provider,
           ),
@@ -1624,6 +1687,117 @@ export function createAppStore(depsOverrides?: Partial<AppStoreDeps>) {
       }));
     },
 
+    saveGlossaryProfile: async (name) => {
+      const trimmedName = name.trim();
+      if (!trimmedName) {
+        return;
+      }
+      const { config, jobOptions } = get();
+      const existingProfiles = normalizeGlossaryProfiles(
+        config.glossaryProfiles,
+      );
+      const terms = normalizeGlossaryTerms(jobOptions.glossary);
+      const nameKey = trimmedName.toLowerCase();
+      const activeIdx = config.activeGlossaryProfileId
+        ? existingProfiles.findIndex(
+            (p) => p.id === config.activeGlossaryProfileId,
+          )
+        : -1;
+
+      let nextProfiles: GlossaryProfile[];
+      let nextActiveId: string;
+
+      if (
+        activeIdx >= 0 &&
+        existingProfiles[activeIdx].name.trim().toLowerCase() === nameKey
+      ) {
+        nextActiveId = existingProfiles[activeIdx].id;
+        nextProfiles = existingProfiles.map((p, idx) =>
+          idx === activeIdx ? { ...p, name: trimmedName, terms } : p,
+        );
+      } else {
+        const sameNameIdx = existingProfiles.findIndex(
+          (p) => p.name.trim().toLowerCase() === nameKey,
+        );
+        if (sameNameIdx >= 0) {
+          nextActiveId = existingProfiles[sameNameIdx].id;
+          nextProfiles = existingProfiles.map((p, idx) =>
+            idx === sameNameIdx ? { ...p, name: trimmedName, terms } : p,
+          );
+        } else {
+          nextActiveId = `glossary-${Date.now()}-${Math.random()
+            .toString(36)
+            .slice(2, 7)}`;
+          nextProfiles = [
+            ...existingProfiles,
+            { id: nextActiveId, name: trimmedName, terms },
+          ];
+        }
+      }
+
+      set((state) => ({
+        jobOptions: {
+          ...state.jobOptions,
+          glossary: { ...terms },
+        },
+      }));
+
+      await get().updateConfig({
+        glossaryProfiles: nextProfiles,
+        activeGlossaryProfileId: nextActiveId,
+      });
+    },
+
+    applyGlossaryProfile: async (profileId) => {
+      const normalizedId = profileId?.trim() || null;
+      const profiles = normalizeGlossaryProfiles(get().config.glossaryProfiles);
+      const selected = normalizedId
+        ? profiles.find((p) => p.id === normalizedId) ?? null
+        : null;
+
+      set((state) => ({
+        jobOptions: {
+          ...state.jobOptions,
+          glossary: selected ? { ...selected.terms } : {},
+        },
+      }));
+
+      await get().updateConfig({
+        activeGlossaryProfileId: selected ? selected.id : null,
+      });
+    },
+
+    deleteGlossaryProfile: async (profileId) => {
+      const normalizedId = profileId.trim();
+      if (!normalizedId) {
+        return;
+      }
+      const { config } = get();
+      const existingProfiles = normalizeGlossaryProfiles(
+        config.glossaryProfiles,
+      );
+      const nextProfiles = existingProfiles.filter(
+        (p) => p.id !== normalizedId,
+      );
+      const wasActive = config.activeGlossaryProfileId === normalizedId;
+
+      if (wasActive) {
+        set((state) => ({
+          jobOptions: {
+            ...state.jobOptions,
+            glossary: {},
+          },
+        }));
+      }
+
+      await get().updateConfig({
+        glossaryProfiles: nextProfiles,
+        activeGlossaryProfileId: wasActive
+          ? null
+          : config.activeGlossaryProfileId ?? null,
+      });
+    },
+
     switchTranslationStyle: (style) => {
       const nextStyle = normalizeTranslationStyle(style);
       set((state) => ({
@@ -1710,7 +1884,7 @@ export function createAppStore(depsOverrides?: Partial<AppStoreDeps>) {
       const currentRules = get().jobOptions.segmentRules;
       const rules: SegmentRules = {
         ...getPresetSegmentRules(preset, currentRules),
-        dialogueDashes: currentRules.dialogueDashes ?? false,
+        dialogueDashes: currentRules.dialogueDashes ?? true,
       };
       set((state) => ({
         jobOptions: {
