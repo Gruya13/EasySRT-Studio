@@ -27,6 +27,8 @@ const LEADING_CONJ_TIGHTEN_GAP_MS: u64 = 600;
 const LEADING_CONJ_MAX_PRE_HOLD_MS: u64 = 350;
 const ECHO_DEDUPE_MAX_GAP_MS: u64 = 600;
 const MICRO_CUE_COALESCE_MAX_GAP_MS: u64 = 700;
+const UNFINISHED_CONTINUATION_COALESCE_MAX_GAP_MS: u64 = 900;
+const GENUINE_LONG_PAUSE_MS: u64 = 950;
 const MICRO_CUE_MAX_DURATION_MS: u64 = 900;
 const STANDALONE_REPLY_MIN_PAUSE_MS: u64 = 250;
 const DIALOGUE_DASH_MAX_GAP_MS: u64 = 1_500;
@@ -702,6 +704,50 @@ fn distance_to_next_sentence_end(words: &[TimedWord], from_idx: usize, cap: usiz
     len
 }
 
+/// Scans from `current_idx + 1` to the first word with `ends_with_sentence_punct`
+/// (stopping if an internal gap reaches `GENUINE_LONG_PAUSE_MS` >= 950 ms, or turn ends)
+/// and returns `true` when the full sentence from `start_idx` through that sentence end
+/// fits within `max_total_chars` and `max_duration_ms`.
+fn remaining_sentence_fits_in_cue(
+    turn_words: &[TimedWord],
+    current_idx: usize,
+    current_char_len: usize,
+    cue_start_ms: u64,
+    max_total_chars: usize,
+    max_duration_ms: u64,
+) -> bool {
+    if current_idx + 1 >= turn_words.len() {
+        return true;
+    }
+    if turn_words[current_idx + 1]
+        .start_ms
+        .saturating_sub(turn_words[current_idx].end_ms)
+        >= GENUINE_LONG_PAUSE_MS
+    {
+        return false;
+    }
+    let mut total_chars = current_char_len;
+    for j in (current_idx + 1)..turn_words.len() {
+        if j > current_idx + 1
+            && turn_words[j]
+                .start_ms
+                .saturating_sub(turn_words[j - 1].end_ms)
+                >= GENUINE_LONG_PAUSE_MS
+        {
+            return true;
+        }
+        total_chars += 1 + turn_words[j].text.chars().count();
+        let total_dur = turn_words[j].end_ms.saturating_sub(cue_start_ms);
+        if total_chars > max_total_chars || total_dur > max_duration_ms {
+            return false;
+        }
+        if ends_with_sentence_punct(&turn_words[j].text) {
+            return true;
+        }
+    }
+    true
+}
+
 fn distance_to_next_natural_break(words: &[TimedWord], from_idx: usize, max_chars: usize) -> usize {
     let mut len = 0usize;
     for idx in from_idx..words.len() {
@@ -1150,13 +1196,24 @@ fn coalesce_same_speaker_micro_cues_meta(
                     None
                 };
 
-                let (prev_words, _) = cue_word_count_and_terminal(&prev.cue);
+                let (prev_words, prev_terminal) = cue_word_count_and_terminal(&prev.cue);
                 let (curr_words, _) = cue_word_count_and_terminal(&item.cue);
                 let prev_dur = prev.cue.end_ms.saturating_sub(prev.cue.start_ms);
                 let curr_dur = item.cue.end_ms.saturating_sub(item.cue.start_ms);
 
+                let is_unfinished_continuation = !prev_terminal
+                    && starts_with_lowercase_alpha(strip_leading_dialogue_dash(
+                        &item.cue.source_text,
+                    ));
+                let max_coalesce_gap_ms = if is_unfinished_continuation {
+                    UNFINISHED_CONTINUATION_COALESCE_MAX_GAP_MS
+                } else {
+                    MICRO_CUE_COALESCE_MAX_GAP_MS
+                };
+
                 let rollback_guard = prev.rolled_back_at_clause_boundary && prev_words >= 2;
-                let intentional_hard_pause_phrases = speech_gap_ms >= HARD_PAUSE_MS
+                let intentional_hard_pause_phrases = !is_unfinished_continuation
+                    && speech_gap_ms >= HARD_PAUSE_MS
                     && prev_dur >= MICRO_CUE_MAX_DURATION_MS
                     && curr_dur >= MICRO_CUE_MAX_DURATION_MS
                     && prev_words >= 2
@@ -1165,16 +1222,19 @@ fn coalesce_same_speaker_micro_cues_meta(
                     prev.speech_end_ms,
                     item.cue.start_ms,
                     silence_windows,
-                    MICRO_CUE_COALESCE_MAX_GAP_MS + 1,
+                    max_coalesce_gap_ms + 1,
                 );
 
-                if !rollback_guard
+                if !starts_with_dialogue_dash_prefix(&item.cue.source_text)
+                    && !rollback_guard
                     && !intentional_hard_pause_phrases
                     && !silence_blocks
-                    && speech_gap_ms <= MICRO_CUE_COALESCE_MAX_GAP_MS
-                    && cue_gap_ms <= MICRO_CUE_COALESCE_MAX_GAP_MS
+                    && speech_gap_ms <= max_coalesce_gap_ms
+                    && cue_gap_ms <= max_coalesce_gap_ms
                     && combined_dur <= rules.max_duration_ms
-                    && (is_under_length_fragment(&prev.cue) || is_under_length_fragment(&item.cue))
+                    && (is_unfinished_continuation
+                        || is_under_length_fragment(&prev.cue)
+                        || is_under_length_fragment(&item.cue))
                     && !is_standalone_short_reply_cue(&prev.cue, prev_prev_gap, Some(speech_gap_ms))
                     && !is_standalone_short_reply_cue(&item.cue, Some(speech_gap_ms), next_speech_gap)
                 {
@@ -1238,10 +1298,21 @@ pub fn coalesce_same_speaker_micro_cues(
                 None
             };
 
+            let (_, prev_terminal) = cue_word_count_and_terminal(prev);
+            let is_unfinished_continuation = !prev_terminal
+                && starts_with_lowercase_alpha(strip_leading_dialogue_dash(&cue.source_text));
+            let max_coalesce_gap_ms = if is_unfinished_continuation {
+                UNFINISHED_CONTINUATION_COALESCE_MAX_GAP_MS
+            } else {
+                MICRO_CUE_COALESCE_MAX_GAP_MS
+            };
+
             if !speaker_change
-                && gap_ms <= MICRO_CUE_COALESCE_MAX_GAP_MS
+                && gap_ms <= max_coalesce_gap_ms
                 && combined_dur <= norm_rules.max_duration_ms
-                && (is_under_length_fragment(prev) || is_under_length_fragment(cue))
+                && (is_unfinished_continuation
+                    || is_under_length_fragment(prev)
+                    || is_under_length_fragment(cue))
                 && !is_standalone_short_reply_cue(prev, prev_prev_gap, Some(gap_ms))
                 && !is_standalone_short_reply_cue(cue, Some(gap_ms), next_gap)
             {
@@ -1754,12 +1825,22 @@ fn segment_words_core(
                     let long_sentence_comma_split = char_len + 1 + rem_sentence > max_total_chars
                         && char_len >= COMMA_EARLY_SPLIT_MIN_PREFIX_CHARS
                         && rem_sentence >= COMMA_EARLY_SPLIT_MIN_REM_CHARS;
+                    let sentence_fits_short_pause = gap < UNFINISHED_CONTINUATION_COALESCE_MAX_GAP_MS
+                        && remaining_sentence_fits_in_cue(
+                            turn_words,
+                            i,
+                            char_len,
+                            cue_start_ms,
+                            max_total_chars,
+                            rules.max_duration_ms,
+                        );
 
                     if long_sentence_comma_split
-                        || (char_len >= 14
-                            && candidate_duration >= 900
-                            && gap >= INTER_SEGMENT_PAUSE_MS)
-                        || gap >= 380
+                        || (!sentence_fits_short_pause
+                            && ((char_len >= 14
+                                && candidate_duration >= 900
+                                && gap >= INTER_SEGMENT_PAUSE_MS)
+                                || gap >= 380))
                     {
                         last_fit_idx = i;
                         hit_hard_limit = false;
@@ -1802,9 +1883,20 @@ fn segment_words_core(
                         let words_in_cue = i - start_idx + 1;
                         let single_short = words_in_cue == 1 && char_len < 8;
                         let next_is_cont = is_continuation_starter(&next_word.text);
+                        let sentence_fits_short_pause = gap
+                            < UNFINISHED_CONTINUATION_COALESCE_MAX_GAP_MS
+                            && remaining_sentence_fits_in_cue(
+                                turn_words,
+                                i,
+                                char_len,
+                                cue_start_ms,
+                                max_total_chars,
+                                rules.max_duration_ms,
+                            );
 
                         if would_overflow_next
-                            || (!single_short
+                            || (!sentence_fits_short_pause
+                                && !single_short
                                 && !(next_is_cont && gap < 1100)
                                 && ((char_len >= 26 && candidate_duration >= 1200)
                                     || gap >= HARD_PAUSE_MS))
@@ -1879,6 +1971,11 @@ fn segment_words_core(
             if let Some(mid_idx) = balanced_mid_split {
                 end_idx = mid_idx;
             } else {
+                let min_clause_prefix_chars = if max_total_chars >= 36 {
+                    (max_total_chars / 4).max(18)
+                } else {
+                    (max_total_chars / 3).max(1)
+                };
                 let min_prefix_chars = if max_total_chars >= 36 {
                     (max_total_chars / 3).max(18)
                 } else {
@@ -1888,7 +1985,7 @@ fn segment_words_core(
                 if let Some(clause_idx) = (start_idx..=last_fit_idx).rev().find(|&idx| {
                     ends_with_clause_punct(&turn_words[idx].text)
                         && !is_dangling_or_bound_prefix(&turn_words[idx].text)
-                        && slice_char_len(&turn_words[start_idx..=idx]) >= min_prefix_chars
+                        && slice_char_len(&turn_words[start_idx..=idx]) >= min_clause_prefix_chars
                 }) {
                     end_idx = clause_idx;
                 } else if let Some(pause_idx) = (start_idx..last_fit_idx).rev().find(|&idx| {
@@ -1912,8 +2009,9 @@ fn segment_words_core(
             }
         }
 
-        // General Structural Rollback Rule: never strand a single unpunctuated word after
-        // sentence/clause punctuation at the tail of a cue when speech continues in the same turn.
+        // General Structural Rollback Rule: never strand a single unpunctuated word (or a
+        // 2-word `<clause-punct> <starter/conjunction> <word>` tail) at the end of a cue
+        // when speech continues in the same turn.
         // Complete closing vocatives (e.g. "Hvala ti, brate.") remain intact because the trailing
         // word carries terminal punctuation.
         if end_idx > start_idx
@@ -1926,6 +2024,19 @@ fn segment_words_core(
             && slice_char_len(&cleaned_words[start_idx..=(end_idx - 1)]) >= 4
         {
             end_idx -= 1;
+            rolled_back_at_clause_boundary = true;
+        } else if end_idx >= start_idx + 2
+            && end_idx + 1 < turn_end
+            && !(end_idx == start_idx + 2 && attached_leading_conj.is_some())
+            && ends_with_clause_punct(&cleaned_words[end_idx - 2].text)
+            && is_dangling_function_word(&cleaned_words[end_idx - 1].text)
+            && !ends_with_sentence_punct(&cleaned_words[end_idx - 1].text)
+            && !ends_with_clause_punct(&cleaned_words[end_idx - 1].text)
+            && !ends_with_sentence_punct(&cleaned_words[end_idx].text)
+            && !ends_with_clause_punct(&cleaned_words[end_idx].text)
+            && slice_char_len(&cleaned_words[start_idx..=(end_idx - 2)]) >= 8
+        {
+            end_idx -= 2;
             rolled_back_at_clause_boundary = true;
         }
 
@@ -2694,6 +2805,9 @@ fn linguistic_split_penalty(words: &[&str], k: usize) -> i64 {
     }
     let clean = normalize_wrap_token(prev);
     let mut penalty: i64 = 0;
+    if k >= 2 && ends_with_clause_punct(words[k - 2]) {
+        penalty = penalty.max(32);
+    }
     if is_bound_prefix_token(prev) {
         penalty = penalty.max(2_500);
     }
@@ -3000,12 +3114,12 @@ mod tests {
 
     #[test]
     fn splits_on_speech_pause_and_clause_punctuation() {
-        // Pause >= 350ms between "ovde" (end 800) and "idemo" (start 1300)
+        // Genuine pause >= 950ms between "ovde" (end 800) and "idemo" (start 1800)
         let words = vec![
             word(0, 400, "Čekaj"),
             word(400, 800, "ovde"),
-            word(1300, 1700, "idemo"),
-            word(1700, 2100, "dalje."),
+            word(1800, 2200, "idemo"),
+            word(2200, 2600, "dalje."),
         ];
         let rules = SegmentRules::default();
         let cues = segment_words(&words, &rules);
@@ -3902,8 +4016,8 @@ mod tests {
             word(400, 650, "smo"),
             word(650, 900, "to,"),
             word(900, 1200, "danas"),
-            word(1720, 2100, "krećemo"),
-            word(2100, 2600, "ispočetka."),
+            word(2200, 2580, "krećemo"),
+            word(2580, 3080, "ispočetka."),
         ];
         let rollback_cues = segment_words(&rollback_words, &rules);
         assert_eq!(rollback_cues.len(), 2, "expected structural rollback: {:?}", rollback_cues);
@@ -4619,5 +4733,157 @@ mod tests {
         .unwrap();
         assert_eq!(proj_plain.cues.len(), 2);
         assert!(!proj_plain.cues[1].source_text.starts_with("- "));
+    }
+
+    #[test]
+    fn keeps_short_unfinished_sentences_and_paused_clauses_intact_across_brief_pauses() {
+        let rules = SegmentRules::default();
+
+        // Short paused clause ("Igrate agresivno," + 450ms + "brzim tempom." = 31 chars) -> 1 cue
+        let paused_clause = vec![
+            word(0, 400, "Igrate"),
+            word(400, 850, "agresivno,"),
+            word(1300, 1650, "brzim"),
+            word(1650, 2100, "tempom."),
+        ];
+        let cues_clause = segment_words(&paused_clause, &rules);
+        assert_eq!(cues_clause.len(), 1, "short paused clause should stay 1 cue: {cues_clause:?}");
+        assert_eq!(cues_clause[0].source_text, "Igrate agresivno, brzim tempom.");
+
+        // Non-clause 620ms mid-sentence pause in a short sentence -> 1 cue
+        let paused_mid = vec![
+            word(0, 400, "Igrate"),
+            word(400, 850, "agresivno"),
+            word(1470, 1820, "brzim"),
+            word(1820, 2250, "tempom."),
+        ];
+        let cues_mid = segment_words(&paused_mid, &rules);
+        assert_eq!(cues_mid.len(), 1, "short mid-sentence pause should stay 1 cue: {cues_mid:?}");
+        assert_eq!(cues_mid[0].source_text, "Igrate agresivno brzim tempom.");
+
+        // Coalesce post-pass merges unfinished lowercase continuation up to 900ms,
+        // even when neither half is < 900ms, while respecting >= 950ms pauses and terminal punct.
+        let mk_cue = |id: u32, start_ms: u64, end_ms: u64, text: &str| -> SubtitleCue {
+            let mut cue = SubtitleCue {
+                id,
+                start_ms,
+                end_ms,
+                source_text: text.to_string(),
+                translated_text: String::new(),
+                translated_variants: std::collections::BTreeMap::new(),
+                cps: 0.0,
+                warnings: Vec::new(),
+            };
+            compute_cue_metrics(&mut cue, &rules);
+            cue
+        };
+        let mut cont_cues = vec![
+            mk_cue(1, 0, 1000, "Igrate agresivno,"),
+            mk_cue(2, 1850, 2850, "brzim tempom."),
+        ];
+        coalesce_same_speaker_micro_cues(&mut cont_cues, &[], &rules);
+        assert_eq!(cont_cues.len(), 1, "unfinished lowercase continuation <= 900ms should merge: {cont_cues:?}");
+        assert_eq!(cont_cues[0].source_text, "Igrate agresivno, brzim tempom.");
+
+        let mut long_gap_cues = vec![
+            mk_cue(1, 0, 1000, "Igrate agresivno,"),
+            mk_cue(2, 1950, 2950, "brzim tempom."),
+        ];
+        coalesce_same_speaker_micro_cues(&mut long_gap_cues, &[], &rules);
+        assert_eq!(long_gap_cues.len(), 2, "pause >= 950ms must stay split: {long_gap_cues:?}");
+    }
+
+    #[test]
+    fn keeps_genuine_long_pauses_speaker_changes_and_standalone_replies_split() {
+        let rules = SegmentRules::default();
+
+        // 1. Long pause (>= 1100 ms) still splits cleanly
+        let long_pause = vec![
+            word(0, 400, "Igrate"),
+            word(400, 850, "agresivno,"),
+            word(2000, 2350, "brzim"),
+            word(2350, 2750, "tempom."),
+        ];
+        let long_cues = segment_words(&long_pause, &rules);
+        assert_eq!(long_cues.len(), 2, "pause >= 1100ms must split: {long_cues:?}");
+        assert_eq!(long_cues[0].source_text, "Igrate agresivno,");
+        assert_eq!(long_cues[1].source_text, "brzim tempom.");
+
+        // 2. Speaker change still forces split on short clause
+        let mut speaker_words = vec![
+            word(0, 400, "Igrate"),
+            word(400, 850, "agresivno,"),
+            word(1050, 1400, "brzim"),
+            word(1400, 1800, "tempom."),
+        ];
+        speaker_words[2].speaker_change = true;
+        let speaker_cues = segment_words(&speaker_words, &rules);
+        assert_eq!(speaker_cues.len(), 2, "speaker change must split: {speaker_cues:?}");
+
+        // 3. Standalone replies ("Da.", "Ne!") stay separate
+        let replies = vec![
+            word(0, 300, "Da."),
+            word(800, 1200, "Idemo"),
+            word(1200, 1600, "dalje."),
+            word(2200, 2500, "Ne!"),
+            word(3000, 3400, "Čekaj"),
+            word(3400, 3800, "ovde."),
+        ];
+        let reply_cues = segment_words(&replies, &rules);
+        assert_eq!(reply_cues.len(), 4, "standalone replies must stay split: {reply_cues:?}");
+        assert_eq!(reply_cues[0].source_text, "Da.");
+        assert_eq!(reply_cues[2].source_text, "Ne!");
+    }
+
+    #[test]
+    fn long_block_splits_cleanly_at_comma_and_rolls_back_two_word_post_comma_starters() {
+        // 1. Standard 84-char budget with a 21-char comma prefix (21 >= 84/4 = 21, < 84/3 = 28)
+        //    and >= 24 remaining chars after last_fit_idx so hit_hard_limit breaks right at comma.
+        let std_rules = SegmentRules::default();
+        let long_sentence = "Sutra ujutru stižemo, a onda ćemo zajedno obići sve nove velike radionice i laboratorije, pa ćemo razgovarati sa celim timom iz Beograda.";
+        let words = continuous_words(long_sentence, 0, 150);
+        let cues = segment_words(&words, &std_rules);
+        assert!(cues.len() >= 2, "expected multi-cue split: {cues:?}");
+        assert_eq!(
+            cues[0].source_text.replace('\n', " "),
+            "Sutra ujutru stižemo,",
+            "hard-limit lookback should split right at 21-char comma: {cues:?}"
+        );
+
+        // 2. 2-word post-comma clause-starter rollback: when hard limit lands on ", <conj> <word>",
+        //    roll back to the comma so "<conj> <word>" starts block 2.
+        let slow_words = vec![
+            word(0, 1500, "Stigli"),
+            word(1500, 3000, "smo"),
+            word(3000, 4500, "brzo,"), // 16 chars (< 21 min_clause_prefix_chars)
+            word(4500, 5500, "ali"),
+            word(5500, 6800, "Marko"), // cue_dur = 6800 <= 7000
+            word(6800, 8200, "odmah"), // > 7000 -> hit_hard_limit!
+            word(8200, 9000, "nastavlja"),
+            word(9000, 9800, "svoj"),
+            word(9800, 10600, "veliki"),
+            word(10600, 11400, "posao."),
+        ];
+        let slow_cues = segment_words(&slow_words, &std_rules);
+        assert!(slow_cues.len() >= 2, "expected split on duration limit: {slow_cues:?}");
+        assert_eq!(
+            slow_cues[0].source_text.replace('\n', " "),
+            "Stigli smo brzo,",
+            "2-word post-comma starter rollback should move 'ali Marko' to cue 2: {slow_cues:?}"
+        );
+        assert!(
+            slow_cues[1].source_text.replace('\n', " ").starts_with("ali Marko"),
+            "cue 2 should start with 'ali Marko': {slow_cues:?}"
+        );
+    }
+
+    #[test]
+    fn wrap_balanced_lines_avoids_one_word_post_comma_orphan_on_line_one() {
+        let text = "Oni znaju, prijatelju svi dolaze večeras.";
+        let wrapped = wrap_balanced_lines(text, 30, 2);
+        assert_eq!(
+            wrapped,
+            "Oni znaju,\nprijatelju svi dolaze večeras."
+        );
     }
 }

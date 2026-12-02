@@ -227,6 +227,13 @@ describe("CPS, Warnings & Balanced Line Wrapping", () => {
       forced,
       "Danas Marko dolazi ranije u\nkancelariju da završi izveštaj.",
     );
+
+    // Avoid stranding a single unpunctuated word after a comma at the end of Line 1
+    // when breaking right after the comma fits Line 2 within maxCharsPerLine.
+    assert.equal(
+      wrapBalancedLines("Oni znaju, prijatelju svi dolaze večeras.", 30, 2),
+      "Oni znaju,\nprijatelju svi dolaze večeras.",
+    );
   });
 
   it("matches Rust 1:1 on the shared 15-sentence bilingual parity corpus (maxLines 1..=4) and canonical warnings", () => {
