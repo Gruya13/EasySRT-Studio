@@ -1159,7 +1159,7 @@ describe("appStore v0.4.0 behaviors", () => {
     );
   });
 
-  it("defaults dialogueDashes to true and export.multiClipMode to unified on initApp", async () => {
+  it("defaults workflowMode to batch and dialogueDashes to true and export.multiClipMode to unified on initApp", async () => {
     assert.equal(DEFAULT_SEGMENT_RULES.dialogueDashes, true);
 
     const legacyCfg = makeBaseConfig();
@@ -1172,7 +1172,9 @@ describe("appStore v0.4.0 behaviors", () => {
       }),
     );
 
+    assert.equal(store.getState().workflowMode, "batch");
     await store.getState().initApp();
+    assert.equal(store.getState().workflowMode, "batch");
     assert.equal(store.getState().config.defaultSegmentRules.dialogueDashes, true);
     assert.equal(store.getState().jobOptions.segmentRules.dialogueDashes, true);
     assert.equal(store.getState().config.export.multiClipMode, "unified");

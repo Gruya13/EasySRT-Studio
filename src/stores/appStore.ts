@@ -1127,7 +1127,7 @@ export function createAppStore(depsOverrides?: Partial<AppStoreDeps>) {
     checkpoints: [],
 
     jobOptions: DEFAULT_JOB_OPTIONS,
-    workflowMode: "sequence",
+    workflowMode: "batch",
     batchQueue: [],
     activeJobId: null,
     activeProject: null,

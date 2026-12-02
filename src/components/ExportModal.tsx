@@ -125,6 +125,9 @@ export function ExportModal() {
       );
       if (res) {
         setWrittenFiles(res.writtenFiles);
+        if (res.writtenFiles.length > 0) {
+          setExportOpen(false);
+        }
       }
     } finally {
       setExporting(false);
