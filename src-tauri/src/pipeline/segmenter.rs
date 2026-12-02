@@ -1597,6 +1597,26 @@ pub fn coalesce_same_speaker_micro_cues(
     *cues = out;
 }
 
+fn is_valid_dialogue_turn_boundary(prev_text: &str, next_text: &str) -> bool {
+    let prev_body = cue_single_line(strip_leading_dialogue_dash(prev_text));
+    let next_body = cue_single_line(strip_leading_dialogue_dash(next_text));
+    if prev_body.is_empty() || next_body.is_empty() {
+        return false;
+    }
+    if starts_with_lowercase_alpha(&next_body) {
+        return false;
+    }
+    let prev_trimmed = prev_body
+        .trim_end()
+        .trim_end_matches(['"', '\'', '”', '“', '’', '‘', '»', ')', ']']);
+    prev_body
+        .split_whitespace()
+        .last()
+        .is_some_and(ends_with_sentence_punct)
+        || prev_trimmed.ends_with(['.', '!', '?', '…', '—', '–'])
+        || prev_trimmed.ends_with("--")
+}
+
 fn apply_dialogue_dashes_with_flags(
     cues: &mut Vec<SubtitleCue>,
     speaker_change_flags: &[bool],
@@ -1615,7 +1635,10 @@ fn apply_dialogue_dashes_with_flags(
 
     for (idx, mut cue) in source_cues.into_iter().enumerate() {
         let starts_new_speaker = speaker_change_flags.get(idx).copied().unwrap_or(false);
-        if idx > 0 && starts_new_speaker {
+        let valid_turn_boundary = out
+            .last()
+            .is_some_and(|prev| is_valid_dialogue_turn_boundary(&prev.source_text, &cue.source_text));
+        if idx > 0 && starts_new_speaker && valid_turn_boundary {
             let prev_end = out.last().map_or(cue.start_ms, |p| p.end_ms);
             let gap_ms = cue.start_ms.saturating_sub(prev_end);
 
@@ -5252,6 +5275,69 @@ mod tests {
         assert_eq!(
             verbatim_cues[0].source_text.replace('\n', " "),
             "I've, I've, I've seen the the game to to win."
+        );
+    }
+
+    #[test]
+    fn does_not_apply_dialogue_dashes_mid_sentence_or_before_lowercase() {
+        let rules = SegmentRules {
+            dialogue_dashes: true,
+            ..SegmentRules::default()
+        };
+
+        // 1. Mid-sentence speaker change where previous cue has no terminal punctuation
+        //    and next starts lowercase must NEVER get "- "
+        let mut cues = vec![
+            SubtitleCue {
+                id: 1,
+                start_ms: 0,
+                end_ms: 1400,
+                source_text: "To je nešto što".to_string(),
+                translated_text: String::new(),
+                translated_variants: std::collections::BTreeMap::new(),
+                cps: 10.0,
+                warnings: vec![],
+            },
+            SubtitleCue {
+                id: 2,
+                start_ms: 1600,
+                end_ms: 3000,
+                source_text: "verujem da možemo.".to_string(),
+                translated_text: String::new(),
+                translated_variants: std::collections::BTreeMap::new(),
+                cps: 10.0,
+                warnings: vec![],
+            },
+            // 2. Genuine sentence-terminal boundary + uppercase next cue gets "- "
+            SubtitleCue {
+                id: 3,
+                start_ms: 3400,
+                end_ms: 4800,
+                source_text: "Da li se slažeš?".to_string(),
+                translated_text: String::new(),
+                translated_variants: std::collections::BTreeMap::new(),
+                cps: 10.0,
+                warnings: vec![],
+            },
+            SubtitleCue {
+                id: 4,
+                start_ms: 5100,
+                end_ms: 6500,
+                source_text: "Naravno, potpuno se slažem.".to_string(),
+                translated_text: String::new(),
+                translated_variants: std::collections::BTreeMap::new(),
+                cps: 10.0,
+                warnings: vec![],
+            },
+        ];
+
+        apply_dialogue_dashes_with_flags(&mut cues, &[false, true, false, true], &rules, true);
+        assert_eq!(cues.len(), 3, "rapid genuine dialogue pair merges cues 3+4");
+        assert!(!cues[1].source_text.starts_with("- "));
+        assert_eq!(cues[1].source_text, "verujem da možemo.");
+        assert_eq!(
+            cues[2].source_text,
+            "- Da li se slažeš?\n- Naravno, potpuno se slažem."
         );
     }
 }

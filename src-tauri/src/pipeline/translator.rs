@@ -26,6 +26,8 @@ use std::time::Duration;
 const MIN_GAP_MS: u64 = 80;
 const ORPHAN_SHIFT_MAX_GAP_MS: u64 = 800;
 const POST_COMMA_ORPHAN_MAX_GAP_MS: u64 = 1200;
+const DANGLING_CONJUNCTION_LONG_PAUSE_MAX_GAP_MS: u64 = 2200;
+const DUPLICATE_CONJUNCTION_MAX_GAP_MS: u64 = 3000;
 const MAX_TOPIC_CONTEXT_CHARS: usize = 200;
 const MAX_GLOSSARY_TERM_CHARS: usize = 60;
 const MAX_AUTO_DOMAIN_GLOSSARY_ENTRIES: usize = 15;
@@ -1309,6 +1311,30 @@ fn is_dangling_trailing_word(word: &str) -> bool {
     )
 }
 
+fn is_thinking_pause_conjunction(word: &str) -> bool {
+    if !is_dangling_trailing_word(word) {
+        return false;
+    }
+    let trimmed = word.trim_matches(|c: char| !c.is_alphanumeric());
+    let lower = sr_script::to_latin(trimmed).to_lowercase();
+    matches!(
+        lower.as_str(),
+        "ali" | "kao" | "nego" | "jer" | "pa" | "ili" | "već" | "vec" | "dok" | "ako" | "kad" | "kada"
+    )
+}
+
+fn is_duplicate_conjunction_token(word: &str) -> bool {
+    if !is_dangling_trailing_word(word) {
+        return false;
+    }
+    let trimmed = word.trim_matches(|c: char| !c.is_alphanumeric());
+    let lower = sr_script::to_latin(trimmed).to_lowercase();
+    matches!(
+        lower.as_str(),
+        "ali" | "kao" | "nego" | "jer" | "pa" | "ili" | "već" | "vec" | "dok" | "ako" | "kad" | "kada" | "i" | "a"
+    )
+}
+
 fn ends_with_unambiguous_sentence_terminal(text: &str) -> bool {
     let trimmed = text
         .trim_end()
@@ -1407,6 +1433,93 @@ pub fn fix_cross_cue_sentence_capitalization(cues: &mut [SubtitleCue]) -> bool {
     changed
 }
 
+/// Strips false `"- "` / `"– "` / `"— "` dialogue dashes left on mid-sentence continuations or
+/// lowercase cue starts when the preceding cue does not end with sentence-terminal punctuation.
+/// Never alters intentional multi-line combined rapid-dialogue cues (`"- Line A\n- Line B"`).
+pub fn strip_false_mid_sentence_dialogue_dashes(
+    cues: &mut [SubtitleCue],
+    rules: &SegmentRules,
+) -> bool {
+    if cues.len() < 2 {
+        return false;
+    }
+    let rules = segmenter::normalize_rules(rules);
+    let mut changed = false;
+
+    for k in 0..(cues.len() - 1) {
+        let use_translated_k = !cues[k].translated_text.trim().is_empty();
+        let use_translated_next = !cues[k + 1].translated_text.trim().is_empty();
+        if use_translated_k != use_translated_next {
+            continue;
+        }
+
+        let (text_k, text_next) = if use_translated_k {
+            (
+                cues[k].translated_text.as_str(),
+                cues[k + 1].translated_text.as_str(),
+            )
+        } else {
+            (cues[k].source_text.as_str(), cues[k + 1].source_text.as_str())
+        };
+
+        let trimmed_next = text_next.trim_start();
+        let dash_prefix_bytes = if trimmed_next.starts_with("- ")
+            || trimmed_next.starts_with("– ")
+            || trimmed_next.starts_with("— ")
+        {
+            if trimmed_next
+                .lines()
+                .nth(1)
+                .is_some_and(starts_with_dialogue_dash)
+            {
+                0
+            } else {
+                trimmed_next.chars().next().map_or(0, |c| c.len_utf8()) + 1
+            }
+        } else {
+            0
+        };
+
+        if dash_prefix_bytes == 0 {
+            continue;
+        }
+
+        let stripped_flat = trimmed_next[dash_prefix_bytes..]
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if stripped_flat.is_empty() {
+            continue;
+        }
+
+        let prev_trimmed = text_k
+            .trim_end()
+            .trim_end_matches(['"', '\'', '”', '“', '’', '‘', '»', ')', ']']);
+        let prev_ends_terminal = ends_with_unambiguous_sentence_terminal(text_k)
+            || prev_trimmed.ends_with("...")
+            || prev_trimmed.ends_with('…')
+            || prev_trimmed.ends_with('—')
+            || prev_trimmed.ends_with("--");
+        let next_starts_lower = starts_with_lowercase_letter(&stripped_flat);
+
+        if !prev_ends_terminal || next_starts_lower {
+            let rewrapped = segmenter::wrap_balanced_lines(
+                &stripped_flat,
+                rules.max_chars_per_line,
+                rules.max_lines,
+            );
+            if use_translated_k {
+                cues[k + 1].translated_text = rewrapped;
+            } else {
+                cues[k + 1].source_text = rewrapped;
+            }
+            changed = true;
+        }
+    }
+
+    changed
+}
+
 fn shift_trailing_orphan_starters_inner(cues: &mut [SubtitleCue], rules: &SegmentRules) -> bool {
     if cues.len() < 2 {
         return false;
@@ -1419,12 +1532,23 @@ fn shift_trailing_orphan_starters_inner(cues: &mut [SubtitleCue], rules: &Segmen
         .max(1) as usize;
     let mut any_changed = false;
 
+    enum OrphanCandidate {
+        Shift {
+            new_k_flat: String,
+            new_next_flat: String,
+            moved_tail: String,
+        },
+        DropFromK {
+            new_k_flat: String,
+        },
+    }
+
     for _pass in 0..2 {
         let mut pass_changed = false;
 
         for k in 0..(cues.len() - 1) {
             let gap_ms = cues[k + 1].start_ms.saturating_sub(cues[k].end_ms);
-            if gap_ms > POST_COMMA_ORPHAN_MAX_GAP_MS {
+            if gap_ms > DUPLICATE_CONJUNCTION_MAX_GAP_MS {
                 continue;
             }
 
@@ -1456,7 +1580,7 @@ fn shift_trailing_orphan_starters_inner(cues: &mut [SubtitleCue], rules: &Segmen
             let next_starts_lower = starts_with_lowercase_letter(words_next[0]);
             let next_joined = words_next.join(" ");
 
-            let mut candidate: Option<(String, String, String)> = None;
+            let mut candidate: Option<OrphanCandidate> = None;
 
             // Poluga 4A: fuse standalone unpunctuated Serbian superlative prefix `naj` / `нај`
             // directly onto a lowercase alphabetic word at the start of cue `k + 1` without a space.
@@ -1467,7 +1591,7 @@ fn shift_trailing_orphan_starters_inner(cues: &mut [SubtitleCue], rules: &Segmen
                 .chars()
                 .next()
                 .is_some_and(|c| c.is_alphabetic() && c.is_lowercase());
-            if is_naj_prefix && next_starts_alpha_lower {
+            if gap_ms <= POST_COMMA_ORPHAN_MAX_GAP_MS && is_naj_prefix && next_starts_alpha_lower {
                 let has_alpha_prefix = words_k[..words_k.len() - 1]
                     .iter()
                     .any(|w| w.chars().any(|c| c.is_alphanumeric()));
@@ -1482,7 +1606,11 @@ fn shift_trailing_orphan_starters_inner(cues: &mut [SubtitleCue], rules: &Segmen
                         fused_first
                     };
                     if new_next_flat.chars().count() <= max_total_chars {
-                        candidate = Some((new_k_flat, new_next_flat, last_word.to_string()));
+                        candidate = Some(OrphanCandidate::Shift {
+                            new_k_flat,
+                            new_next_flat,
+                            moved_tail: last_word.to_string(),
+                        });
                     }
                 }
             }
@@ -1494,23 +1622,63 @@ fn shift_trailing_orphan_starters_inner(cues: &mut [SubtitleCue], rules: &Segmen
                 let has_alpha_prefix = words_k[..words_k.len() - 2]
                     .iter()
                     .any(|w| w.chars().any(|c| c.is_alphanumeric()));
-                let max_gap = if next_starts_lower {
-                    POST_COMMA_ORPHAN_MAX_GAP_MS
-                } else {
-                    ORPHAN_SHIFT_MAX_GAP_MS
-                };
+                let starter_lower = sr_script::to_latin(
+                    starter.trim_matches(|c: char| !c.is_alphanumeric()),
+                )
+                .to_lowercase();
+                let last_lower = sr_script::to_latin(
+                    last_word.trim_matches(|c: char| !c.is_alphanumeric()),
+                )
+                .to_lowercase();
+                let is_tako_da = starter_lower == "tako"
+                    && last_lower == "da"
+                    && !ends_with_boundary_punct(starter)
+                    && is_shiftable_orphan_word(last_word);
 
-                if gap_ms <= max_gap
-                    && has_alpha_prefix
-                    && ends_with_minor_clause_punct(anchor)
-                    && is_dangling_trailing_word(starter)
-                    && is_shiftable_orphan_word(last_word)
+                let next_repeats_tako_da = is_tako_da
+                    && words_next.len() >= 2
+                    && sr_script::to_latin(
+                        words_next[0].trim_matches(|c: char| !c.is_alphanumeric()),
+                    )
+                    .to_lowercase()
+                        == "tako"
+                    && sr_script::to_latin(
+                        words_next[1].trim_matches(|c: char| !c.is_alphanumeric()),
+                    )
+                    .to_lowercase()
+                        == "da";
+
+                if has_alpha_prefix
+                    && next_repeats_tako_da
+                    && gap_ms <= DUPLICATE_CONJUNCTION_MAX_GAP_MS
                 {
-                    let moved_tail = format!("{starter} {last_word}");
-                    let new_k_flat = words_k[..words_k.len() - 2].join(" ");
-                    let new_next_flat = format!("{moved_tail} {next_joined}");
-                    if new_next_flat.chars().count() <= max_total_chars {
-                        candidate = Some((new_k_flat, new_next_flat, moved_tail));
+                    candidate = Some(OrphanCandidate::DropFromK {
+                        new_k_flat: words_k[..words_k.len() - 2].join(" "),
+                    });
+                } else {
+                    let max_gap = if is_tako_da {
+                        DANGLING_CONJUNCTION_LONG_PAUSE_MAX_GAP_MS
+                    } else if next_starts_lower {
+                        POST_COMMA_ORPHAN_MAX_GAP_MS
+                    } else {
+                        ORPHAN_SHIFT_MAX_GAP_MS
+                    };
+                    let valid_two_word_tail = is_tako_da
+                        || (ends_with_minor_clause_punct(anchor)
+                            && is_dangling_trailing_word(starter)
+                            && is_shiftable_orphan_word(last_word));
+
+                    if gap_ms <= max_gap && has_alpha_prefix && valid_two_word_tail {
+                        let moved_tail = format!("{starter} {last_word}");
+                        let new_k_flat = words_k[..words_k.len() - 2].join(" ");
+                        let new_next_flat = format!("{moved_tail} {next_joined}");
+                        if new_next_flat.chars().count() <= max_total_chars {
+                            candidate = Some(OrphanCandidate::Shift {
+                                new_k_flat,
+                                new_next_flat,
+                                moved_tail,
+                            });
+                        }
                     }
                 }
             }
@@ -1521,79 +1689,120 @@ fn shift_trailing_orphan_starters_inner(cues: &mut [SubtitleCue], rules: &Segmen
                 let has_alpha_prefix = words_k[..words_k.len() - 1]
                     .iter()
                     .any(|w| w.chars().any(|c| c.is_alphanumeric()));
-                let post_punct_orphan =
-                    ends_with_boundary_punct(penultimate) && !is_abbreviation_or_ordinal(penultimate);
-                let unpunctuated_dangling = is_dangling_trailing_word(last_word);
-                let max_gap = if (ends_with_clause_punct(penultimate) || unpunctuated_dangling)
-                    && next_starts_lower
-                {
-                    POST_COMMA_ORPHAN_MAX_GAP_MS
-                } else {
-                    ORPHAN_SHIFT_MAX_GAP_MS
-                };
+                let last_lower = sr_script::to_latin(
+                    last_word.trim_matches(|c: char| !c.is_alphanumeric()),
+                )
+                .to_lowercase();
+                let next_first_clean = sr_script::to_latin(
+                    words_next[0].trim_matches(|c: char| !c.is_alphanumeric()),
+                )
+                .to_lowercase();
 
-                if gap_ms <= max_gap
-                    && has_alpha_prefix
-                    && (post_punct_orphan || unpunctuated_dangling)
+                if has_alpha_prefix
+                    && is_duplicate_conjunction_token(last_word)
                     && is_shiftable_orphan_word(last_word)
+                    && !last_lower.is_empty()
+                    && last_lower == next_first_clean
+                    && gap_ms <= DUPLICATE_CONJUNCTION_MAX_GAP_MS
                 {
-                    let new_k_flat = words_k[..words_k.len() - 1].join(" ");
-                    let new_next_flat = format!("{last_word} {next_joined}");
-                    if new_next_flat.chars().count() <= max_total_chars {
-                        candidate = Some((new_k_flat, new_next_flat, last_word.to_string()));
+                    candidate = Some(OrphanCandidate::DropFromK {
+                        new_k_flat: words_k[..words_k.len() - 1].join(" "),
+                    });
+                } else {
+                    let post_punct_orphan = ends_with_boundary_punct(penultimate)
+                        && !is_abbreviation_or_ordinal(penultimate);
+                    let unpunctuated_dangling = is_dangling_trailing_word(last_word);
+                    let max_gap = if is_thinking_pause_conjunction(last_word) {
+                        DANGLING_CONJUNCTION_LONG_PAUSE_MAX_GAP_MS
+                    } else if (ends_with_clause_punct(penultimate) || unpunctuated_dangling)
+                        && next_starts_lower
+                    {
+                        POST_COMMA_ORPHAN_MAX_GAP_MS
+                    } else {
+                        ORPHAN_SHIFT_MAX_GAP_MS
+                    };
+
+                    if gap_ms <= max_gap
+                        && has_alpha_prefix
+                        && (post_punct_orphan || unpunctuated_dangling)
+                        && is_shiftable_orphan_word(last_word)
+                    {
+                        let new_k_flat = words_k[..words_k.len() - 1].join(" ");
+                        let new_next_flat = format!("{last_word} {next_joined}");
+                        if new_next_flat.chars().count() <= max_total_chars {
+                            candidate = Some(OrphanCandidate::Shift {
+                                new_k_flat,
+                                new_next_flat,
+                                moved_tail: last_word.to_string(),
+                            });
+                        }
                     }
                 }
             }
 
-            let Some((new_k_flat, new_next_flat, moved_tail)) = candidate else {
+            let Some(chosen) = candidate else {
                 continue;
+            };
+
+            let (new_k_flat, opt_next_flat, moved_tail) = match chosen {
+                OrphanCandidate::Shift {
+                    new_k_flat,
+                    new_next_flat,
+                    moved_tail,
+                } => (new_k_flat, Some(new_next_flat), Some(moved_tail)),
+                OrphanCandidate::DropFromK { new_k_flat } => (new_k_flat, None, None),
             };
 
             let wrapped_k =
                 segmenter::wrap_balanced_lines(&new_k_flat, rules.max_chars_per_line, rules.max_lines);
-            let wrapped_next = segmenter::wrap_balanced_lines(
-                &new_next_flat,
-                rules.max_chars_per_line,
-                rules.max_lines,
-            );
-
             if use_translated_k {
                 cues[k].translated_text = wrapped_k;
-                cues[k + 1].translated_text = wrapped_next;
             } else {
                 cues[k].source_text = wrapped_k;
-                cues[k + 1].source_text = wrapped_next;
             }
 
-            // Proportionally nudge a tight/bridged boundary (~120-200 ms) while enforcing >= MIN_GAP_MS
-            let dur_k = cues[k].end_ms.saturating_sub(cues[k].start_ms);
-            let total_chars_k = text_k.chars().count().max(1) as u64;
-            let moved_chars = moved_tail.chars().count().max(1) as u64;
-            let desired_nudge = dur_k
-                .saturating_mul(moved_chars)
-                .checked_div(total_chars_k)
-                .unwrap_or(160)
-                .clamp(120, 200);
+            if let (Some(new_next_flat), Some(moved_tail)) = (opt_next_flat, moved_tail) {
+                let wrapped_next = segmenter::wrap_balanced_lines(
+                    &new_next_flat,
+                    rules.max_chars_per_line,
+                    rules.max_lines,
+                );
+                if use_translated_k {
+                    cues[k + 1].translated_text = wrapped_next;
+                } else {
+                    cues[k + 1].source_text = wrapped_next;
+                }
 
-            let min_k_dur = 300u64.min(dur_k / 2);
-            let earliest_e_k = cues[k].start_ms.saturating_add(min_k_dur);
-            let target_e_k = cues[k]
-                .end_ms
-                .saturating_sub(desired_nudge)
-                .max(earliest_e_k);
-            let min_next_start = target_e_k.saturating_add(MIN_GAP_MS);
-            let max_next_start = cues[k + 1].end_ms.saturating_sub(MIN_GAP_MS);
+                // Proportionally nudge a tight/bridged boundary (~120-200 ms) while enforcing >= MIN_GAP_MS
+                let dur_k = cues[k].end_ms.saturating_sub(cues[k].start_ms);
+                let total_chars_k = text_k.chars().count().max(1) as u64;
+                let moved_chars = moved_tail.chars().count().max(1) as u64;
+                let desired_nudge = dur_k
+                    .saturating_mul(moved_chars)
+                    .checked_div(total_chars_k)
+                    .unwrap_or(160)
+                    .clamp(120, 200);
 
-            if min_next_start < cues[k + 1].end_ms && target_e_k > cues[k].start_ms {
-                let new_next_start = cues[k + 1]
-                    .start_ms
+                let min_k_dur = 300u64.min(dur_k / 2);
+                let earliest_e_k = cues[k].start_ms.saturating_add(min_k_dur);
+                let target_e_k = cues[k]
+                    .end_ms
                     .saturating_sub(desired_nudge)
-                    .max(min_next_start)
-                    .min(max_next_start.max(min_next_start));
-                let new_e_k = target_e_k.min(new_next_start.saturating_sub(MIN_GAP_MS));
-                if new_e_k > cues[k].start_ms && new_next_start < cues[k + 1].end_ms {
-                    cues[k].end_ms = new_e_k;
-                    cues[k + 1].start_ms = new_next_start;
+                    .max(earliest_e_k);
+                let min_next_start = target_e_k.saturating_add(MIN_GAP_MS);
+                let max_next_start = cues[k + 1].end_ms.saturating_sub(MIN_GAP_MS);
+
+                if min_next_start < cues[k + 1].end_ms && target_e_k > cues[k].start_ms {
+                    let new_next_start = cues[k + 1]
+                        .start_ms
+                        .saturating_sub(desired_nudge)
+                        .max(min_next_start)
+                        .min(max_next_start.max(min_next_start));
+                    let new_e_k = target_e_k.min(new_next_start.saturating_sub(MIN_GAP_MS));
+                    if new_e_k > cues[k].start_ms && new_next_start < cues[k + 1].end_ms {
+                        cues[k].end_ms = new_e_k;
+                        cues[k + 1].start_ms = new_next_start;
+                    }
                 }
             }
 
@@ -2909,7 +3118,9 @@ where
                 post_pass_changed = true;
             }
         }
-        if shift_trailing_orphan_starters_inner(&mut project.cues, &rules) {
+        if strip_false_mid_sentence_dialogue_dashes(&mut project.cues, &rules)
+            | shift_trailing_orphan_starters_inner(&mut project.cues, &rules)
+        {
             for cue in &mut project.cues {
                 if !cue.translated_text.trim().is_empty() {
                     cue.translated_variants
@@ -5642,5 +5853,78 @@ mod tests {
             assert_eq!(cues[1].translated_text.replace('\n', " "), exp_b, "cue 1 failed for '{src_a}'");
             assert!(cues[1].start_ms.saturating_sub(cues[0].end_ms) >= MIN_GAP_MS);
         }
+    }
+
+    #[test]
+    fn strips_false_mid_sentence_dialogue_dashes_and_fixes_long_pause_or_duplicate_conjunctions() {
+        let rules = SegmentRules::default();
+        let mk = |id: u32, start_ms: u64, end_ms: u64, text: &str| SubtitleCue {
+            id,
+            start_ms,
+            end_ms,
+            source_text: text.to_string(),
+            translated_text: text.to_string(),
+            translated_variants: BTreeMap::new(),
+            cps: 10.0,
+            warnings: vec![],
+        };
+
+        // 1. Mid-sentence and lowercase dialogue dashes must be stripped; genuine turn dashes remain
+        let mut dash_cues = vec![
+            mk(1, 0, 1400, "To je zapravo, pa"),
+            mk(2, 1600, 3200, "- verujem da jeste."),
+            mk(3, 3500, 4800, "Nismo znali šta sledi."),
+            mk(4, 5100, 6500, "- Ali smo ipak probali."),
+            mk(5, 6700, 8000, "- Kako si?\n- Odlično."),
+        ];
+        assert!(strip_false_mid_sentence_dialogue_dashes(&mut dash_cues, &rules));
+        assert_eq!(dash_cues[1].translated_text, "verujem da jeste.");
+        assert_eq!(dash_cues[3].translated_text, "- Ali smo ipak probali.");
+        assert_eq!(dash_cues[4].translated_text, "- Kako si?\n- Odlično.");
+
+        // 2. Long thinking-pause dangling conjunctions (ali @ 1850ms, kao @ 1710ms, tako da @ 1470ms)
+        let mut long_pause_cues = vec![
+            mk(1, 0, 1500, "Idemo pravo u vrh, ali"),
+            mk(2, 3350, 5000, "moramo da ostanemo fokusirani."),
+            mk(3, 6000, 7500, "To ti važi, kao"),
+            mk(4, 9210, 11000, "kad igraš najvažniji meč."),
+            mk(5, 12000, 13500, "Znaš, tako da"),
+            mk(6, 14970, 16500, "sve zavisi od nas."),
+        ];
+        shift_trailing_orphan_starters(&mut long_pause_cues, &rules);
+        assert_eq!(long_pause_cues[0].translated_text, "Idemo pravo u vrh,");
+        assert_eq!(
+            long_pause_cues[1].translated_text.replace('\n', " "),
+            "ali moramo da ostanemo fokusirani."
+        );
+        assert_eq!(long_pause_cues[2].translated_text, "To ti važi,");
+        assert_eq!(
+            long_pause_cues[3].translated_text.replace('\n', " "),
+            "kao kad igraš najvažniji meč."
+        );
+        assert_eq!(long_pause_cues[4].translated_text, "Znaš,");
+        assert_eq!(
+            long_pause_cues[5].translated_text.replace('\n', " "),
+            "tako da sve zavisi od nas."
+        );
+
+        // 3. Redundant trailing conjunction dropped when next cue repeats it (even at 2690ms gap)
+        let mut dup_cues = vec![
+            mk(1, 0, 1500, "Možemo stalno pobeđivati, ali"),
+            mk(2, 4190, 6000, "Ali da bismo uspeli moramo raditi."),
+            mk(3, 7000, 8500, "Vidimo problem tako da"),
+            mk(4, 11000, 12800, "Tako da krećemo odmah."),
+        ];
+        shift_trailing_orphan_starters(&mut dup_cues, &rules);
+        assert_eq!(dup_cues[0].translated_text, "Možemo stalno pobeđivati,");
+        assert_eq!(
+            dup_cues[1].translated_text.replace('\n', " "),
+            "Ali da bismo uspeli moramo raditi."
+        );
+        assert_eq!(dup_cues[2].translated_text, "Vidimo problem");
+        assert_eq!(
+            dup_cues[3].translated_text.replace('\n', " "),
+            "Tako da krećemo odmah."
+        );
     }
 }
