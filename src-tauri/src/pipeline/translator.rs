@@ -25,6 +25,7 @@ use std::time::Duration;
 
 const MIN_GAP_MS: u64 = 80;
 const ORPHAN_SHIFT_MAX_GAP_MS: u64 = 800;
+const POST_COMMA_ORPHAN_MAX_GAP_MS: u64 = 1200;
 const MAX_TOPIC_CONTEXT_CHARS: usize = 200;
 const MAX_GLOSSARY_TERM_CHARS: usize = 60;
 const MAX_AUTO_DOMAIN_GLOSSARY_ENTRIES: usize = 15;
@@ -920,7 +921,7 @@ fn build_serbian_style_guidelines(
          - STRICT ENCLITIC PLACEMENT: Keep enclitics ('je', 'sam', 'si', 'smo', 'ste', 'su', 'bih', 'bi', \
          'se', 'mi', 'ti', 'mu', 'joj', 'ga', 'ih') in the clause's second syntactic slot.\n\
          - SERBIAN PUNCTUATION HYGIENE & QUOTATION MARKS: Under Pravopis, NEVER put commas after \
-         initial conjunctions ('I,', 'A,', 'Ali,', 'Pa,', 'Tako da,' -> 'I mislim...', 'Tako da je...') \
+         conjunctions ('I,', 'i,', 'a,', 'ali,', 'pa,', 'tako da,' -> 'I mislim...', 'i onda...', 'tako da je...') \
          unless bounding a parenthetical ('I, naravno, pobedili smo.'). Enclose direct speech or \
          inner thoughts in consistent editorial/Serbian quotation marks („…“ / ‚…‘).\n\
          - {idioms_rule}\n\
@@ -1127,6 +1128,30 @@ fn build_system_prompt(
 fn ends_with_boundary_punct(token: &str) -> bool {
     let trimmed = token.trim_end_matches(['"', '\'', '”', '’', '»', ')', ']']);
     trimmed.ends_with(['.', '!', '?', '…', ',', ';', ':', '—', '–'])
+}
+
+fn ends_with_clause_punct(token: &str) -> bool {
+    let trimmed = token.trim_end_matches(['"', '\'', '”', '’', '»', ')', ']']);
+    trimmed.ends_with([',', ';', ':', '—', '–'])
+}
+
+fn ends_with_minor_clause_punct(token: &str) -> bool {
+    let trimmed = token.trim_end_matches(['"', '\'', '”', '’', '»', ')', ']']);
+    trimmed.ends_with([',', ';', ':'])
+}
+
+fn starts_with_lowercase_letter(token: &str) -> bool {
+    token
+        .trim_start_matches(['"', '\'', '„', '“', '”', '‚', '‘', '’', '«', '(', '['])
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_lowercase())
+}
+
+fn is_shiftable_orphan_word(token: &str) -> bool {
+    !ends_with_boundary_punct(token)
+        && token.chars().any(|c| c.is_alphanumeric())
+        && !(token.starts_with('[') && token.ends_with(']'))
 }
 
 fn is_abbreviation_or_ordinal(token: &str) -> bool {
@@ -1346,128 +1371,173 @@ fn shift_trailing_orphan_starters_inner(cues: &mut [SubtitleCue], rules: &Segmen
         .max_chars_per_line
         .saturating_mul(rules.max_lines)
         .max(1) as usize;
-    let mut changed = false;
+    let mut any_changed = false;
 
-    for k in 0..(cues.len() - 1) {
-        let gap_ms = cues[k + 1].start_ms.saturating_sub(cues[k].end_ms);
-        if gap_ms > ORPHAN_SHIFT_MAX_GAP_MS {
-            continue;
-        }
+    for _pass in 0..2 {
+        let mut pass_changed = false;
 
-        let use_translated_k = !cues[k].translated_text.trim().is_empty();
-        let use_translated_next = !cues[k + 1].translated_text.trim().is_empty();
-        if use_translated_k != use_translated_next {
-            continue;
-        }
-
-        let (text_k, text_next) = if use_translated_k {
-            (
-                cues[k].translated_text.clone(),
-                cues[k + 1].translated_text.clone(),
-            )
-        } else {
-            (cues[k].source_text.clone(), cues[k + 1].source_text.clone())
-        };
-
-        if starts_with_dialogue_dash(&text_next) {
-            continue;
-        }
-
-        let words_k: Vec<&str> = text_k.split_whitespace().collect();
-        let words_next: Vec<&str> = text_next.split_whitespace().collect();
-        if words_k.len() < 2 || words_next.is_empty() {
-            continue;
-        }
-        if !words_k[..words_k.len() - 1]
-            .iter()
-            .any(|w| w.chars().any(|c| c.is_alphanumeric()))
-        {
-            continue;
-        }
-
-        let penultimate = words_k[words_k.len() - 2];
-        let last_word = words_k[words_k.len() - 1];
-
-        let post_punct_orphan =
-            ends_with_boundary_punct(penultimate) && !is_abbreviation_or_ordinal(penultimate);
-        let unpunctuated_dangling = is_dangling_trailing_word(last_word);
-        if !post_punct_orphan && !unpunctuated_dangling {
-            continue;
-        }
-        if ends_with_boundary_punct(last_word) {
-            continue;
-        }
-        if !last_word.chars().any(|c| c.is_alphanumeric())
-            || (last_word.starts_with('[') && last_word.ends_with(']'))
-        {
-            continue;
-        }
-
-        let new_k_flat = words_k[..words_k.len() - 1].join(" ");
-        let new_next_flat = format!("{last_word} {}", words_next.join(" "));
-        if new_next_flat.chars().count() > max_total_chars {
-            continue;
-        }
-
-        let wrapped_k =
-            segmenter::wrap_balanced_lines(&new_k_flat, rules.max_chars_per_line, rules.max_lines);
-        let wrapped_next = segmenter::wrap_balanced_lines(
-            &new_next_flat,
-            rules.max_chars_per_line,
-            rules.max_lines,
-        );
-
-        if use_translated_k {
-            cues[k].translated_text = wrapped_k;
-            cues[k + 1].translated_text = wrapped_next;
-        } else {
-            cues[k].source_text = wrapped_k;
-            cues[k + 1].source_text = wrapped_next;
-        }
-
-        // Proportionally nudge a tight/bridged boundary (~120-200 ms) while enforcing >= MIN_GAP_MS
-        let dur_k = cues[k].end_ms.saturating_sub(cues[k].start_ms);
-        let total_chars_k = text_k.chars().count().max(1) as u64;
-        let moved_chars = last_word.chars().count().max(1) as u64;
-        let desired_nudge = dur_k
-            .saturating_mul(moved_chars)
-            .checked_div(total_chars_k)
-            .unwrap_or(160)
-            .clamp(120, 200);
-
-        let min_k_dur = 300u64.min(dur_k / 2);
-        let earliest_e_k = cues[k].start_ms.saturating_add(min_k_dur);
-        let target_e_k = cues[k]
-            .end_ms
-            .saturating_sub(desired_nudge)
-            .max(earliest_e_k);
-        let min_next_start = target_e_k.saturating_add(MIN_GAP_MS);
-        let max_next_start = cues[k + 1].end_ms.saturating_sub(MIN_GAP_MS);
-
-        if min_next_start < cues[k + 1].end_ms && target_e_k > cues[k].start_ms {
-            let new_next_start = cues[k + 1]
-                .start_ms
-                .saturating_sub(desired_nudge)
-                .max(min_next_start)
-                .min(max_next_start.max(min_next_start));
-            let new_e_k = target_e_k.min(new_next_start.saturating_sub(MIN_GAP_MS));
-            if new_e_k > cues[k].start_ms && new_next_start < cues[k + 1].end_ms {
-                cues[k].end_ms = new_e_k;
-                cues[k + 1].start_ms = new_next_start;
+        for k in 0..(cues.len() - 1) {
+            let gap_ms = cues[k + 1].start_ms.saturating_sub(cues[k].end_ms);
+            if gap_ms > POST_COMMA_ORPHAN_MAX_GAP_MS {
+                continue;
             }
+
+            let use_translated_k = !cues[k].translated_text.trim().is_empty();
+            let use_translated_next = !cues[k + 1].translated_text.trim().is_empty();
+            if use_translated_k != use_translated_next {
+                continue;
+            }
+
+            let (text_k, text_next) = if use_translated_k {
+                (
+                    cues[k].translated_text.clone(),
+                    cues[k + 1].translated_text.clone(),
+                )
+            } else {
+                (cues[k].source_text.clone(), cues[k + 1].source_text.clone())
+            };
+
+            if starts_with_dialogue_dash(&text_next) {
+                continue;
+            }
+
+            let words_k: Vec<&str> = text_k.split_whitespace().collect();
+            let words_next: Vec<&str> = text_next.split_whitespace().collect();
+            if words_k.len() < 2 || words_next.is_empty() {
+                continue;
+            }
+
+            let next_starts_lower = starts_with_lowercase_letter(words_next[0]);
+            let next_joined = words_next.join(" ");
+
+            let mut candidate: Option<(String, String, String)> = None;
+
+            if words_k.len() >= 3 {
+                let anchor = words_k[words_k.len() - 3];
+                let starter = words_k[words_k.len() - 2];
+                let last_word = words_k[words_k.len() - 1];
+                let has_alpha_prefix = words_k[..words_k.len() - 2]
+                    .iter()
+                    .any(|w| w.chars().any(|c| c.is_alphanumeric()));
+                let max_gap = if next_starts_lower {
+                    POST_COMMA_ORPHAN_MAX_GAP_MS
+                } else {
+                    ORPHAN_SHIFT_MAX_GAP_MS
+                };
+
+                if gap_ms <= max_gap
+                    && has_alpha_prefix
+                    && ends_with_minor_clause_punct(anchor)
+                    && is_dangling_trailing_word(starter)
+                    && is_shiftable_orphan_word(last_word)
+                {
+                    let moved_tail = format!("{starter} {last_word}");
+                    let new_k_flat = words_k[..words_k.len() - 2].join(" ");
+                    let new_next_flat = format!("{moved_tail} {next_joined}");
+                    if new_next_flat.chars().count() <= max_total_chars {
+                        candidate = Some((new_k_flat, new_next_flat, moved_tail));
+                    }
+                }
+            }
+
+            if candidate.is_none() {
+                let penultimate = words_k[words_k.len() - 2];
+                let last_word = words_k[words_k.len() - 1];
+                let has_alpha_prefix = words_k[..words_k.len() - 1]
+                    .iter()
+                    .any(|w| w.chars().any(|c| c.is_alphanumeric()));
+                let post_punct_orphan =
+                    ends_with_boundary_punct(penultimate) && !is_abbreviation_or_ordinal(penultimate);
+                let unpunctuated_dangling = is_dangling_trailing_word(last_word);
+                let max_gap = if ends_with_clause_punct(penultimate) && next_starts_lower {
+                    POST_COMMA_ORPHAN_MAX_GAP_MS
+                } else {
+                    ORPHAN_SHIFT_MAX_GAP_MS
+                };
+
+                if gap_ms <= max_gap
+                    && has_alpha_prefix
+                    && (post_punct_orphan || unpunctuated_dangling)
+                    && is_shiftable_orphan_word(last_word)
+                {
+                    let new_k_flat = words_k[..words_k.len() - 1].join(" ");
+                    let new_next_flat = format!("{last_word} {next_joined}");
+                    if new_next_flat.chars().count() <= max_total_chars {
+                        candidate = Some((new_k_flat, new_next_flat, last_word.to_string()));
+                    }
+                }
+            }
+
+            let Some((new_k_flat, new_next_flat, moved_tail)) = candidate else {
+                continue;
+            };
+
+            let wrapped_k =
+                segmenter::wrap_balanced_lines(&new_k_flat, rules.max_chars_per_line, rules.max_lines);
+            let wrapped_next = segmenter::wrap_balanced_lines(
+                &new_next_flat,
+                rules.max_chars_per_line,
+                rules.max_lines,
+            );
+
+            if use_translated_k {
+                cues[k].translated_text = wrapped_k;
+                cues[k + 1].translated_text = wrapped_next;
+            } else {
+                cues[k].source_text = wrapped_k;
+                cues[k + 1].source_text = wrapped_next;
+            }
+
+            // Proportionally nudge a tight/bridged boundary (~120-200 ms) while enforcing >= MIN_GAP_MS
+            let dur_k = cues[k].end_ms.saturating_sub(cues[k].start_ms);
+            let total_chars_k = text_k.chars().count().max(1) as u64;
+            let moved_chars = moved_tail.chars().count().max(1) as u64;
+            let desired_nudge = dur_k
+                .saturating_mul(moved_chars)
+                .checked_div(total_chars_k)
+                .unwrap_or(160)
+                .clamp(120, 200);
+
+            let min_k_dur = 300u64.min(dur_k / 2);
+            let earliest_e_k = cues[k].start_ms.saturating_add(min_k_dur);
+            let target_e_k = cues[k]
+                .end_ms
+                .saturating_sub(desired_nudge)
+                .max(earliest_e_k);
+            let min_next_start = target_e_k.saturating_add(MIN_GAP_MS);
+            let max_next_start = cues[k + 1].end_ms.saturating_sub(MIN_GAP_MS);
+
+            if min_next_start < cues[k + 1].end_ms && target_e_k > cues[k].start_ms {
+                let new_next_start = cues[k + 1]
+                    .start_ms
+                    .saturating_sub(desired_nudge)
+                    .max(min_next_start)
+                    .min(max_next_start.max(min_next_start));
+                let new_e_k = target_e_k.min(new_next_start.saturating_sub(MIN_GAP_MS));
+                if new_e_k > cues[k].start_ms && new_next_start < cues[k + 1].end_ms {
+                    cues[k].end_ms = new_e_k;
+                    cues[k + 1].start_ms = new_next_start;
+                }
+            }
+
+            segmenter::compute_cue_metrics(&mut cues[k], &rules);
+            segmenter::compute_cue_metrics(&mut cues[k + 1], &rules);
+            pass_changed = true;
         }
 
-        segmenter::compute_cue_metrics(&mut cues[k], &rules);
-        segmenter::compute_cue_metrics(&mut cues[k + 1], &rules);
-        changed = true;
+        if !pass_changed {
+            break;
+        }
+        any_changed = true;
     }
 
-    changed
+    any_changed
 }
 
-/// Deterministic post-translation pass that shifts a stranded single unpunctuated word
-/// following sentence/clause punctuation (`[. ! ? … , ; : — –]`) from the end of cue `k`
-/// onto the start of cue `k + 1` (when inter-cue silence `<= 800 ms` and capacity permits),
+/// Deterministic post-translation pass that shifts stranded 1-word (or post-comma 2-word
+/// clause-starter) unpunctuated tails following sentence/clause punctuation from the end of cue `k`
+/// onto the start of cue `k + 1` (up to `800 ms` silence, or `1200 ms` after clause punctuation
+/// when cue `k + 1` continues in lowercase, running up to 2 cascading passes when capacity permits),
 /// re-wraps both cues, nudges tight boundaries while preserving `>= 80 ms` gap, and recomputes CPS.
 pub fn shift_trailing_orphan_starters(cues: &mut [SubtitleCue], rules: &SegmentRules) {
     let _ = shift_trailing_orphan_starters_inner(cues, rules);
@@ -2306,8 +2376,16 @@ where
                 if operation == BatchOperation::Translate && project.options.correct_source_asr {
                     if let Some(src) = &parsed.source {
                         if !src.trim().is_empty() {
+                            let cleaned_src = if matches!(
+                                effective_source_lang.trim().to_ascii_lowercase().as_str(),
+                                "sr" | "bs" | "hr"
+                            ) {
+                                sr_script::clean_serbian_conjunction_commas(src)
+                            } else {
+                                src.clone()
+                            };
                             cue.source_text = segmenter::wrap_balanced_lines(
-                                src,
+                                &cleaned_src,
                                 rules.max_chars_per_line,
                                 rules.max_lines,
                             );
@@ -4756,6 +4834,68 @@ mod tests {
         ];
         shift_trailing_orphan_starters(&mut lone_dash, &rules);
         assert_eq!(lone_dash[0].translated_text, "- Da");
+    }
+
+    #[test]
+    fn shifts_post_comma_orphans_across_1000ms_gap_and_two_word_clause_starter_tails() {
+        let rules = SegmentRules::default();
+        let mk = |id: u32, start_ms: u64, end_ms: u64, text: &str| SubtitleCue {
+            id,
+            start_ms,
+            end_ms,
+            source_text: text.to_string(),
+            translated_text: text.to_string(),
+            translated_variants: BTreeMap::new(),
+            cps: 10.0,
+            warnings: vec![],
+        };
+
+        // 1. Single post-comma orphan shifts across 1000ms gap when next cue starts lowercase
+        let mut post_comma_1000ms = vec![
+            mk(1, 0, 1500, "Došli smo kući, i"),
+            mk(2, 2500, 4200, "odmah smo krenuli."),
+        ];
+        shift_trailing_orphan_starters(&mut post_comma_1000ms, &rules);
+        assert_eq!(post_comma_1000ms[0].translated_text, "Došli smo kući,");
+        assert_eq!(post_comma_1000ms[1].translated_text, "i odmah smo krenuli.");
+        assert!(post_comma_1000ms[1].start_ms.saturating_sub(post_comma_1000ms[0].end_ms) >= MIN_GAP_MS);
+
+        // 2. Post-comma orphan does NOT shift across >1200ms gap (e.g. 1300ms)
+        let mut post_comma_1300ms = vec![
+            mk(1, 0, 1500, "Došli smo kući, i"),
+            mk(2, 2800, 4200, "odmah smo krenuli."),
+        ];
+        shift_trailing_orphan_starters(&mut post_comma_1300ms, &rules);
+        assert_eq!(post_comma_1300ms[0].translated_text, "Došli smo kući, i");
+        assert_eq!(post_comma_1300ms[1].translated_text, "odmah smo krenuli.");
+
+        // 3. Post-period orphan still stays untouched at 1000ms (> 800ms)
+        let mut post_period_1000ms = vec![
+            mk(1, 0, 1500, "Došli smo kući. Šta"),
+            mk(2, 2500, 4200, "radimo sada?"),
+        ];
+        shift_trailing_orphan_starters(&mut post_period_1000ms, &rules);
+        assert_eq!(post_period_1000ms[0].translated_text, "Došli smo kući. Šta");
+        assert_eq!(post_period_1000ms[1].translated_text, "radimo sada?");
+
+        // 4. Two-word post-comma starter tail ("..., i onda" + "smo krenuli.") shifts both words
+        let mut two_word_tail = vec![
+            mk(1, 0, 1600, "Došli smo kući, i onda"),
+            mk(2, 2600, 4300, "smo krenuli."),
+        ];
+        shift_trailing_orphan_starters(&mut two_word_tail, &rules);
+        assert_eq!(two_word_tail[0].translated_text, "Došli smo kući,");
+        assert_eq!(two_word_tail[1].translated_text, "i onda smo krenuli.");
+        assert!(two_word_tail[1].start_ms.saturating_sub(two_word_tail[0].end_ms) >= MIN_GAP_MS);
+
+        // 5. Two-pass cascading tail (". Šta da" + "radimo?" -> "." + "Šta da radimo?")
+        let mut cascading = vec![
+            mk(1, 0, 1500, "Ne znam. Šta da"),
+            mk(2, 1650, 3200, "radimo sada?"),
+        ];
+        shift_trailing_orphan_starters(&mut cascading, &rules);
+        assert_eq!(cascading[0].translated_text, "Ne znam.");
+        assert_eq!(cascading[1].translated_text, "Šta da radimo sada?");
     }
 
     #[test]

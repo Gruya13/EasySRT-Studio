@@ -1015,16 +1015,137 @@ pub fn normalize_ekavian(text: &str) -> String {
 fn conjunction_comma_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"(?m)(^|[.!?…]\s+|(?:^|\s)[—–-]\s+)(Tako da|Тако да|Ali|Али|Pa|Па|I|И|A|А)(,)(\s+)")
-            .expect("valid conjunction comma regex")
+        Regex::new(
+            r#"(?mi)(^|\s|["'„“”‚‘’«(\[]|(?:^|\s)[—–-])(tako\s+da|тако\s+да|ali|али|pa|па|i|и|a|а)(,)"#,
+        )
+        .expect("valid conjunction comma regex")
     })
 }
 
+fn find_clause_boundary(text: &str) -> usize {
+    for (idx, ch) in text.char_indices() {
+        if matches!(ch, '.' | '!' | '?' | '…' | ';') {
+            return idx;
+        }
+        if ch == '\n' {
+            let rest = text[idx + 1..].trim_start_matches([' ', '\t']);
+            if rest.starts_with('-') || rest.starts_with('–') || rest.starts_with('—') {
+                return idx;
+            }
+        }
+    }
+    text.len()
+}
+
+fn is_plain_continuative_word(word: &str) -> bool {
+    matches!(
+        word,
+        "onda"
+            | "tako"
+            | "tada"
+            | "posle"
+            | "zatim"
+            | "sad"
+            | "sada"
+            | "ovde"
+            | "tamo"
+            | "tu"
+            | "mi"
+            | "on"
+            | "ona"
+            | "oni"
+            | "to"
+            | "sve"
+    )
+}
+
+fn is_genuine_parenthetical_phrase(words: &[String]) -> bool {
+    if words.is_empty() || words.len() > 3 {
+        return false;
+    }
+    if is_plain_continuative_word(&words[0]) {
+        return false;
+    }
+
+    let joined = words.join(" ");
+    if words.len() == 1 {
+        return matches!(
+            joined.as_str(),
+            "naravno"
+                | "iskreno"
+                | "zapravo"
+                | "međutim"
+                | "dakle"
+                | "nažalost"
+                | "srećom"
+                | "znate"
+                | "znaš"
+                | "veruj"
+                | "verujte"
+                | "uostalom"
+                | "svakako"
+                | "očigledno"
+                | "verovatno"
+                | "možda"
+                | "mislim"
+                | "recimo"
+                | "ukratko"
+        );
+    }
+
+    if matches!(
+        joined.as_str(),
+        "u stvari"
+            | "u suštini"
+            | "na primer"
+            | "po meni"
+            | "bez sumnje"
+            | "na kraju krajeva"
+            | "iskreno govoreći"
+            | "iskreno rečeno"
+            | "pošteno govoreći"
+            | "otvoreno govoreći"
+            | "blago rečeno"
+            | "najblaže rečeno"
+            | "kratko rečeno"
+            | "veruj mi"
+            | "verujte mi"
+            | "veruj nam"
+            | "verujte nam"
+            | "po mom mišljenju"
+            | "kako kažu"
+            | "kako se kaže"
+            | "sve u svemu"
+            | "s druge strane"
+            | "pre svega"
+            | "na svu sreću"
+            | "naravno ne"
+            | "možda ne"
+            | "verovatno ne"
+            | "svakako ne"
+    ) {
+        return true;
+    }
+
+    let has_subordinator = words
+        .iter()
+        .any(|w| matches!(w.as_str(), "da" | "jer" | "ako" | "kad" | "kada"));
+    if has_subordinator {
+        return false;
+    }
+
+    joined.starts_with("kao što ")
+        || joined.starts_with("što je ")
+        || joined.starts_with("kako kažu ")
+        || joined.starts_with("kako kaže ")
+        || joined.starts_with("srećom po ")
+        || joined.starts_with("nažalost po ")
+}
+
 fn has_closing_parenthetical_comma(rest_of_sentence: &str) -> bool {
-    let end = rest_of_sentence
-        .find(['.', '!', '?', '…', '\n', ';'])
-        .unwrap_or(rest_of_sentence.len());
-    let clause_slice = &rest_of_sentence[..end];
+    let rest = rest_of_sentence.trim_start();
+    let end = find_clause_boundary(rest);
+    let clause_slice = &rest[..end];
     let Some(comma_idx) = clause_slice.find(',') else {
         return false;
     };
@@ -1032,16 +1153,108 @@ fn has_closing_parenthetical_comma(rest_of_sentence: &str) -> bool {
     if between.is_empty() {
         return false;
     }
-    let words: Vec<&str> = between.split_whitespace().collect();
-    if words.len() > 3 {
-        return false;
+    let words: Vec<String> = between
+        .split_whitespace()
+        .map(|w| {
+            to_latin(w)
+                .trim_matches(|c: char| !c.is_alphanumeric())
+                .to_lowercase()
+        })
+        .filter(|w| !w.is_empty())
+        .collect();
+    is_genuine_parenthetical_phrase(&words)
+}
+
+fn is_roman_or_letter_enum_match(conj: &str, after: &str) -> bool {
+    let next_token = after
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .trim_matches(|c: char| !c.is_alphanumeric());
+
+    match conj {
+        "I" => matches!(
+            next_token,
+            "I" | "II"
+                | "III"
+                | "IV"
+                | "V"
+                | "VI"
+                | "VII"
+                | "VIII"
+                | "IX"
+                | "X"
+                | "XI"
+                | "XII"
+                | "XIII"
+                | "XIV"
+                | "XV"
+                | "XVI"
+                | "XVII"
+                | "XVIII"
+                | "XIX"
+                | "XX"
+        ),
+        "i" => matches!(
+            next_token,
+            "ii" | "iii" | "iv" | "vii" | "viii" | "ix" | "xi" | "xii"
+        ),
+        "A" => matches!(next_token, "B" | "C" | "D"),
+        "a" => matches!(next_token, "b" | "c"),
+        "А" => matches!(next_token, "Б" | "В" | "Г"),
+        "а" => matches!(next_token, "б" | "в"),
+        _ => false,
     }
-    // If the slice between the conjunction and the next comma already introduces a finite subordinate/clause verb
-    // rather than a short parenthetical adverbial ("naravno", "iskreno govoreći", "znate"), don't treat it as parenthetical.
-    !words.iter().any(|w| {
-        let norm = to_latin(w).to_lowercase();
-        matches!(norm.as_str(), "da" | "što" | "jer" | "ako" | "kad" | "kada")
-    })
+}
+
+fn is_allowed_conjunction_casing_context(before: &str, conj: &str) -> bool {
+    let has_upper = conj.chars().any(|c| c.is_uppercase());
+    if !has_upper {
+        return true;
+    }
+    let lower_conj = to_latin(conj).to_lowercase();
+    if lower_conj.starts_with("tako") {
+        return true;
+    }
+
+    let has_lower = conj.chars().any(|c| c.is_lowercase());
+    let trimmed_before = before.trim_end();
+    if trimmed_before.is_empty() {
+        return true;
+    }
+
+    let at_clause_boundary = trimmed_before.ends_with([
+        '.', '!', '?', '…', '—', '–', '-', '"', '„', '“', '”', '\'', '‚', '‘', '’', '«', '(',
+        '[', ':', ';',
+    ]);
+    if at_clause_boundary {
+        return true;
+    }
+
+    if trimmed_before.ends_with(',') && (has_lower || conj.chars().count() > 1) {
+        return true;
+    }
+
+    if !has_lower {
+        let prev_word_all_caps = trimmed_before
+            .split_whitespace()
+            .last()
+            .map(|w| {
+                let mut alpha_count = 0usize;
+                let all_upper = w
+                    .chars()
+                    .filter(|c| c.is_alphabetic())
+                    .inspect(|_| alpha_count += 1)
+                    .all(|c| c.is_uppercase());
+                alpha_count >= 2 && all_upper
+            })
+            .unwrap_or(false);
+        if prev_word_all_caps {
+            return true;
+        }
+    }
+
+    false
 }
 
 fn clean_serbian_conjunction_commas_segment(text: &str) -> String {
@@ -1052,15 +1265,25 @@ fn clean_serbian_conjunction_commas_segment(text: &str) -> String {
     for caps in re.captures_iter(text) {
         let whole = caps.get(0).unwrap();
         let prefix = caps.get(1).unwrap().as_str();
-        let conj = caps.get(2).unwrap().as_str();
-        let space = caps.get(4).unwrap().as_str();
+        let conj_match = caps.get(2).unwrap();
+        let conj = conj_match.as_str();
         let after = &text[whole.end()..];
+
+        if !after.starts_with(char::is_whitespace) {
+            continue;
+        }
+        let before = &text[..conj_match.start()];
+        if !is_allowed_conjunction_casing_context(before, conj) {
+            continue;
+        }
+        if is_roman_or_letter_enum_match(conj, after) {
+            continue;
+        }
 
         if !has_closing_parenthetical_comma(after) {
             out.push_str(&text[last_end..whole.start()]);
             out.push_str(prefix);
             out.push_str(conj);
-            out.push_str(space);
             last_end = whole.end();
         }
     }
@@ -1071,9 +1294,11 @@ fn clean_serbian_conjunction_commas_segment(text: &str) -> String {
     out
 }
 
-/// Removes unambiguous English-calque commas directly after sentence-initial Serbian conjunctions
-/// (`I,`, `A,`, `Ali,`, `Pa,`, `Tako da,` and Cyrillic equivalents) while preserving genuine
-/// parenthetical insertions (`I, naravno, idemo dalje.`, `Ali, iskreno govoreći, nije bilo lako.`).
+/// Removes unambiguous English-calque commas directly after Serbian conjunctions
+/// (`i,`, `a,`, `ali,`, `pa,`, `tako da,` in both lowercase and uppercase, Latin & Cyrillic)
+/// at sentence start, after dialogue dashes, or mid-sentence, while preserving genuine
+/// parenthetical insertions (`I, naravno, idemo dalje.`, `došli smo i, naravno, pobedili.`)
+/// and Roman numerals / enumerations (`Poglavlja I, II, III su gotova.`).
 pub fn clean_serbian_conjunction_commas(text: &str) -> String {
     let re = protected_span_regex();
     let mut out = String::with_capacity(text.len());
@@ -1507,6 +1732,99 @@ mod tests {
         assert_eq!(
             clean_serbian_conjunction_commas("И, наравно, успели смо."),
             "И, наравно, успели смо."
+        );
+    }
+
+    #[test]
+    fn cleans_lowercase_and_mid_sentence_conjunction_commas_while_guarding_false_positives() {
+        // Lowercase cue-initial and mid-sentence conjunctions (Latin & Cyrillic)
+        assert_eq!(
+            clean_serbian_conjunction_commas("i, onda smo krenuli."),
+            "i onda smo krenuli."
+        );
+        assert_eq!(
+            clean_serbian_conjunction_commas("došli smo, i, onda smo stali."),
+            "došli smo, i onda smo stali."
+        );
+        assert_eq!(
+            clean_serbian_conjunction_commas("došli smo i, onda smo krenuli."),
+            "došli smo i onda smo krenuli."
+        );
+        assert_eq!(
+            clean_serbian_conjunction_commas("a, mi smo ostali kod kuće."),
+            "a mi smo ostali kod kuće."
+        );
+        assert_eq!(
+            clean_serbian_conjunction_commas("ali, nije bilo lako."),
+            "ali nije bilo lako."
+        );
+        assert_eq!(
+            clean_serbian_conjunction_commas("pa, smo odlučili da ostanemo."),
+            "pa smo odlučili da ostanemo."
+        );
+        assert_eq!(
+            clean_serbian_conjunction_commas("tako da, možemo početi odmah."),
+            "tako da možemo početi odmah."
+        );
+        assert_eq!(
+            clean_serbian_conjunction_commas(
+                "и, онда смо кренули. а, ми смо чекали. али, није помогло. па, смо отишли. тако да, можемо даље."
+            ),
+            "и онда смо кренули. а ми смо чекали. али није помогло. па смо отишли. тако да можемо даље."
+        );
+
+        // False parenthetical (plain continuative/temporal phrase before next comma) -> stripped
+        assert_eq!(
+            clean_serbian_conjunction_commas("došli smo i, onda kad je pala kiša, ušli unutra."),
+            "došli smo i onda kad je pala kiša, ušli unutra."
+        );
+        assert_eq!(
+            clean_serbian_conjunction_commas("došli smo i, onda kad dođe, ući ćemo."),
+            "došli smo i onda kad dođe, ući ćemo."
+        );
+
+        // Genuine parentheticals mid-sentence and cue-initially -> preserved
+        assert_eq!(
+            clean_serbian_conjunction_commas("I, naravno, idemo dalje."),
+            "I, naravno, idemo dalje."
+        );
+        assert_eq!(
+            clean_serbian_conjunction_commas("došli smo i, naravno, pobedili."),
+            "došli smo i, naravno, pobedili."
+        );
+        assert_eq!(
+            clean_serbian_conjunction_commas("Ali, iskreno govoreći, nije bilo lako."),
+            "Ali, iskreno govoreći, nije bilo lako."
+        );
+        assert_eq!(
+            clean_serbian_conjunction_commas("došli smo i, u stvari, pobedili."),
+            "došli smo i, u stvari, pobedili."
+        );
+
+        // Roman numerals, word boundaries, hyphenated suffixes, and proper names stay intact
+        assert_eq!(
+            clean_serbian_conjunction_commas("Poglavlja I, II, III su gotova."),
+            "Poglavlja I, II, III su gotova."
+        );
+        assert_eq!(
+            clean_serbian_conjunction_commas("Kralj Petar I, vladar Srbije, potpisao je ukaz."),
+            "Kralj Petar I, vladar Srbije, potpisao je ukaz."
+        );
+        assert_eq!(
+            clean_serbian_conjunction_commas("Muhamed Ali, legendarni bokser, pobedio je."),
+            "Muhamed Ali, legendarni bokser, pobedio je."
+        );
+        assert_eq!(
+            clean_serbian_conjunction_commas("Putem GPS-a, stigli smo na vreme."),
+            "Putem GPS-a, stigli smo na vreme."
+        );
+        assert_eq!(
+            clean_serbian_conjunction_commas("došli smo i, vi ste već bili tu."),
+            "došli smo i vi ste već bili tu."
+        );
+        assert_eq!(
+            clean_serbian_conjunction_commas("stali, pa krenuli; mapa, a ne plan."),
+            "stali, pa krenuli; mapa, a ne plan."
         );
     }
 }

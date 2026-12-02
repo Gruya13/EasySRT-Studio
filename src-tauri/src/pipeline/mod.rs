@@ -631,7 +631,11 @@ async fn transcribe_audio_with_flag(
     let detected_or_source = whisper_out
         .detected_language
         .as_deref()
+        .filter(|s| !s.trim().is_empty() && !s.trim().eq_ignore_ascii_case("auto"))
         .unwrap_or(&options.source_language);
+    if is_serbian_source_lang(detected_or_source) {
+        clean_serbian_source_cues(&mut cues, &rules);
+    }
     if detected_or_source.eq_ignore_ascii_case("sr") {
         cues = convert_cues_script(cues, options.script)?;
     }
@@ -677,6 +681,24 @@ async fn transcribe_audio_with_flag(
             whisper_backend,
         },
     ))
+}
+
+fn is_serbian_source_lang(lang: &str) -> bool {
+    matches!(lang.trim().to_ascii_lowercase().as_str(), "sr" | "bs" | "hr")
+}
+
+fn clean_serbian_source_cues(cues: &mut [SubtitleCue], rules: &SegmentRules) {
+    for cue in cues {
+        let cleaned = sr_script::clean_serbian_conjunction_commas(&cue.source_text);
+        if cleaned != cue.source_text {
+            cue.source_text = segmenter::wrap_balanced_lines(
+                &cleaned,
+                rules.max_chars_per_line,
+                rules.max_lines,
+            );
+            segmenter::compute_cue_metrics(cue, rules);
+        }
+    }
 }
 
 fn resolved_source_and_target_lang(project: &SubtitleProject) -> (String, String) {
@@ -1133,7 +1155,11 @@ pub fn resegment_project(
         let detected_or_source = project
             .detected_language
             .as_deref()
+            .filter(|s| !s.trim().is_empty() && !s.trim().eq_ignore_ascii_case("auto"))
             .unwrap_or(&project.options.source_language);
+        if is_serbian_source_lang(detected_or_source) {
+            clean_serbian_source_cues(&mut new_cues, &normalized);
+        }
         if detected_or_source.eq_ignore_ascii_case("sr") {
             new_cues = convert_cues_script(new_cues, project.options.script)?;
         }
@@ -1781,6 +1807,43 @@ mod tests {
 
         let latin_cues = convert_cues_script(resegmented.cues, SerbianScript::Latin).unwrap();
         assert_eq!(latin_cues[0].source_text, "Ljubav i pažnja.");
+    }
+
+    #[test]
+    fn resegment_project_cleans_serbian_asr_conjunction_commas() {
+        let project = SubtitleProject {
+            job_id: "job-sr-commas".to_string(),
+            audio_path: "/tmp/test.wav".to_string(),
+            audio_file_name: "test.wav".to_string(),
+            duration_ms: 4000,
+            detected_language: Some("sr".to_string()),
+            options: JobOptions {
+                source_language: "sr".to_string(),
+                target_language: "none".to_string(),
+                script: SerbianScript::Latin,
+                ..JobOptions::default()
+            },
+            words: vec![
+                TimedWord { start_ms: 0, end_ms: 400, text: "Došli".to_string(), probability: 0.99, speaker_change: false },
+                TimedWord { start_ms: 400, end_ms: 800, text: "smo".to_string(), probability: 0.99, speaker_change: false },
+                TimedWord { start_ms: 800, end_ms: 1100, text: "i,".to_string(), probability: 0.99, speaker_change: false },
+                TimedWord { start_ms: 1100, end_ms: 1500, text: "onda".to_string(), probability: 0.99, speaker_change: false },
+                TimedWord { start_ms: 1500, end_ms: 1900, text: "smo".to_string(), probability: 0.99, speaker_change: false },
+                TimedWord { start_ms: 1900, end_ms: 2400, text: "stali.".to_string(), probability: 0.99, speaker_change: false },
+            ],
+            cues: vec![],
+            phase: JobPhase::Completed,
+            completed_translation_batches: 0,
+            topic_context: None,
+            completed_translation_style: None,
+            timeline_clips: Vec::new(),
+            error_message: None,
+            updated_at: "2026-12-02T16:00:00Z".to_string(),
+        };
+
+        let resegmented = resegment_project(project, SegmentRules::default()).unwrap();
+        assert_eq!(resegmented.cues.len(), 1);
+        assert_eq!(resegmented.cues[0].source_text, "Došli smo i onda smo stali.");
     }
 
     #[cfg(unix)]
