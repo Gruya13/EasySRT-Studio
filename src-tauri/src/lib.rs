@@ -27,7 +27,9 @@ pub fn run() {
     tauri::Builder::default()
         .setup(|app| {
             if let Ok(paths) = storage::resolve_storage_paths(app.handle(), None) {
-                diagnostics::set_app_data_dir(PathBuf::from(paths.data_dir));
+                let data_dir = PathBuf::from(paths.data_dir);
+                storage::cleanup_stale_temp_files(&data_dir);
+                diagnostics::set_app_data_dir(data_dir);
             }
             if let Some(window) = app.get_webview_window("main") {
                 let _ = window.maximize();
@@ -81,6 +83,7 @@ pub fn run() {
             commands::save_diagnostics_local,
             commands::get_telemetry_sample_payloads,
             commands::check_app_update,
+            commands::install_app_update,
             commands::get_project_modified_cue_count,
         ])
         .run(tauri::generate_context!())

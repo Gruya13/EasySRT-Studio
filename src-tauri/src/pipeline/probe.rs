@@ -281,16 +281,25 @@ fn build_probe_temp_path(temp_dir: &Path, probe_nonce: &str, suffix: &str) -> Pa
 /// Emits progressive `probe-progress` events (`"acoustic"` -> `"asr"` -> `"topic"` -> `"completed"`
 /// or `"cancelled"` / `"failed"`) and guarantees all temporary WAV files and any transient
 /// `llama-server` process are cleaned up before returning.
-pub async fn probe_media_file(
-    app: &AppHandle,
-    state: &PipelineState,
-    job_id: &str,
-    audio_path: &str,
-) -> Result<MediaProbeResult> {
+/// Validates a media probe `job_id` against `storage::validate_job_id` before any probe state
+/// or subprocess is created.
+pub fn validate_probe_job_id(job_id: &str) -> Result<&str> {
     let resolved_job_id = job_id.trim();
     if resolved_job_id.is_empty() {
         return Err(anyhow!("Media probe job_id must not be empty"));
     }
+    storage::validate_job_id(resolved_job_id)?;
+    Ok(resolved_job_id)
+}
+
+async fn probe_media_file_entry(
+    app: Option<&AppHandle>,
+    state: &PipelineState,
+    job_id: &str,
+    audio_path: &str,
+) -> Result<MediaProbeResult> {
+    let resolved_job_id = validate_probe_job_id(job_id)?;
+    let app = app.ok_or_else(|| anyhow!("AppHandle is required"))?;
 
     // Serialize probes strictly one-at-a-time: preempt any previous in-flight probe first.
     let (cancel_flag, _probe_guard) = state.begin_probe(resolved_job_id).await;
@@ -718,6 +727,20 @@ pub async fn probe_media_file(
     Ok(result)
 }
 
+/// Executes the 3-stage preemptible background media intake probe for `audio_path`.
+///
+/// Emits progressive `probe-progress` events (`"acoustic"` -> `"asr"` -> `"topic"` -> `"completed"`
+/// or `"cancelled"` / `"failed"`) and guarantees all temporary WAV files and any transient
+/// `llama-server` process are cleaned up before returning.
+pub async fn probe_media_file(
+    app: &AppHandle,
+    state: &PipelineState,
+    job_id: &str,
+    audio_path: &str,
+) -> Result<MediaProbeResult> {
+    probe_media_file_entry(Some(app), state, job_id, audio_path).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1092,5 +1115,23 @@ mod tests {
 
         drop(cleanup);
         let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[tokio::test]
+    async fn probe_media_file_rejects_traversal_job_id_immediately() {
+        assert_eq!(validate_probe_job_id(" probe-123 ").unwrap(), "probe-123");
+        assert!(validate_probe_job_id("   ").is_err());
+
+        let state = PipelineState::default();
+        for bad in ["../escape", "/tmp/escape"] {
+            assert!(validate_probe_job_id(bad).is_err());
+            let err = probe_media_file_entry(None, &state, bad, "/nonexistent/audio.wav")
+                .await
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("Invalid checkpoint job_id"),
+                "unexpected probe error for {bad:?}: {err:#}"
+            );
+        }
     }
 }

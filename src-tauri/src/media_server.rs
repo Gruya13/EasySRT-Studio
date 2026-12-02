@@ -8,8 +8,11 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Mutex;
 
 const MAX_REGISTERED_ENTRIES: usize = 16;
+const MAX_TEMP_CACHE_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_CONCURRENT_STREAMS: usize = 32;
 const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
 const HTTP_HEADER_TIMEOUT: Duration = Duration::from_secs(5);
+const STREAM_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
 const STREAM_CHUNK_BYTES: usize = 64 * 1024;
 
 struct TempCleanupGuard(Option<PathBuf>);
@@ -104,7 +107,7 @@ impl MediaServerState {
 
         let weak_inner = Arc::downgrade(&self.inner);
         tokio::spawn(async move {
-            run_accept_loop(listener, weak_inner).await;
+            run_accept_loop(listener, weak_inner, port).await;
         });
 
         tracing::info!("Loopback media streaming server listening on 127.0.0.1:{port}");
@@ -187,7 +190,7 @@ impl MediaServerState {
             is_temp,
         });
 
-        {
+        let evicted = {
             let mut entries = self
                 .inner
                 .entries
@@ -195,10 +198,33 @@ impl MediaServerState {
                 .map_err(|_| anyhow!("Media server registry lock poisoned"))?;
             cleanup_guard.disarm();
             entries.push(entry);
+
+            let mut evicted = Vec::new();
             while entries.len() > MAX_REGISTERED_ENTRIES {
-                entries.remove(0);
+                evicted.push(entries.remove(0));
             }
-        }
+
+            let mut temp_bytes: u64 = entries
+                .iter()
+                .filter(|e| e.is_temp)
+                .map(|e| e.byte_length)
+                .fold(0u64, u64::saturating_add);
+            while temp_bytes > MAX_TEMP_CACHE_BYTES {
+                let temp_count = entries.iter().filter(|e| e.is_temp).count();
+                if temp_count <= 1 {
+                    break;
+                }
+                if let Some(pos) = entries.iter().position(|e| e.is_temp) {
+                    let removed = entries.remove(pos);
+                    temp_bytes = temp_bytes.saturating_sub(removed.byte_length);
+                    evicted.push(removed);
+                } else {
+                    break;
+                }
+            }
+            evicted
+        };
+        drop(evicted);
 
         Ok((
             self.build_stream_url(port, &media_id),
@@ -215,7 +241,12 @@ impl MediaServerState {
     }
 }
 
-async fn run_accept_loop(listener: TcpListener, weak_inner: Weak<MediaServerInner>) {
+async fn run_accept_loop(
+    listener: TcpListener,
+    weak_inner: Weak<MediaServerInner>,
+    bound_port: u16,
+) {
+    let semaphore = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_STREAMS));
     loop {
         tokio::select! {
             accept_res = listener.accept() => {
@@ -224,8 +255,14 @@ async fn run_accept_loop(listener: TcpListener, weak_inner: Weak<MediaServerInne
                         let Some(inner) = weak_inner.upgrade() else {
                             break;
                         };
+                        let Ok(permit) = Arc::clone(&semaphore).try_acquire_owned() else {
+                            tracing::warn!("Loopback media server saturated ({MAX_CONCURRENT_STREAMS} concurrent streams); dropping connection");
+                            drop(stream);
+                            continue;
+                        };
                         tokio::spawn(async move {
-                            if let Err(err) = handle_connection(stream, inner).await {
+                            let _permit = permit;
+                            if let Err(err) = handle_connection(stream, inner, bound_port).await {
                                 if !is_disconnect_error(&err) {
                                     tracing::debug!("Media stream connection ended with error: {err:#}");
                                 }
@@ -280,18 +317,22 @@ fn is_allowed_origin(origin: &str) -> bool {
     if trimmed.eq_ignore_ascii_case("tauri://localhost")
         || trimmed.eq_ignore_ascii_case("http://tauri.localhost")
         || trimmed.eq_ignore_ascii_case("https://tauri.localhost")
-        || trimmed.eq_ignore_ascii_case("http://localhost")
     {
         return true;
     }
 
-    if let Some(prefix) = trimmed.get(..17) {
-        if prefix.eq_ignore_ascii_case("http://localhost:") {
-            let port_part = &trimmed[17..];
-            return !port_part.is_empty()
-                && port_part.len() <= 5
-                && port_part.bytes().all(|b| b.is_ascii_digit())
-                && port_part.parse::<u16>().is_ok_and(|p| p > 0);
+    if cfg!(debug_assertions) {
+        if trimmed.eq_ignore_ascii_case("http://localhost") {
+            return true;
+        }
+        if let Some(prefix) = trimmed.get(..17) {
+            if prefix.eq_ignore_ascii_case("http://localhost:") {
+                let port_part = &trimmed[17..];
+                return !port_part.is_empty()
+                    && port_part.len() <= 5
+                    && port_part.bytes().all(|b| b.is_ascii_digit())
+                    && port_part.parse::<u16>().is_ok_and(|p| p > 0);
+            }
         }
     }
 
@@ -406,6 +447,20 @@ async fn read_http_headers(stream: &mut TcpStream) -> Result<String> {
     Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
+async fn write_all_timed(stream: &mut TcpStream, data: &[u8]) -> Result<()> {
+    tokio::time::timeout(STREAM_WRITE_TIMEOUT, stream.write_all(data))
+        .await
+        .map_err(|_| anyhow!("Timed out writing to loopback media stream"))??;
+    Ok(())
+}
+
+async fn flush_timed(stream: &mut TcpStream) -> Result<()> {
+    tokio::time::timeout(STREAM_WRITE_TIMEOUT, stream.flush())
+        .await
+        .map_err(|_| anyhow!("Timed out flushing loopback media stream"))??;
+    Ok(())
+}
+
 async fn write_simple_response(
     stream: &mut TcpStream,
     status: &str,
@@ -414,12 +469,16 @@ async fn write_simple_response(
     let response = format!(
         "HTTP/1.1 {status}\r\n{extra_headers}Content-Length: 0\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n"
     );
-    stream.write_all(response.as_bytes()).await?;
-    stream.flush().await?;
+    write_all_timed(stream, response.as_bytes()).await?;
+    flush_timed(stream).await?;
     Ok(())
 }
 
-async fn handle_connection(mut stream: TcpStream, inner: Arc<MediaServerInner>) -> Result<()> {
+async fn handle_connection(
+    mut stream: TcpStream,
+    inner: Arc<MediaServerInner>,
+    bound_port: u16,
+) -> Result<()> {
     let raw_headers = read_http_headers(&mut stream).await?;
     let mut lines = raw_headers.split("\r\n");
     let request_line = lines.next().unwrap_or("");
@@ -427,15 +486,8 @@ async fn handle_connection(mut stream: TcpStream, inner: Arc<MediaServerInner>) 
     let method = req_parts.next().unwrap_or("");
     let raw_target = req_parts.next().unwrap_or("");
 
-    if method != "GET" && method != "HEAD" {
-        return write_simple_response(
-            &mut stream,
-            "405 Method Not Allowed",
-            "Allow: GET, HEAD\r\n",
-        )
-        .await;
-    }
-
+    let mut host_header: Option<String> = None;
+    let mut duplicate_host = false;
     let mut range_header: Option<String> = None;
     let mut duplicate_range = false;
     let mut origin_header: Option<String> = None;
@@ -446,7 +498,13 @@ async fn handle_connection(mut stream: TcpStream, inner: Arc<MediaServerInner>) 
         }
         if let Some((name, val)) = line.split_once(':') {
             let hdr_name = name.trim();
-            if hdr_name.eq_ignore_ascii_case("range") {
+            if hdr_name.eq_ignore_ascii_case("host") {
+                if host_header.is_some() {
+                    duplicate_host = true;
+                } else {
+                    host_header = Some(val.trim().to_string());
+                }
+            } else if hdr_name.eq_ignore_ascii_case("range") {
                 if range_header.is_some() {
                     duplicate_range = true;
                 } else {
@@ -462,12 +520,28 @@ async fn handle_connection(mut stream: TcpStream, inner: Arc<MediaServerInner>) 
         }
     }
 
-    if duplicate_origin
+    let expected_host = format!("127.0.0.1:{bound_port}");
+    let valid_host = !duplicate_host
+        && host_header
+            .as_deref()
+            .is_some_and(|host| host.eq_ignore_ascii_case(&expected_host));
+
+    if !valid_host
+        || duplicate_origin
         || origin_header
             .as_deref()
             .is_some_and(|origin| !is_allowed_origin(origin))
     {
         return write_simple_response(&mut stream, "403 Forbidden", "").await;
+    }
+
+    if method != "GET" && method != "HEAD" {
+        return write_simple_response(
+            &mut stream,
+            "405 Method Not Allowed",
+            "Allow: GET, HEAD\r\n",
+        )
+        .await;
     }
 
     let path = raw_target.split('?').next().unwrap_or(raw_target);
@@ -550,7 +624,7 @@ async fn handle_connection(mut stream: TcpStream, inner: Arc<MediaServerInner>) 
         "HTTP/1.1 {status_line}\r\nContent-Type: {}\r\nAccept-Ranges: bytes\r\n{content_range_hdr}Content-Length: {content_len}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
         entry.mime_type
     );
-    stream.write_all(headers.as_bytes()).await?;
+    write_all_timed(&mut stream, headers.as_bytes()).await?;
 
     if method == "GET" && content_len > 0 {
         file.seek(std::io::SeekFrom::Start(start)).await?;
@@ -562,12 +636,12 @@ async fn handle_connection(mut stream: TcpStream, inner: Arc<MediaServerInner>) 
             if n == 0 {
                 break;
             }
-            stream.write_all(&buf[..n]).await?;
+            write_all_timed(&mut stream, &buf[..n]).await?;
             remaining -= n as u64;
         }
     }
 
-    stream.flush().await?;
+    flush_timed(&mut stream).await?;
     Ok(())
 }
 
@@ -637,8 +711,13 @@ mod tests {
         assert!(is_allowed_origin("tauri://localhost"));
         assert!(is_allowed_origin("http://tauri.localhost"));
         assert!(is_allowed_origin("https://tauri.localhost"));
-        assert!(is_allowed_origin("http://localhost"));
-        assert!(is_allowed_origin("http://localhost:1420"));
+        if cfg!(debug_assertions) {
+            assert!(is_allowed_origin("http://localhost"));
+            assert!(is_allowed_origin("http://localhost:1420"));
+        } else {
+            assert!(!is_allowed_origin("http://localhost"));
+            assert!(!is_allowed_origin("http://localhost:1420"));
+        }
 
         assert!(!is_allowed_origin("null"));
         assert!(!is_allowed_origin("https://evil.com"));
@@ -648,20 +727,9 @@ mod tests {
         assert!(!is_allowed_origin("http://localhost@evil.com"));
     }
 
-    async fn send_http_request(
-        url: &str,
-        method: &str,
-        extra_headers: &[(&str, &str)],
-    ) -> (String, Vec<u8>) {
-        let rest = url.strip_prefix("http://").unwrap();
-        let (host_port, path) = rest.split_once('/').unwrap();
+    async fn send_raw_http_request(host_port: &str, raw_request: &str) -> (String, Vec<u8>) {
         let mut stream = TcpStream::connect(host_port).await.unwrap();
-        let mut req = format!("{method} /{path} HTTP/1.1\r\nHost: {host_port}\r\n");
-        for (name, value) in extra_headers {
-            req.push_str(&format!("{name}: {value}\r\n"));
-        }
-        req.push_str("Connection: close\r\n\r\n");
-        stream.write_all(req.as_bytes()).await.unwrap();
+        stream.write_all(raw_request.as_bytes()).await.unwrap();
 
         let mut raw = Vec::new();
         stream.read_to_end(&mut raw).await.unwrap();
@@ -669,6 +737,21 @@ mod tests {
         let hdrs = String::from_utf8_lossy(&raw[..split_pos]).into_owned();
         let body = raw[split_pos + 4..].to_vec();
         (hdrs, body)
+    }
+
+    async fn send_http_request(
+        url: &str,
+        method: &str,
+        extra_headers: &[(&str, &str)],
+    ) -> (String, Vec<u8>) {
+        let rest = url.strip_prefix("http://").unwrap();
+        let (host_port, path) = rest.split_once('/').unwrap();
+        let mut req = format!("{method} /{path} HTTP/1.1\r\nHost: {host_port}\r\n");
+        for (name, value) in extra_headers {
+            req.push_str(&format!("{name}: {value}\r\n"));
+        }
+        req.push_str("Connection: close\r\n\r\n");
+        send_raw_http_request(host_port, &req).await
     }
 
     #[tokio::test]
@@ -707,12 +790,12 @@ mod tests {
         assert!(hdrs.contains("Content-Length: 128"));
         assert_eq!(body, payload);
 
-        // Allowed Tauri & localhost Origins -> 200 / 206 even when Range precedes Origin
-        for origin in [
-            "tauri://localhost",
-            "http://tauri.localhost",
-            "http://localhost:1420",
-        ] {
+        // Allowed Tauri (& localhost dev) Origins -> 200 / 206 even when Range precedes Origin
+        let mut allowed_origins = vec!["tauri://localhost", "http://tauri.localhost"];
+        if cfg!(debug_assertions) {
+            allowed_origins.push("http://localhost:1420");
+        }
+        for origin in allowed_origins {
             let (hdrs, body) = send_http_request(
                 &url1,
                 "GET",
@@ -807,6 +890,118 @@ mod tests {
             assert!(!p.exists(), "dropped server should delete {}", p.display());
         }
 
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[tokio::test]
+    async fn loopback_media_server_enforces_host_header_and_temp_byte_budget() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "easysrt_media_srv_sec_test_{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+
+        let small_file = temp_dir.join("host_check.mp3");
+        std::fs::write(&small_file, b"ID3-audio-payload").unwrap();
+
+        let server = MediaServerState::default();
+        let (url, _, _) = server
+            .register_file(
+                small_file.clone(),
+                17,
+                1,
+                small_file.clone(),
+                "audio/mpeg".to_string(),
+                true,
+            )
+            .await
+            .unwrap();
+
+        let rest = url.strip_prefix("http://").unwrap();
+        let (host_port, path) = rest.split_once('/').unwrap();
+
+        // Valid Host: 127.0.0.1:<port> -> 200 OK
+        let (hdrs, body) = send_http_request(&url, "GET", &[]).await;
+        assert!(hdrs.starts_with("HTTP/1.1 200 OK"), "headers: {hdrs}");
+        assert_eq!(body, b"ID3-audio-payload");
+
+        // Missing Host -> 403 Forbidden
+        let missing_host_req = format!("GET /{path} HTTP/1.1\r\nConnection: close\r\n\r\n");
+        let (hdrs, body) = send_raw_http_request(host_port, &missing_host_req).await;
+        assert!(hdrs.starts_with("HTTP/1.1 403 Forbidden"), "missing host: {hdrs}");
+        assert!(body.is_empty());
+
+        // Mismatched Host (DNS rebinding attempt) -> 403 Forbidden
+        for bad_host in ["evil.com", "localhost:1420", "127.0.0.1:1"] {
+            let bad_req = format!(
+                "GET /{path} HTTP/1.1\r\nHost: {bad_host}\r\nConnection: close\r\n\r\n"
+            );
+            let (hdrs, body) = send_raw_http_request(host_port, &bad_req).await;
+            assert!(
+                hdrs.starts_with("HTTP/1.1 403 Forbidden"),
+                "bad host {bad_host}: {hdrs}"
+            );
+            assert!(body.is_empty());
+        }
+
+        // Duplicate Host header -> 403 Forbidden
+        let dup_req = format!(
+            "GET /{path} HTTP/1.1\r\nHost: {host_port}\r\nHost: {host_port}\r\nConnection: close\r\n\r\n"
+        );
+        let (hdrs, body) = send_raw_http_request(host_port, &dup_req).await;
+        assert!(hdrs.starts_with("HTTP/1.1 403 Forbidden"), "dup host: {hdrs}");
+        assert!(body.is_empty());
+
+        // Temp byte-budget eviction: two 300 MiB sparse temp files exceed MAX_TEMP_CACHE_BYTES (512 MiB)
+        let big1 = temp_dir.join("big1.mp3");
+        let big2 = temp_dir.join("big2.mp3");
+        {
+            let f1 = std::fs::File::create(&big1).unwrap();
+            f1.set_len(300 * 1024 * 1024).unwrap();
+            let f2 = std::fs::File::create(&big2).unwrap();
+            f2.set_len(300 * 1024 * 1024).unwrap();
+        }
+
+        server
+            .register_file(
+                big1.clone(),
+                300 * 1024 * 1024,
+                2,
+                big1.clone(),
+                "audio/mpeg".to_string(),
+                true,
+            )
+            .await
+            .unwrap();
+        assert!(big1.exists());
+
+        server
+            .register_file(
+                big2.clone(),
+                300 * 1024 * 1024,
+                3,
+                big2.clone(),
+                "audio/mpeg".to_string(),
+                true,
+            )
+            .await
+            .unwrap();
+
+        assert!(
+            !small_file.exists(),
+            "oldest temp file should be evicted and deleted under MAX_TEMP_CACHE_BYTES"
+        );
+        assert!(
+            !big1.exists(),
+            "older 300 MiB temp file should be evicted and deleted when total exceeds 512 MiB"
+        );
+        assert!(
+            big2.exists(),
+            "newest 300 MiB temp file should remain cached"
+        );
+
+        drop(server);
+        assert!(!big2.exists());
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

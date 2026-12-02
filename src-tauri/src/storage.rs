@@ -1475,6 +1475,87 @@ pub fn delete_checkpoint(app: &AppHandle, job_id: &str) -> Result<()> {
     delete_checkpoint_for_paths(&paths, job_id)
 }
 
+// ---------------------------------------------------------------------------
+// Private Playback Temp Directory & Stale Temp Cleanup
+// ---------------------------------------------------------------------------
+
+/// Ensures `<data_dir>/temp` and `<data_dir>/temp/playback` exist with private
+/// directory permissions (`0o700` on Unix) and returns the `playback` directory path.
+pub fn ensure_private_playback_temp_dir(data_dir: &Path) -> Result<PathBuf> {
+    let temp_dir = data_dir.join("temp");
+    let playback_dir = temp_dir.join("playback");
+
+    fs::create_dir_all(&temp_dir).with_context(|| {
+        format!("Failed to create temp directory: {}", temp_dir.display())
+    })?;
+    fs::create_dir_all(&playback_dir).with_context(|| {
+        format!(
+            "Failed to create playback temp directory: {}",
+            playback_dir.display()
+        )
+    })?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&temp_dir, fs::Permissions::from_mode(0o700)).with_context(|| {
+            format!(
+                "Failed to set 0700 permissions on temp directory: {}",
+                temp_dir.display()
+            )
+        })?;
+        fs::set_permissions(&playback_dir, fs::Permissions::from_mode(0o700)).with_context(
+            || {
+                format!(
+                    "Failed to set 0700 permissions on playback temp directory: {}",
+                    playback_dir.display()
+                )
+            },
+        )?;
+    }
+
+    Ok(playback_dir)
+}
+
+/// Removes leftover temporary files inside `<data_dir>/temp/playback/` and stale `.wav`
+/// files inside `<data_dir>/temp/` (called once during application startup).
+pub fn cleanup_stale_temp_files(data_dir: &Path) {
+    let temp_dir = data_dir.join("temp");
+    let playback_dir = temp_dir.join("playback");
+
+    if playback_dir.is_dir() {
+        if let Ok(entries) = fs::read_dir(&playback_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if let Ok(ft) = entry.file_type() {
+                    if ft.is_file() || ft.is_symlink() {
+                        let _ = fs::remove_file(&path);
+                    }
+                }
+            }
+        }
+    }
+
+    if temp_dir.is_dir() {
+        if let Ok(entries) = fs::read_dir(&temp_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let is_wav = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("wav"));
+                if is_wav {
+                    if let Ok(ft) = entry.file_type() {
+                        if ft.is_file() || ft.is_symlink() {
+                            let _ = fs::remove_file(&path);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2245,6 +2326,49 @@ mod tests {
         assert_eq!(effective[0].audio_path, "/tmp/legacy.mp3");
         assert_eq!(effective[0].timeline_start_ms, 0);
         assert_eq!(effective[0].duration_ms, 12000);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn private_playback_temp_dir_and_stale_temp_cleanup() {
+        let base = make_temp_dir("private_playback_temp");
+        let data_dir = base.join("data");
+        fs::create_dir_all(&data_dir).unwrap();
+
+        let playback_dir = ensure_private_playback_temp_dir(&data_dir).unwrap();
+        assert_eq!(playback_dir, data_dir.join("temp").join("playback"));
+        assert!(playback_dir.is_dir());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let temp_mode = fs::metadata(data_dir.join("temp"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            let playback_mode = fs::metadata(&playback_dir)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(temp_mode, 0o700);
+            assert_eq!(playback_mode, 0o700);
+        }
+
+        let stale_playback_mp3 = playback_dir.join("old_remux.mp3");
+        let stale_wav = data_dir.join("temp").join("job-1.16k.wav");
+        let keep_log = data_dir.join("temp").join("llama-server.log");
+        fs::write(&stale_playback_mp3, b"mp3").unwrap();
+        fs::write(&stale_wav, b"wav").unwrap();
+        fs::write(&keep_log, b"log").unwrap();
+
+        cleanup_stale_temp_files(&data_dir);
+
+        assert!(!stale_playback_mp3.exists());
+        assert!(!stale_wav.exists());
+        assert!(keep_log.is_file());
 
         let _ = fs::remove_dir_all(&base);
     }

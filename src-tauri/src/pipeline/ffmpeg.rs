@@ -433,7 +433,14 @@ pub async fn convert_to_16khz_mono_wav(
     })
 }
 
-const MAX_CLIP_GAP_MS: u64 = 3_600_000;
+/// Maximum number of timeline clips permitted in a single multi-clip sequence concatenation.
+pub const MAX_TIMELINE_CLIPS: usize = 64;
+/// Maximum cumulative inter-clip silence gap (`1 hour`) permitted in a multi-clip sequence.
+pub const MAX_TOTAL_SEQUENCE_GAP_MS: u64 = 3_600_000;
+/// Maximum concatenated 16 kHz mono WAV output size (`1 GiB`).
+pub const MAX_SEQUENCE_WAV_BYTES: u64 = 1_073_741_824;
+
+const MAX_CLIP_GAP_MS: u64 = MAX_TOTAL_SEQUENCE_GAP_MS;
 
 /// Validates that `path` is a non-empty RIFF/WAVE file containing a 16 kHz mono 16-bit PCM `fmt `
 /// chunk and a non-empty `data` chunk.
@@ -550,11 +557,18 @@ pub fn concat_clips_to_16khz_mono_wav(
     if clips.is_empty() {
         return Err(anyhow!("Cannot concatenate an empty clip sequence"));
     }
+    if clips.len() > MAX_TIMELINE_CLIPS {
+        return Err(anyhow!(
+            "Timeline clip count ({}) exceeds maximum allowed ({})",
+            clips.len(),
+            MAX_TIMELINE_CLIPS
+        ));
+    }
     if cancel_flag.load(Ordering::SeqCst) {
         return Err(anyhow!("Job cancelled"));
     }
 
-    let mut canonical_inputs = Vec::with_capacity(clips.len());
+    let mut total_gap_ms: u64 = 0;
     for clip in clips {
         if clip.gap_before_ms > MAX_CLIP_GAP_MS {
             return Err(anyhow!(
@@ -563,6 +577,18 @@ pub fn concat_clips_to_16khz_mono_wav(
                 MAX_CLIP_GAP_MS
             ));
         }
+        total_gap_ms = total_gap_ms.saturating_add(clip.gap_before_ms);
+        if total_gap_ms > MAX_TOTAL_SEQUENCE_GAP_MS {
+            return Err(anyhow!(
+                "Total sequence gap ({} ms) exceeds maximum allowed {} ms",
+                total_gap_ms,
+                MAX_TOTAL_SEQUENCE_GAP_MS
+            ));
+        }
+    }
+
+    let mut canonical_inputs = Vec::with_capacity(clips.len());
+    for clip in clips {
         let canon = validate_approved_media_file(&clip.audio_path)?;
         canonical_inputs.push(canon);
     }
@@ -658,6 +684,17 @@ pub fn concat_clips_to_16khz_mono_wav(
             let _ = stderr_thread.join();
             return Err(anyhow!("Job cancelled"));
         }
+        if let Ok(meta) = fs::metadata(output_wav) {
+            if meta.len() > MAX_SEQUENCE_WAV_BYTES {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = stderr_thread.join();
+                return Err(anyhow!(
+                    "Concatenated sequence WAV exceeds maximum allowed {} bytes",
+                    MAX_SEQUENCE_WAV_BYTES
+                ));
+            }
+        }
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) => std::thread::sleep(Duration::from_millis(40)),
@@ -676,6 +713,19 @@ pub fn concat_clips_to_16khz_mono_wav(
             "FFmpeg multi-clip audio concatenation failed (status {}): {}",
             status,
             stderr_buf.trim()
+        ));
+    }
+
+    let out_meta = fs::metadata(output_wav).with_context(|| {
+        format!(
+            "FFmpeg finished multi-clip concat but output WAV is missing: {}",
+            output_wav.display()
+        )
+    })?;
+    if out_meta.len() > MAX_SEQUENCE_WAV_BYTES {
+        return Err(anyhow!(
+            "Concatenated sequence WAV exceeds maximum allowed {} bytes",
+            MAX_SEQUENCE_WAV_BYTES
         ));
     }
 
@@ -1272,12 +1322,29 @@ pub fn mp3_has_seek_header(path: &Path) -> bool {
         .any(|w| w == b"Xing" || w == b"Info" || w == b"VBRI")
 }
 
+fn set_private_file_permissions(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).with_context(|| {
+            format!(
+                "Failed to set 0600 permissions on temporary playback file {}",
+                path.display()
+            )
+        })?;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
 /// Losslessly remuxes an MP3 file with `-c:a copy -write_xing 1` into a temp file
-/// so encoders that omit Xing/Info frames (e.g. Adobe Media Encoder) gain exact duration
-/// and sample-accurate browser seeking in <0.5 s. Caller owns cleanup of the returned path.
+/// inside `temp_dir` so encoders that omit Xing/Info frames (e.g. Adobe Media Encoder) gain exact
+/// duration and sample-accurate browser seeking in <0.5 s. Caller owns cleanup of the returned path.
 pub async fn remux_mp3_with_xing_to_file(
     ffmpeg_bin: &Path,
     input_path: &Path,
+    temp_dir: &Path,
     cancel_flag: &Arc<AtomicBool>,
 ) -> Result<PathBuf> {
     if cancel_flag.load(Ordering::SeqCst) {
@@ -1285,8 +1352,13 @@ pub async fn remux_mp3_with_xing_to_file(
     }
 
     let canonical_input = validate_and_canonicalize_media_input(input_path)?;
-    let tmp_path =
-        std::env::temp_dir().join(format!("easysrt_stream_xing_{}.mp3", uuid::Uuid::new_v4()));
+    fs::create_dir_all(temp_dir).with_context(|| {
+        format!(
+            "Failed to create playback temp directory {}",
+            temp_dir.display()
+        )
+    })?;
+    let tmp_path = temp_dir.join(format!("easysrt_stream_xing_{}.mp3", uuid::Uuid::new_v4()));
     let mut guard = TempFileGuard::new(tmp_path.clone());
 
     let mut cmd = Command::new(ffmpeg_bin);
@@ -1369,6 +1441,7 @@ pub async fn remux_mp3_with_xing_to_file(
         ));
     }
 
+    set_private_file_permissions(&tmp_path)?;
     Ok(guard.disarm())
 }
 
@@ -1376,9 +1449,11 @@ pub async fn remux_mp3_with_xing_to_file(
 pub async fn remux_mp3_with_xing_header(
     ffmpeg_bin: &Path,
     input_path: &Path,
+    temp_dir: &Path,
     cancel_flag: &Arc<AtomicBool>,
 ) -> Result<Vec<u8>> {
-    let tmp_path = remux_mp3_with_xing_to_file(ffmpeg_bin, input_path, cancel_flag).await?;
+    let tmp_path =
+        remux_mp3_with_xing_to_file(ffmpeg_bin, input_path, temp_dir, cancel_flag).await?;
     let _guard = TempFileGuard::new(tmp_path.clone());
 
     fs::read(&tmp_path).with_context(|| {
@@ -1390,11 +1465,12 @@ pub async fn remux_mp3_with_xing_header(
 }
 
 /// Transcodes any supported audio/video container to a compact CBR 64 kbps 24 kHz mono MP3 file
-/// with a seekable Xing/Info header (`<= MAX_TRANSCODED_PLAYBACK_MP3_BYTES`, ~3.4 hours).
+/// inside `temp_dir` with a seekable Xing/Info header (`<= MAX_TRANSCODED_PLAYBACK_MP3_BYTES`, ~3.4 hours).
 /// Caller owns cleanup of the returned path.
 pub async fn extract_playback_mp3_to_file(
     ffmpeg_bin: &Path,
     input_path: &Path,
+    temp_dir: &Path,
     cancel_flag: &Arc<AtomicBool>,
 ) -> Result<PathBuf> {
     if cancel_flag.load(Ordering::SeqCst) {
@@ -1402,8 +1478,13 @@ pub async fn extract_playback_mp3_to_file(
     }
 
     let canonical_input = validate_and_canonicalize_media_input(input_path)?;
-    let tmp_path =
-        std::env::temp_dir().join(format!("easysrt_playback_{}.mp3", uuid::Uuid::new_v4()));
+    fs::create_dir_all(temp_dir).with_context(|| {
+        format!(
+            "Failed to create playback temp directory {}",
+            temp_dir.display()
+        )
+    })?;
+    let tmp_path = temp_dir.join(format!("easysrt_playback_{}.mp3", uuid::Uuid::new_v4()));
     let mut guard = TempFileGuard::new(tmp_path.clone());
 
     let mut cmd = Command::new(ffmpeg_bin);
@@ -1508,6 +1589,7 @@ pub async fn extract_playback_mp3_to_file(
         ));
     }
 
+    set_private_file_permissions(&tmp_path)?;
     Ok(guard.disarm())
 }
 
@@ -1515,9 +1597,11 @@ pub async fn extract_playback_mp3_to_file(
 pub async fn extract_playback_mp3_bytes(
     ffmpeg_bin: &Path,
     input_path: &Path,
+    temp_dir: &Path,
     cancel_flag: &Arc<AtomicBool>,
 ) -> Result<Vec<u8>> {
-    let tmp_path = extract_playback_mp3_to_file(ffmpeg_bin, input_path, cancel_flag).await?;
+    let tmp_path =
+        extract_playback_mp3_to_file(ffmpeg_bin, input_path, temp_dir, cancel_flag).await?;
     let _guard = TempFileGuard::new(tmp_path.clone());
 
     fs::read(&tmp_path).with_context(|| {
@@ -1528,14 +1612,15 @@ pub async fn extract_playback_mp3_bytes(
     })
 }
 
-/// Extracts compact playback audio to a temporary file (prefers 64 kbps mono MP3 with Xing header,
-/// falling back to 16 kHz mono WAV if `libmp3lame` is unavailable). Caller owns cleanup.
+/// Extracts compact playback audio to a temporary file inside `temp_dir` (prefers 64 kbps mono MP3
+/// with Xing header, falling back to 16 kHz mono WAV if `libmp3lame` is unavailable). Caller owns cleanup.
 pub async fn extract_playback_audio_to_file(
     ffmpeg_bin: &Path,
     input_path: &Path,
+    temp_dir: &Path,
     cancel_flag: &Arc<AtomicBool>,
 ) -> Result<(PathBuf, &'static str)> {
-    match extract_playback_mp3_to_file(ffmpeg_bin, input_path, cancel_flag).await {
+    match extract_playback_mp3_to_file(ffmpeg_bin, input_path, temp_dir, cancel_flag).await {
         Ok(path) => Ok((path, "audio/mpeg")),
         Err(mp3_err) => {
             if cancel_flag.load(Ordering::SeqCst) {
@@ -1545,15 +1630,37 @@ pub async fn extract_playback_audio_to_file(
                 "Compact MP3 playback transcode unavailable ({mp3_err:#}); falling back to 16 kHz WAV file"
             );
             let wav_bytes = extract_playback_wav_bytes(ffmpeg_bin, input_path, cancel_flag).await?;
-            let wav_path =
-                std::env::temp_dir().join(format!("easysrt_playback_{}.wav", uuid::Uuid::new_v4()));
-            let mut guard = TempFileGuard::new(wav_path.clone());
-            fs::write(&wav_path, &wav_bytes).with_context(|| {
+            fs::create_dir_all(temp_dir).with_context(|| {
                 format!(
-                    "Failed writing fallback playback WAV temp file {}",
-                    wav_path.display()
+                    "Failed to create playback temp directory {}",
+                    temp_dir.display()
                 )
             })?;
+            let wav_path = temp_dir.join(format!("easysrt_playback_{}.wav", uuid::Uuid::new_v4()));
+            let mut guard = TempFileGuard::new(wav_path.clone());
+            {
+                use std::io::Write;
+                let mut open_opts = fs::OpenOptions::new();
+                open_opts.write(true).create_new(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    open_opts.mode(0o600);
+                }
+                let mut file = open_opts.open(&wav_path).with_context(|| {
+                    format!(
+                        "Failed creating fallback playback WAV temp file {}",
+                        wav_path.display()
+                    )
+                })?;
+                file.write_all(&wav_bytes).with_context(|| {
+                    format!(
+                        "Failed writing fallback playback WAV temp file {}",
+                        wav_path.display()
+                    )
+                })?;
+            }
+            set_private_file_permissions(&wav_path)?;
             Ok((guard.disarm(), "audio/wav"))
         }
     }
@@ -1565,9 +1672,10 @@ pub async fn extract_playback_audio_to_file(
 pub async fn extract_playback_audio_bytes(
     ffmpeg_bin: &Path,
     input_path: &Path,
+    temp_dir: &Path,
     cancel_flag: &Arc<AtomicBool>,
 ) -> Result<Vec<u8>> {
-    match extract_playback_mp3_bytes(ffmpeg_bin, input_path, cancel_flag).await {
+    match extract_playback_mp3_bytes(ffmpeg_bin, input_path, temp_dir, cancel_flag).await {
         Ok(bytes) => Ok(bytes),
         Err(mp3_err) => {
             if cancel_flag.load(Ordering::SeqCst) {
@@ -1769,9 +1877,11 @@ mod tests {
         );
 
         // 6. Compact playback audio extraction (prefers 64 kbps mono MP3 with Xing header, falls back to WAV)
-        let playback_compact = extract_playback_audio_bytes(ffmpeg_path, &src_audio, &cancel)
-            .await
-            .unwrap();
+        let playback_temp_dir = temp_dir.join("playback");
+        let playback_compact =
+            extract_playback_audio_bytes(ffmpeg_path, &src_audio, &playback_temp_dir, &cancel)
+                .await
+                .unwrap();
         assert!(playback_compact.len() > 64);
         let looks_like_mp3 = playback_compact.starts_with(b"ID3")
             || (playback_compact[0] == 0xFF && (playback_compact[1] & 0xE0) == 0xE0);
@@ -1791,6 +1901,21 @@ mod tests {
                 "expected seekable Xing/Info header in transcoded playback MP3"
             );
         }
+
+        // 7. Playback temp file creation lands inside caller-supplied temp_dir with 0600 permissions
+        let (playback_file, _) =
+            extract_playback_audio_to_file(ffmpeg_path, &src_audio, &playback_temp_dir, &cancel)
+                .await
+                .unwrap();
+        assert_eq!(playback_file.parent(), Some(playback_temp_dir.as_path()));
+        assert!(playback_file.is_file());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&playback_file).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "expected 0600 on playback file, got {mode:o}");
+        }
+        let _ = fs::remove_file(&playback_file);
 
         let _ = fs::remove_dir_all(&temp_dir);
     }
@@ -1863,9 +1988,32 @@ mod tests {
                 if st.success() {
                     assert!(!mp3_has_seek_header(&no_xing_mp3));
                     let cancel = Arc::new(AtomicBool::new(false));
-                    let remuxed = remux_mp3_with_xing_header(ffmpeg_path, &no_xing_mp3, &cancel)
-                        .await
-                        .unwrap();
+                    let playback_temp_dir = temp_dir.join("playback");
+                    let remuxed_path = remux_mp3_with_xing_to_file(
+                        ffmpeg_path,
+                        &no_xing_mp3,
+                        &playback_temp_dir,
+                        &cancel,
+                    )
+                    .await
+                    .unwrap();
+                    assert_eq!(remuxed_path.parent(), Some(playback_temp_dir.as_path()));
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let mode = fs::metadata(&remuxed_path).unwrap().permissions().mode() & 0o777;
+                        assert_eq!(mode, 0o600, "expected 0600 on remuxed file, got {mode:o}");
+                    }
+                    let _ = fs::remove_file(&remuxed_path);
+
+                    let remuxed = remux_mp3_with_xing_header(
+                        ffmpeg_path,
+                        &no_xing_mp3,
+                        &playback_temp_dir,
+                        &cancel,
+                    )
+                    .await
+                    .unwrap();
                     assert!(
                         remuxed[..remuxed.len().min(4096)]
                             .windows(4)
@@ -1990,5 +2138,61 @@ mod tests {
         assert!(!cancel_out.exists());
 
         let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn concat_clips_rejects_excessive_clip_count_and_cumulative_gap() {
+        let dummy_ffmpeg = Path::new("/nonexistent/ffmpeg");
+        let cancel = AtomicBool::new(false);
+        let out_wav = std::env::temp_dir().join(format!(
+            "easysrt_concat_limit_{}.wav",
+            uuid::Uuid::new_v4()
+        ));
+
+        let too_many_clips: Vec<TimelineAudioClip> = (0..=MAX_TIMELINE_CLIPS)
+            .map(|i| TimelineAudioClip {
+                clip_id: format!("c-{i}"),
+                audio_path: format!("/tmp/clip_{i}.wav"),
+                audio_file_name: format!("clip_{i}.wav"),
+                timeline_start_ms: 0,
+                duration_ms: 1_000,
+                gap_before_ms: 0,
+            })
+            .collect();
+        assert_eq!(too_many_clips.len(), 65);
+        let err_count =
+            concat_clips_to_16khz_mono_wav(dummy_ffmpeg, &too_many_clips, &out_wav, &cancel)
+                .unwrap_err();
+        assert!(
+            err_count.to_string().contains("exceeds maximum allowed"),
+            "unexpected error for 65 clips: {err_count:#}"
+        );
+
+        let excessive_gap_clips = vec![
+            TimelineAudioClip {
+                clip_id: "g1".to_string(),
+                audio_path: "/tmp/g1.wav".to_string(),
+                audio_file_name: "g1.wav".to_string(),
+                timeline_start_ms: 0,
+                duration_ms: 1_000,
+                gap_before_ms: 2_000_000,
+            },
+            TimelineAudioClip {
+                clip_id: "g2".to_string(),
+                audio_path: "/tmp/g2.wav".to_string(),
+                audio_file_name: "g2.wav".to_string(),
+                timeline_start_ms: 2_001_000,
+                duration_ms: 1_000,
+                gap_before_ms: 1_600_001,
+            },
+        ];
+        let err_gap =
+            concat_clips_to_16khz_mono_wav(dummy_ffmpeg, &excessive_gap_clips, &out_wav, &cancel)
+                .unwrap_err();
+        assert!(
+            err_gap.to_string().contains("Total sequence gap"),
+            "unexpected error for cumulative gap: {err_gap:#}"
+        );
+        assert!(!out_wav.exists());
     }
 }

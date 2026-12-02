@@ -1047,8 +1047,25 @@ pub fn import_subtitle_file(
     Ok(project)
 }
 
-pub async fn transcribe_audio(
-    app: &AppHandle,
+/// Resolves an optional `job_id`, validating non-empty IDs with `storage::validate_job_id`
+/// or generating a fresh UUIDv4 when `None` or whitespace-only.
+pub fn resolve_validated_job_id(job_id: Option<String>) -> Result<String> {
+    match job_id {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                Ok(uuid::Uuid::new_v4().to_string())
+            } else {
+                storage::validate_job_id(trimmed)?;
+                Ok(trimmed.to_string())
+            }
+        }
+        None => Ok(uuid::Uuid::new_v4().to_string()),
+    }
+}
+
+async fn transcribe_audio_entry(
+    app: Option<&AppHandle>,
     state: &PipelineState,
     audio_path: String,
     options: JobOptions,
@@ -1056,12 +1073,9 @@ pub async fn transcribe_audio(
     topic_context: Option<String>,
     timeline_clips: Option<Vec<TimelineAudioClip>>,
 ) -> Result<SubtitleProject> {
+    let resolved_job_id = resolve_validated_job_id(job_id)?;
+    let app = app.ok_or_else(|| anyhow!("AppHandle is required"))?;
     let _ = state.cancel_active_probe(None).await;
-
-    let resolved_job_id = job_id
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
 
     let cancel_flag = state.register_job(&resolved_job_id).await;
     let res = transcribe_audio_with_flag(
@@ -1101,6 +1115,27 @@ pub async fn transcribe_audio(
             Err(err)
         }
     }
+}
+
+pub async fn transcribe_audio(
+    app: &AppHandle,
+    state: &PipelineState,
+    audio_path: String,
+    options: JobOptions,
+    job_id: Option<String>,
+    topic_context: Option<String>,
+    timeline_clips: Option<Vec<TimelineAudioClip>>,
+) -> Result<SubtitleProject> {
+    transcribe_audio_entry(
+        Some(app),
+        state,
+        audio_path,
+        options,
+        job_id,
+        topic_context,
+        timeline_clips,
+    )
+    .await
 }
 
 pub fn resegment_project(
@@ -1204,6 +1239,7 @@ pub async fn translate_project(
     mut project: SubtitleProject,
     suggested_address: Option<AddressForm>,
 ) -> Result<SubtitleProject> {
+    storage::validate_job_id(&project.job_id)?;
     let _ = state.cancel_active_probe(None).await;
 
     let job_id = project.job_id.clone();
@@ -1234,6 +1270,7 @@ pub async fn polish_project(
     state: &PipelineState,
     mut project: SubtitleProject,
 ) -> Result<SubtitleProject> {
+    storage::validate_job_id(&project.job_id)?;
     let _ = state.cancel_active_probe(None).await;
 
     let job_id = project.job_id.clone();
@@ -1264,6 +1301,7 @@ pub async fn condense_project_cps(
     state: &PipelineState,
     mut project: SubtitleProject,
 ) -> Result<SubtitleProject> {
+    storage::validate_job_id(&project.job_id)?;
     let _ = state.cancel_active_probe(None).await;
 
     let job_id = project.job_id.clone();
@@ -1290,8 +1328,8 @@ pub async fn condense_project_cps(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub async fn run_full_pipeline(
-    app: &AppHandle,
+async fn run_full_pipeline_entry(
+    app: Option<&AppHandle>,
     state: &PipelineState,
     audio_path: String,
     options: JobOptions,
@@ -1300,12 +1338,9 @@ pub async fn run_full_pipeline(
     timeline_clips: Option<Vec<TimelineAudioClip>>,
     suggested_address: Option<AddressForm>,
 ) -> Result<SubtitleProject> {
+    let resolved_job_id = resolve_validated_job_id(job_id)?;
+    let app = app.ok_or_else(|| anyhow!("AppHandle is required"))?;
     let _ = state.cancel_active_probe(None).await;
-
-    let resolved_job_id = job_id
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
 
     let cancel_flag = state.register_job(&resolved_job_id).await;
 
@@ -1386,6 +1421,30 @@ pub async fn run_full_pipeline(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+pub async fn run_full_pipeline(
+    app: &AppHandle,
+    state: &PipelineState,
+    audio_path: String,
+    options: JobOptions,
+    job_id: Option<String>,
+    topic_context: Option<String>,
+    timeline_clips: Option<Vec<TimelineAudioClip>>,
+    suggested_address: Option<AddressForm>,
+) -> Result<SubtitleProject> {
+    run_full_pipeline_entry(
+        Some(app),
+        state,
+        audio_path,
+        options,
+        job_id,
+        topic_context,
+        timeline_clips,
+        suggested_address,
+    )
+    .await
+}
+
 /// Phase 2 of the offline batch pipeline: starts `llama-server` ONCE (when effective
 /// provider is `LocalLlama`), runs translation / Serbian polishing across all `projects`
 /// against the single warm server, checkpoints each project, and stops `llama-server`
@@ -1395,6 +1454,9 @@ pub async fn run_local_llm_batch(
     state: &PipelineState,
     mut projects: Vec<SubtitleProject>,
 ) -> Result<Vec<SubtitleProject>> {
+    for project in &projects {
+        storage::validate_job_id(&project.job_id)?;
+    }
     let _ = state.cancel_active_probe(None).await;
 
     if projects.is_empty() {
@@ -2907,5 +2969,61 @@ http.server.HTTPServer(("127.0.0.1", port), Handler).serve_forever()
         let plain = resegment_project(project, SegmentRules::default()).unwrap();
         assert!(!plain.options.segment_rules.dialogue_dashes);
         assert!(plain.cues.iter().all(|c| !c.source_text.starts_with("- ")));
+    }
+
+    #[tokio::test]
+    async fn resolve_validated_job_id_and_pipeline_entrypoints_reject_traversal_immediately() {
+        assert!(uuid::Uuid::parse_str(&resolve_validated_job_id(None).unwrap()).is_ok());
+        assert!(
+            uuid::Uuid::parse_str(&resolve_validated_job_id(Some("   ".to_string())).unwrap())
+                .is_ok()
+        );
+        assert_eq!(
+            resolve_validated_job_id(Some(" job-abc_123 ".to_string())).unwrap(),
+            "job-abc_123"
+        );
+
+        let state = PipelineState::default();
+        for bad in ["../escape", "/tmp/escape"] {
+            assert!(
+                resolve_validated_job_id(Some(bad.to_string())).is_err(),
+                "expected resolve_validated_job_id({bad:?}) to fail"
+            );
+
+            let err_t = transcribe_audio_entry(
+                None,
+                &state,
+                "/nonexistent/audio.wav".to_string(),
+                JobOptions::default(),
+                Some(bad.to_string()),
+                None,
+                None,
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                err_t.to_string().contains("Invalid checkpoint job_id"),
+                "unexpected transcribe_audio error for {bad:?}: {err_t:#}"
+            );
+
+            let err_f = run_full_pipeline_entry(
+                None,
+                &state,
+                "/nonexistent/audio.wav".to_string(),
+                JobOptions::default(),
+                Some(bad.to_string()),
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                err_f.to_string().contains("Invalid checkpoint job_id"),
+                "unexpected run_full_pipeline error for {bad:?}: {err_f:#}"
+            );
+        }
+
+        assert!(!state.has_active_jobs().await);
     }
 }

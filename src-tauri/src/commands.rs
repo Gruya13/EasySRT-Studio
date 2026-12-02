@@ -12,9 +12,12 @@ use crate::models::{
 use crate::pipeline::{self, PipelineState};
 use crate::{diagnostics, setup_manager, storage};
 use std::path::{Path, PathBuf};
-use std::sync::{atomic::AtomicBool, Arc};
+use std::sync::{
+    atomic::{AtomicBool, AtomicU64, Ordering},
+    Arc,
+};
 use std::time::UNIX_EPOCH;
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_updater::UpdaterExt;
 
 const DEFAULT_WAVEFORM_BUCKETS: u32 = 2_000;
@@ -377,6 +380,17 @@ pub fn select_audio_playback_strategy(path: &Path, file_size: u64) -> PlaybackBy
     }
 }
 
+async fn resolve_ffmpeg_and_playback_temp_dir(app: &AppHandle) -> Result<(PathBuf, PathBuf), String> {
+    let app_for_resolve = app.clone();
+    run_blocking(move || {
+        let ffmpeg = setup_manager::resolve_binary_path(&app_for_resolve, CatalogItemKind::Ffmpeg)?;
+        let paths = storage::resolve_storage_paths(&app_for_resolve, None)?;
+        let temp_dir = storage::ensure_private_playback_temp_dir(Path::new(&paths.data_dir))?;
+        Ok((ffmpeg, temp_dir))
+    })
+    .await
+}
+
 /// Validates that `audio_path` resolves to an approved media file and streams raw bytes directly
 /// to the WebView via Tauri v2 raw binary IPC (`Vec<u8>` -> `ArrayBuffer`, zero Base64/JSON).
 /// Browser-native compressed audio <= 192 MiB and lossless `.wav`/`.flac` <= 48 MiB stream
@@ -414,16 +428,14 @@ pub async fn read_audio_playback_bytes(
                         .unwrap_or(true);
 
                 if !has_seek_hdr {
-                    let app_for_resolve = app.clone();
-                    if let Ok(ffmpeg_bin) = run_blocking(move || {
-                        setup_manager::resolve_binary_path(&app_for_resolve, CatalogItemKind::Ffmpeg)
-                    })
-                    .await
+                    if let Ok((ffmpeg_bin, playback_temp_dir)) =
+                        resolve_ffmpeg_and_playback_temp_dir(&app).await
                     {
                         let cancel_flag = Arc::new(AtomicBool::new(false));
                         match pipeline::ffmpeg::remux_mp3_with_xing_header(
                             &ffmpeg_bin,
                             &canonical_path,
+                            &playback_temp_dir,
                             &cancel_flag,
                         )
                         .await
@@ -452,15 +464,13 @@ pub async fn read_audio_playback_bytes(
             Ok(tauri::ipc::Response::new(bytes))
         }
         PlaybackBytesStrategy::TranscodeCompactAudio => {
-            let app_for_resolve = app.clone();
-            let ffmpeg_bin = run_blocking(move || {
-                setup_manager::resolve_binary_path(&app_for_resolve, CatalogItemKind::Ffmpeg)
-            })
-            .await?;
+            let (ffmpeg_bin, playback_temp_dir) =
+                resolve_ffmpeg_and_playback_temp_dir(&app).await?;
             let cancel_flag = Arc::new(AtomicBool::new(false));
             let audio_bytes = pipeline::ffmpeg::extract_playback_audio_bytes(
                 &ffmpeg_bin,
                 &canonical_path,
+                &playback_temp_dir,
                 &cancel_flag,
             )
             .await
@@ -527,16 +537,14 @@ pub async fn prepare_audio_playback_url(
                         .unwrap_or(true);
 
                 if !has_seek_hdr {
-                    let app_for_resolve = app.clone();
-                    if let Ok(ffmpeg_bin) = run_blocking(move || {
-                        setup_manager::resolve_binary_path(&app_for_resolve, CatalogItemKind::Ffmpeg)
-                    })
-                    .await
+                    if let Ok((ffmpeg_bin, playback_temp_dir)) =
+                        resolve_ffmpeg_and_playback_temp_dir(&app).await
                     {
                         let cancel_flag = Arc::new(AtomicBool::new(false));
                         match pipeline::ffmpeg::remux_mp3_with_xing_to_file(
                             &ffmpeg_bin,
                             &canonical_path,
+                            &playback_temp_dir,
                             &cancel_flag,
                         )
                         .await
@@ -561,15 +569,13 @@ pub async fn prepare_audio_playback_url(
             })
         }
         PlaybackBytesStrategy::TranscodeCompactAudio => {
-            let app_for_resolve = app.clone();
-            let ffmpeg_bin = run_blocking(move || {
-                setup_manager::resolve_binary_path(&app_for_resolve, CatalogItemKind::Ffmpeg)
-            })
-            .await?;
+            let (ffmpeg_bin, playback_temp_dir) =
+                resolve_ffmpeg_and_playback_temp_dir(&app).await?;
             let cancel_flag = Arc::new(AtomicBool::new(false));
             let (transcoded_path, mime) = pipeline::ffmpeg::extract_playback_audio_to_file(
                 &ffmpeg_bin,
                 &canonical_path,
+                &playback_temp_dir,
                 &cancel_flag,
             )
             .await
@@ -639,38 +645,37 @@ pub async fn prepare_audio_waveform(
     })
 }
 
+fn is_valid_hyprland_window_addr(addr: &str) -> bool {
+    addr.starts_with("0x")
+        && (3..=34).contains(&addr.len())
+        && addr[2..].bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 #[cfg(target_os = "linux")]
 async fn hyprland_set_maximized(pid: u32, maximized: Option<bool>) -> Option<bool> {
     std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE")?;
-    let out = tokio::process::Command::new("hyprctl")
-        .args(["clients", "-j"])
-        .output()
-        .await
-        .ok()?;
+    let hyprctl_timeout = std::time::Duration::from_secs(2);
+    let out = tokio::time::timeout(
+        hyprctl_timeout,
+        tokio::process::Command::new("hyprctl")
+            .args(["clients", "-j"])
+            .output(),
+    )
+    .await
+    .ok()?
+    .ok()?;
     if !out.status.success() {
         return None;
     }
     let clients: Vec<serde_json::Value> = serde_json::from_slice(&out.stdout).ok()?;
     let target_client = clients
         .iter()
-        .find(|c| c.get("pid").and_then(|v| v.as_u64()) == Some(u64::from(pid)))
-        .or_else(|| {
-            clients.iter().find(|c| {
-                let cls = c
-                    .get("class")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_ascii_lowercase();
-                let title = c
-                    .get("title")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_ascii_lowercase();
-                cls.contains("easysrt") || title.contains("easysrt")
-            })
-        })?;
+        .find(|c| c.get("pid").and_then(|v| v.as_u64()) == Some(u64::from(pid)))?;
 
     let addr = target_client.get("address").and_then(|v| v.as_str())?;
+    if !is_valid_hyprland_window_addr(addr) {
+        return None;
+    }
     let current = target_client
         .get("fullscreen")
         .and_then(|v| v.as_i64())
@@ -682,10 +687,13 @@ async fn hyprland_set_maximized(pid: u32, maximized: Option<bool>) -> Option<boo
         let expr = format!(
             "hl.dsp.window.fullscreen({{ mode = \"maximized\", action = \"{action}\", window = \"address:{addr}\" }})"
         );
-        let _ = tokio::process::Command::new("hyprctl")
-            .args(["dispatch", &expr])
-            .output()
-            .await;
+        let _ = tokio::time::timeout(
+            hyprctl_timeout,
+            tokio::process::Command::new("hyprctl")
+                .args(["dispatch", &expr])
+                .output(),
+        )
+        .await;
     }
     Some(target)
 }
@@ -766,6 +774,41 @@ pub async fn get_telemetry_sample_payloads() -> Result<TelemetrySamplePayloads, 
 const DIRECT_GITHUB_UPDATER_ENDPOINT: &str =
     "https://github.com/Gruya13/EasySRT-Studio/releases/latest/download/latest.json";
 const AUTO_UPDATE_CHECK_INTERVAL_SECS: u64 = 86_400;
+pub const EVENT_APP_UPDATE_PROGRESS: &str = "app-update-progress";
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppUpdateProgressEvent {
+    pub event: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content_length: Option<Option<u64>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chunk_length: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub downloaded_bytes: Option<u64>,
+}
+
+fn build_app_updater(
+    app: &AppHandle,
+    disabled_by_env: bool,
+    timeout: std::time::Duration,
+) -> Result<tauri_plugin_updater::Updater, String> {
+    if disabled_by_env {
+        let fallback_url = reqwest::Url::parse(DIRECT_GITHUB_UPDATER_ENDPOINT)
+            .map_err(|e| format!("Invalid fallback updater URL: {e}"))?;
+        app.updater_builder()
+            .timeout(timeout)
+            .endpoints(vec![fallback_url])
+            .map_err(|e| e.to_string())?
+            .build()
+            .map_err(|e| e.to_string())
+    } else {
+        app.updater_builder()
+            .timeout(timeout)
+            .build()
+            .map_err(|e| e.to_string())
+    }
+}
 
 /// Checks for application updates via the Rust HTTP updater client (`tauri-plugin-updater`)
 /// so the WebView CSP (`connect-src`) never needs external domains.
@@ -840,21 +883,7 @@ pub async fn check_app_update(app: AppHandle, force: bool) -> Result<UpdateCheck
         config.last_update_check_epoch_sec
     };
 
-    let updater = if disabled_by_env {
-        let fallback_url = reqwest::Url::parse(DIRECT_GITHUB_UPDATER_ENDPOINT)
-            .map_err(|e| format!("Invalid fallback updater URL: {e}"))?;
-        app.updater_builder()
-            .timeout(std::time::Duration::from_secs(10))
-            .endpoints(vec![fallback_url])
-            .map_err(|e| e.to_string())?
-            .build()
-            .map_err(|e| e.to_string())?
-    } else {
-        app.updater_builder()
-            .timeout(std::time::Duration::from_secs(10))
-            .build()
-            .map_err(|e| e.to_string())?
-    };
+    let updater = build_app_updater(&app, disabled_by_env, std::time::Duration::from_secs(10))?;
 
     match updater.check().await {
         Ok(Some(update)) => {
@@ -886,6 +915,72 @@ pub async fn check_app_update(app: AppHandle, force: bool) -> Result<UpdateCheck
         }),
         Err(err) => Err(err.to_string()),
     }
+}
+
+/// Downloads, cryptographically verifies (minisign), and installs an available application update
+/// via the Rust updater client while streaming `"app-update-progress"` events to the WebView.
+#[tauri::command]
+pub async fn install_app_update(app: AppHandle) -> Result<bool, String> {
+    let disabled_by_env = diagnostics::is_telemetry_disabled_by_env();
+    let updater = build_app_updater(&app, disabled_by_env, std::time::Duration::from_secs(600))?;
+
+    let Some(update) = updater.check().await.map_err(|e| e.to_string())? else {
+        return Ok(false);
+    };
+
+    let mut first_chunk = true;
+    let total_downloaded = Arc::new(AtomicU64::new(0));
+    let total_for_chunk = Arc::clone(&total_downloaded);
+    let total_for_finish = Arc::clone(&total_downloaded);
+    let app_for_chunk = app.clone();
+    let app_for_finish = app.clone();
+
+    update
+        .download_and_install(
+            move |chunk_length, content_length| {
+                if first_chunk {
+                    first_chunk = false;
+                    let _ = app_for_chunk.emit(
+                        EVENT_APP_UPDATE_PROGRESS,
+                        AppUpdateProgressEvent {
+                            event: "started",
+                            content_length: Some(content_length),
+                            chunk_length: None,
+                            downloaded_bytes: Some(0),
+                        },
+                    );
+                }
+                let chunk_u64 = chunk_length as u64;
+                let downloaded = total_for_chunk
+                    .fetch_add(chunk_u64, Ordering::Relaxed)
+                    .saturating_add(chunk_u64);
+                let _ = app_for_chunk.emit(
+                    EVENT_APP_UPDATE_PROGRESS,
+                    AppUpdateProgressEvent {
+                        event: "progress",
+                        content_length: Some(content_length),
+                        chunk_length: Some(chunk_u64),
+                        downloaded_bytes: Some(downloaded),
+                    },
+                );
+            },
+            move || {
+                let downloaded = total_for_finish.load(Ordering::Relaxed);
+                let _ = app_for_finish.emit(
+                    EVENT_APP_UPDATE_PROGRESS,
+                    AppUpdateProgressEvent {
+                        event: "finished",
+                        content_length: None,
+                        chunk_length: None,
+                        downloaded_bytes: Some(downloaded),
+                    },
+                );
+            },
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -1025,5 +1120,73 @@ mod tests {
                 "expected TranscodeCompactAudio for container/legacy .{ext}"
             );
         }
+    }
+
+    #[test]
+    fn default_capability_excludes_updater_default_permission() {
+        let raw = include_str!("../capabilities/default.json");
+        let parsed: serde_json::Value = serde_json::from_str(raw).unwrap();
+        let perms = parsed["permissions"]
+            .as_array()
+            .expect("permissions must be an array");
+        assert!(
+            !perms.iter().any(|p| p.as_str() == Some("updater:default")),
+            "updater:default must not be present in capabilities/default.json"
+        );
+        assert!(!raw.contains("updater:default"));
+    }
+
+    #[test]
+    fn hyprland_window_addr_validation_rejects_injection_and_accepts_hex() {
+        use super::is_valid_hyprland_window_addr;
+
+        assert!(is_valid_hyprland_window_addr("0x55a1b2c3d4e0"));
+        assert!(is_valid_hyprland_window_addr("0x1"));
+        assert!(!is_valid_hyprland_window_addr("0x"));
+        assert!(!is_valid_hyprland_window_addr("55a1b2c3"));
+        assert!(!is_valid_hyprland_window_addr("0x1234\"}) ; exec"));
+        assert!(!is_valid_hyprland_window_addr("0xzzzz"));
+        assert!(!is_valid_hyprland_window_addr(&format!(
+            "0x{}",
+            "a".repeat(33)
+        )));
+    }
+
+    #[test]
+    fn app_update_progress_payload_serializes_camel_case() {
+        use super::AppUpdateProgressEvent;
+
+        let started = serde_json::to_value(AppUpdateProgressEvent {
+            event: "started",
+            content_length: Some(Some(1024)),
+            chunk_length: None,
+            downloaded_bytes: Some(0),
+        })
+        .unwrap();
+        assert_eq!(started["event"], "started");
+        assert_eq!(started["contentLength"], 1024);
+        assert!(started.get("chunkLength").is_none());
+        assert_eq!(started["downloadedBytes"], 0);
+
+        let started_unknown_len = serde_json::to_value(AppUpdateProgressEvent {
+            event: "started",
+            content_length: Some(None),
+            chunk_length: None,
+            downloaded_bytes: Some(0),
+        })
+        .unwrap();
+        assert!(started_unknown_len.get("contentLength").unwrap().is_null());
+
+        let finished = serde_json::to_value(AppUpdateProgressEvent {
+            event: "finished",
+            content_length: None,
+            chunk_length: None,
+            downloaded_bytes: Some(1024),
+        })
+        .unwrap();
+        assert_eq!(finished["event"], "finished");
+        assert!(finished.get("contentLength").is_none());
+        assert!(finished.get("chunkLength").is_none());
+        assert_eq!(finished["downloadedBytes"], 1024);
     }
 }
