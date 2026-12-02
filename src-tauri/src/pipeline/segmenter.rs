@@ -225,6 +225,255 @@ pub fn strip_vocal_hesitations(words: &[TimedWord]) -> Vec<TimedWord> {
     out
 }
 
+fn normalize_stutter_token(raw: &str) -> String {
+    raw.trim()
+        .trim_matches(|c: char| !c.is_alphanumeric() && c != '\'' && c != '’')
+        .replace('’', "'")
+        .to_lowercase()
+}
+
+fn is_short_function_stutter_word(norm: &str) -> bool {
+    matches!(
+        norm,
+        // English short function words (articles, prepositions, pronouns, auxiliaries, contractions)
+        "the"
+            | "a"
+            | "an"
+            | "to"
+            | "of"
+            | "in"
+            | "on"
+            | "at"
+            | "by"
+            | "for"
+            | "with"
+            | "from"
+            | "and"
+            | "or"
+            | "but"
+            | "if"
+            | "that"
+            | "this"
+            | "it"
+            | "is"
+            | "are"
+            | "was"
+            | "were"
+            | "be"
+            | "i"
+            | "you"
+            | "we"
+            | "they"
+            | "he"
+            | "she"
+            | "my"
+            | "your"
+            | "our"
+            | "his"
+            | "her"
+            | "its"
+            | "their"
+            | "i've"
+            | "i'm"
+            | "it's"
+            | "we're"
+            | "you're"
+            | "they're"
+            | "he's"
+            | "she's"
+            | "that's"
+            // Serbian Latin short function words (intentionally excluding "da", "ne", "no", "yes")
+            | "u"
+            | "na"
+            | "za"
+            | "od"
+            | "do"
+            | "sa"
+            | "s"
+            | "iz"
+            | "o"
+            | "po"
+            | "pri"
+            | "ka"
+            | "k"
+            | "kroz"
+            | "ali"
+            | "ili"
+            | "je"
+            | "su"
+            | "sam"
+            | "smo"
+            | "ste"
+            | "ću"
+            | "će"
+            | "bi"
+            | "se"
+            | "si"
+            | "mi"
+            | "ti"
+            | "mu"
+            | "ga"
+            | "joj"
+            | "im"
+            | "ih"
+            | "nego"
+            | "pa"
+            | "te"
+            | "jer"
+            | "ako"
+            | "dok"
+            | "kad"
+            | "kada"
+            | "koji"
+            | "koja"
+            | "koje"
+            | "što"
+            | "šta"
+            // Serbian Cyrillic short function words (intentionally excluding "да", "не")
+            | "и"
+            | "а"
+            | "у"
+            | "на"
+            | "за"
+            | "од"
+            | "до"
+            | "са"
+            | "с"
+            | "из"
+            | "о"
+            | "по"
+            | "при"
+            | "ка"
+            | "к"
+            | "кроз"
+            | "али"
+            | "или"
+            | "је"
+            | "су"
+            | "сам"
+            | "смо"
+            | "сте"
+            | "ћу"
+            | "ће"
+            | "би"
+            | "се"
+            | "си"
+            | "ми"
+            | "ти"
+            | "му"
+            | "га"
+            | "јој"
+            | "им"
+            | "их"
+            | "него"
+            | "па"
+            | "те"
+            | "јер"
+            | "ако"
+            | "док"
+            | "кад"
+            | "када"
+            | "који"
+            | "која"
+            | "које"
+            | "што"
+            | "шта"
+    )
+}
+
+fn preserve_leading_capitalization(source: &str, target: &str) -> String {
+    let first_src_alpha = source.trim().chars().find(|c| c.is_alphabetic());
+    if !first_src_alpha.is_some_and(char::is_uppercase) {
+        return target.to_string();
+    }
+    let mut out = String::with_capacity(target.len());
+    let mut uppercased = false;
+    for ch in target.chars() {
+        if !uppercased && ch.is_alphabetic() {
+            if ch.is_lowercase() {
+                for up in ch.to_uppercase() {
+                    out.push(up);
+                }
+            } else {
+                out.push(ch);
+            }
+            uppercased = true;
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Collapses consecutive spoken ASR stutters (`3+` identical normalized words in a row like
+/// `"I've, I've, I've"` -> single word preserving the widest `start_ms..end_ms` span, and `2`
+/// consecutive identical short function words like `"the the"`, `"to to"`, `"nego nego"`, `"te te"`),
+/// while preserving intentional 2-word emphases (`"no, no"`, `"yes, yes"`, `"da, da"`, `"ne, ne"`)
+/// and never collapsing across `speaker_change` boundaries.
+pub fn collapse_spoken_stutters(words: &[TimedWord]) -> Vec<TimedWord> {
+    if words.len() < 2 {
+        return words.to_vec();
+    }
+
+    let mut out: Vec<TimedWord> = Vec::with_capacity(words.len());
+    let mut i = 0usize;
+
+    while i < words.len() {
+        let norm = normalize_stutter_token(&words[i].text);
+        if norm.is_empty() || !norm.chars().any(|c| c.is_alphabetic()) {
+            out.push(words[i].clone());
+            i += 1;
+            continue;
+        }
+
+        let mut j = i + 1;
+        while j < words.len() {
+            if words[j].speaker_change {
+                break;
+            }
+            let gap = words[j].start_ms.saturating_sub(words[j - 1].end_ms);
+            if ends_with_sentence_punct(&words[j - 1].text) && gap >= GENUINE_LONG_PAUSE_MS {
+                break;
+            }
+            if normalize_stutter_token(&words[j].text) != norm {
+                break;
+            }
+            j += 1;
+        }
+
+        let run_len = j - i;
+        let should_collapse =
+            run_len >= 3 || (run_len == 2 && is_short_function_stutter_word(&norm));
+
+        if should_collapse {
+            let mut merged = words[j - 1].clone();
+            merged.start_ms = words[i..j]
+                .iter()
+                .map(|w| w.start_ms)
+                .min()
+                .unwrap_or(merged.start_ms);
+            merged.end_ms = words[i..j]
+                .iter()
+                .map(|w| w.end_ms)
+                .max()
+                .unwrap_or(merged.end_ms);
+            merged.probability = words[i..j]
+                .iter()
+                .map(|w| w.probability)
+                .fold(0.0_f64, f64::max);
+            merged.speaker_change = words[i].speaker_change;
+            merged.text = preserve_leading_capitalization(&words[i].text, &words[j - 1].text);
+            out.push(merged);
+            i = j;
+        } else {
+            out.push(words[i].clone());
+            i += 1;
+        }
+    }
+
+    out
+}
+
 fn is_dangling_function_word(word: &str) -> bool {
     let clean = word
         .trim_matches(|c: char| !c.is_alphanumeric())
@@ -234,6 +483,12 @@ fn is_dangling_function_word(word: &str) -> bool {
         "the"
             | "a"
             | "an"
+            | "most"
+            | "more"
+            | "less"
+            | "least"
+            | "very"
+            | "too"
             | "to"
             | "of"
             | "in"
@@ -1689,7 +1944,7 @@ fn segment_words_core(
                 w.speaker_change = false;
             }
         }
-        let stripped = strip_vocal_hesitations(&tagged);
+        let stripped = collapse_spoken_stutters(&strip_vocal_hesitations(&tagged));
         let breaks = if split_on_speaker_change {
             stripped.iter().map(|w| w.speaker_change).collect()
         } else {
@@ -4884,6 +5139,119 @@ mod tests {
         assert_eq!(
             wrapped,
             "Oni znaju,\nprijatelju svi dolaze večeras."
+        );
+    }
+
+    #[test]
+    fn keeps_english_degree_modifiers_with_following_head_across_cue_boundaries() {
+        for mod_word in ["most", "more", "less", "least", "very", "too"] {
+            assert!(
+                is_dangling_function_word(mod_word),
+                "expected degree modifier '{mod_word}' to be guarded from dangling"
+            );
+        }
+
+        // Tight char limit near "the most" must push "the most" onto cue 2 with "important"
+        let rules = SegmentRules {
+            preset: SegmentPreset::Custom,
+            max_chars_per_line: 22,
+            max_lines: 1,
+            min_duration_ms: 600,
+            max_duration_ms: 5000,
+            max_cps: 18.0,
+            split_on_speaker_change: true,
+            dialogue_dashes: false,
+        };
+        let words = vec![
+            word(0, 350, "This"),
+            word(350, 550, "is"),
+            word(550, 800, "really"),
+            word(800, 1000, "the"),
+            word(1000, 1250, "most"),
+            word(1250, 1800, "important"),
+            word(1800, 2300, "decision."),
+        ];
+        let cues = segment_words(&words, &rules);
+        assert!(cues.len() >= 2, "expected multiple cues: {cues:?}");
+        assert!(
+            !cues[0].source_text.ends_with("most"),
+            "cue 0 must not end on degree modifier 'most': {cues:?}"
+        );
+        assert!(
+            cues.iter().any(|c| c.source_text.contains("most important")),
+            "'most important' must stay paired in the same cue: {cues:?}"
+        );
+    }
+
+    #[test]
+    fn collapses_spoken_stutters_while_preserving_intentional_emphases_and_speaker_turns() {
+        // 1. 3+ consecutive identical words collapse to 1 preserving widest start..end timing span
+        //    and leading capitalization while dropping intermediate stutter commas.
+        let words = vec![
+            word(100, 300, "I've,"),
+            word(320, 520, "I've,"),
+            word(550, 780, "I've"),
+            word(800, 1050, "seen"),
+            word(1050, 1250, "the"),
+            word(1260, 1450, "the"),
+            word(1470, 1700, "game"),
+            word(1700, 1900, "to"),
+            word(1920, 2100, "to"),
+            word(2120, 2400, "win."),
+        ];
+        let collapsed = collapse_spoken_stutters(&words);
+        let texts: Vec<&str> = collapsed.iter().map(|w| w.text.as_str()).collect();
+        assert_eq!(texts, vec!["I've", "seen", "the", "game", "to", "win."]);
+        assert_eq!(collapsed[0].start_ms, 100);
+        assert_eq!(collapsed[0].end_ms, 780);
+        assert_eq!(collapsed[2].start_ms, 1050);
+        assert_eq!(collapsed[2].end_ms, 1450);
+
+        // 2. Serbian short function word stutters collapse, while intentional emphases stay intact
+        let sr_words = vec![
+            word(0, 200, "Nego,"),
+            word(220, 420, "nego"),
+            word(450, 700, "te"),
+            word(710, 900, "te"),
+            word(920, 1200, "stvari,"),
+            word(1300, 1500, "Da,"),
+            word(1520, 1750, "da,"),
+            word(1800, 2000, "ne,"),
+            word(2020, 2250, "ne."),
+        ];
+        let sr_collapsed = collapse_spoken_stutters(&sr_words);
+        let sr_texts: Vec<&str> = sr_collapsed.iter().map(|w| w.text.as_str()).collect();
+        assert_eq!(
+            sr_texts,
+            vec!["Nego", "te", "stvari,", "Da,", "da,", "ne,", "ne."]
+        );
+
+        let en_emph = vec![
+            word(0, 200, "No,"),
+            word(220, 420, "no,"),
+            word(500, 700, "yes,"),
+            word(720, 950, "yes."),
+        ];
+        let en_collapsed = collapse_spoken_stutters(&en_emph);
+        let en_texts: Vec<&str> = en_collapsed.iter().map(|w| w.text.as_str()).collect();
+        assert_eq!(en_texts, vec!["No,", "no,", "yes,", "yes."]);
+
+        // 3. Never collapse across speaker_change boundaries
+        let mut cross_speaker = vec![word(0, 200, "the"), word(300, 500, "the")];
+        cross_speaker[1].speaker_change = true;
+        assert_eq!(collapse_spoken_stutters(&cross_speaker).len(), 2);
+
+        // 4. Wired into segment_words_with_options when remove_fillers == true, bypassed when false
+        let rules = SegmentRules::default();
+        let clean_cues = segment_words_with_options(&words, &rules, &[], false, true);
+        assert_eq!(clean_cues.len(), 1);
+        assert_eq!(clean_cues[0].source_text, "I've seen the game to win.");
+
+        let verbatim_cues = segment_words_with_options(&words, &rules, &[], false, false);
+        assert_eq!(verbatim_cues.len(), 1);
+        assert_eq!(
+            verbatim_cues[0].source_text.replace('\n', " "),
+            "I've, I've, I've seen the the game to to win."
         );
     }
 }

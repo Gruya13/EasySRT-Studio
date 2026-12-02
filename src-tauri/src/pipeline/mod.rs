@@ -435,6 +435,92 @@ fn annotate_speaker_changes(wav_path: &Path, whisper_out: &mut whisper::WhisperO
     }
 }
 
+const MAX_PROJECT_TOPIC_CONTEXT_CHARS: usize = 200;
+const MAX_COLLECTED_FILENAME_HINTS: usize = 12;
+
+fn push_unique_filename_hint(combined: &mut Vec<String>, hint: String) {
+    if combined.len() >= MAX_COLLECTED_FILENAME_HINTS {
+        return;
+    }
+    let trimmed = hint.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let lowered = trimmed.to_lowercase();
+    if !combined.iter().any(|h| h.to_lowercase() == lowered) {
+        combined.push(trimmed.to_string());
+    }
+}
+
+fn collect_filename_hints_for_media(input_path: &Path, clips: &[TimelineAudioClip]) -> Vec<String> {
+    let mut combined: Vec<String> = Vec::new();
+    for hint in whisper::extract_filename_hints(input_path) {
+        push_unique_filename_hint(&mut combined, hint);
+    }
+    for clip in clips {
+        if combined.len() >= MAX_COLLECTED_FILENAME_HINTS {
+            break;
+        }
+        for hint in whisper::extract_filename_hints(Path::new(&clip.audio_path)) {
+            push_unique_filename_hint(&mut combined, hint);
+        }
+    }
+    combined
+}
+
+fn format_bounded_filename_hints_line(hints: &[String], max_chars: usize) -> Option<String> {
+    const PREFIX: &str = "Filename entity hints: ";
+    if hints.is_empty() || max_chars <= PREFIX.len() + 2 {
+        return None;
+    }
+    let mut out = String::from(PREFIX);
+    let mut added = 0usize;
+    for hint in hints {
+        let clean = hint.trim();
+        if clean.is_empty() {
+            continue;
+        }
+        let sep = if added == 0 { "" } else { ", " };
+        if out.chars().count() + sep.len() + clean.chars().count() > max_chars {
+            break;
+        }
+        out.push_str(sep);
+        out.push_str(clean);
+        added += 1;
+    }
+    if added == 0 {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+fn build_project_topic_context(
+    user_topic: Option<&str>,
+    filename_hints: &[String],
+) -> Option<String> {
+    let clean_user = user_topic.map(str::trim).filter(|s| !s.is_empty());
+    match (clean_user, filename_hints.is_empty()) {
+        (Some(user), true) => Some(user.to_string()),
+        (Some(user), false) => {
+            let user_len = user.chars().count();
+            if user_len >= MAX_PROJECT_TOPIC_CONTEXT_CHARS {
+                return Some(user.to_string());
+            }
+            let remaining = MAX_PROJECT_TOPIC_CONTEXT_CHARS.saturating_sub(user_len + 1);
+            if let Some(hints_line) = format_bounded_filename_hints_line(filename_hints, remaining) {
+                Some(format!("{user}\n{hints_line}"))
+            } else {
+                Some(user.to_string())
+            }
+        }
+        (None, false) => {
+            format_bounded_filename_hints_line(filename_hints, MAX_PROJECT_TOPIC_CONTEXT_CHARS)
+        }
+        (None, true) => None,
+    }
+}
+
 struct TempWavGuard(std::path::PathBuf);
 
 impl Drop for TempWavGuard {
@@ -543,9 +629,10 @@ async fn transcribe_audio_with_flag(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToString::to_string);
+    let filename_hints = collect_filename_hints_for_media(input_path, &normalized_clips);
 
     let whisper_started = Instant::now();
-    let whisper_res = whisper::run_whisper_cli_with_topic(
+    let whisper_res = whisper::run_whisper_cli_with_topic_and_hints(
         &whisper_bin,
         &whisper_model,
         vad_model.as_deref(),
@@ -553,6 +640,7 @@ async fn transcribe_audio_with_flag(
         &options.source_language,
         &options.glossary,
         clean_topic_context.as_deref(),
+        &filename_hints,
         cancel_flag,
         |pct, detail| {
             emit_job_progress(app, job_id, JobPhase::Transcribing, pct, detail);
@@ -650,6 +738,9 @@ async fn transcribe_audio_with_flag(
         Vec::new()
     };
 
+    let project_topic_context =
+        build_project_topic_context(clean_topic_context.as_deref(), &filename_hints);
+
     let project = SubtitleProject {
         job_id: job_id.to_string(),
         audio_path: effective_audio_path,
@@ -664,7 +755,7 @@ async fn transcribe_audio_with_flag(
         cues,
         phase: JobPhase::Completed,
         completed_translation_batches: 0,
-        topic_context: clean_topic_context,
+        topic_context: project_topic_context,
         completed_translation_style: None,
         timeline_clips: persisted_clips,
         error_message: None,
@@ -854,8 +945,23 @@ async fn execute_llm_operation_with_brief(
         .await
         {
             Ok(brief) => {
-                if project.topic_context.is_none() && brief.topic.is_some() {
-                    project.topic_context = brief.topic;
+                if let Some(probed_topic) = brief.topic {
+                    match project.topic_context.as_deref() {
+                        None => {
+                            project.topic_context = Some(probed_topic);
+                        }
+                        Some(existing) if existing.starts_with("Filename entity hints: ") => {
+                            let existing_hints: Vec<String> = existing
+                                .trim_start_matches("Filename entity hints: ")
+                                .split(',')
+                                .map(|s| s.trim().to_string())
+                                .filter(|s| !s.is_empty())
+                                .collect();
+                            project.topic_context =
+                                build_project_topic_context(Some(&probed_topic), &existing_hints);
+                        }
+                        _ => {}
+                    }
                 }
                 if !brief.domain_glossary.is_empty() {
                     merged_glossary = Some(translator::merge_glossaries(
@@ -2662,6 +2768,7 @@ http.server.HTTPServer(("127.0.0.1", port), Handler).serve_forever()
             SegmentRules {
                 preset: SegmentPreset::Standard,
                 split_on_speaker_change: true,
+                dialogue_dashes: false,
                 ..SegmentRules::default()
             },
         )
@@ -2676,6 +2783,7 @@ http.server.HTTPServer(("127.0.0.1", port), Handler).serve_forever()
             SegmentRules {
                 preset: SegmentPreset::Standard,
                 split_on_speaker_change: false,
+                dialogue_dashes: false,
                 ..SegmentRules::default()
             },
         )
@@ -2966,9 +3074,64 @@ http.server.HTTPServer(("127.0.0.1", port), Handler).serve_forever()
             dashed.cues
         );
 
-        let plain = resegment_project(project, SegmentRules::default()).unwrap();
+        let plain = resegment_project(
+            project,
+            SegmentRules {
+                dialogue_dashes: false,
+                ..SegmentRules::default()
+            },
+        )
+        .unwrap();
         assert!(!plain.options.segment_rules.dialogue_dashes);
         assert!(plain.cues.iter().all(|c| !c.source_text.starts_with("- ")));
+    }
+
+    #[test]
+    fn collects_and_bounds_filename_entity_hints_for_project_topic_context() {
+        let clips = vec![
+            TimelineAudioClip {
+                clip_id: "c1".to_string(),
+                audio_path: "/media/20261202_FIBA_Nikola_Jokić-ep01.mp4".to_string(),
+                audio_file_name: "20261202_FIBA_Nikola_Jokić-ep01.mp4".to_string(),
+                timeline_start_ms: 0,
+                duration_ms: 1000,
+                gap_before_ms: 0,
+            },
+            TimelineAudioClip {
+                clip_id: "c2".to_string(),
+                audio_path: "/media/Podcast_#2_KSS_i_Bogdan_Bogdanović.mp4".to_string(),
+                audio_file_name: "Podcast_#2_KSS_i_Bogdan_Bogdanović.mp4".to_string(),
+                timeline_start_ms: 1000,
+                duration_ms: 1000,
+                gap_before_ms: 0,
+            },
+        ];
+        let hints = collect_filename_hints_for_media(
+            Path::new("/media/20261202_FIBA_Nikola_Jokić-ep01.mp4"),
+            &clips,
+        );
+        assert_eq!(
+            hints,
+            vec!["FIBA", "Nikola Jokić", "KSS", "Bogdan Bogdanović"]
+        );
+
+        let hints_only = build_project_topic_context(None, &hints).unwrap();
+        assert_eq!(
+            hints_only,
+            "Filename entity hints: FIBA, Nikola Jokić, KSS, Bogdan Bogdanović"
+        );
+        assert!(hints_only.chars().count() <= MAX_PROJECT_TOPIC_CONTEXT_CHARS);
+
+        let combined = build_project_topic_context(Some("Basketball press conference"), &hints).unwrap();
+        assert!(combined.starts_with("Basketball press conference\nFilename entity hints: "));
+        assert!(combined.contains("FIBA"));
+        assert!(combined.chars().count() <= MAX_PROJECT_TOPIC_CONTEXT_CHARS);
+
+        // Long user topic stays intact and caps hints cleanly within MAX_PROJECT_TOPIC_CONTEXT_CHARS
+        let long_topic = "Extended multi-speaker podcast panel covering regional sports analytics, coaching strategy, travel schedules, and media relations across the season";
+        let bounded = build_project_topic_context(Some(long_topic), &hints).unwrap();
+        assert!(bounded.starts_with(long_topic));
+        assert!(bounded.chars().count() <= MAX_PROJECT_TOPIC_CONTEXT_CHARS);
     }
 
     #[tokio::test]

@@ -117,6 +117,422 @@ pub fn validate_whisper_lang(lang: &str) -> Result<&str> {
 
 const MAX_WHISPER_PROMPT_CHARS: usize = 400;
 const MAX_WHISPER_TOPIC_WITH_GLOSSARY_CHARS: usize = 160;
+const MAX_FILENAME_HINTS: usize = 12;
+
+fn is_episode_or_timestamp_token(token: &str) -> bool {
+    if token.is_empty() {
+        return true;
+    }
+    let lower = token.to_ascii_lowercase();
+    if lower.chars().all(|c| c.is_ascii_digit()) {
+        return true;
+    }
+    if lower.chars().any(|c| c.is_ascii_digit())
+        && lower
+            .chars()
+            .all(|c| c.is_ascii_digit() || matches!(c, 'h' | 'm' | 's'))
+    {
+        return true;
+    }
+    for prefix in ["ep", "episode", "epizoda", "part", "pt", "v"] {
+        if let Some(rest) = lower.strip_prefix(prefix) {
+            if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()) {
+                return true;
+            }
+        }
+    }
+    if let Some(rest) = lower.strip_prefix('s') {
+        if let Some((season, ep)) = rest.split_once('e') {
+            let ep_digits = ep.trim_end_matches(|c: char| c.is_ascii_alphabetic());
+            if !season.is_empty()
+                && season.chars().all(|c| c.is_ascii_digit())
+                && !ep_digits.is_empty()
+                && ep_digits.chars().all(|c| c.is_ascii_digit())
+                && ep.len().saturating_sub(ep_digits.len()) <= 1
+            {
+                return true;
+            }
+        } else if (1..=3).contains(&rest.len()) && rest.chars().all(|c| c.is_ascii_digit()) {
+            return true;
+        }
+    }
+    if let Some(rest) = lower.strip_prefix('e') {
+        if (1..=4).contains(&rest.len()) && rest.chars().all(|c| c.is_ascii_digit()) {
+            return true;
+        }
+    }
+    if let Some((left, right)) = lower.split_once('x') {
+        if !left.is_empty()
+            && !right.is_empty()
+            && left.chars().all(|c| c.is_ascii_digit())
+            && right.chars().all(|c| c.is_ascii_digit())
+        {
+            return true;
+        }
+    }
+    if let Some(num) = lower
+        .strip_suffix("fps")
+        .or_else(|| lower.strip_suffix('p'))
+        .or_else(|| lower.strip_suffix('k'))
+    {
+        if !num.is_empty() && num.chars().all(|c| c.is_ascii_digit()) {
+            return true;
+        }
+    }
+    matches!(lower.as_str(), "x264" | "x265" | "h264" | "h265")
+}
+
+fn is_filename_stopword(token: &str) -> bool {
+    let lower = token.to_lowercase();
+    matches!(
+        lower.as_str(),
+        // English sentence-initial, function, and generic media title words
+        "the"
+            | "a"
+            | "an"
+            | "and"
+            | "or"
+            | "but"
+            | "for"
+            | "with"
+            | "from"
+            | "into"
+            | "about"
+            | "after"
+            | "before"
+            | "between"
+            | "under"
+            | "over"
+            | "how"
+            | "what"
+            | "why"
+            | "when"
+            | "where"
+            | "who"
+            | "whom"
+            | "whose"
+            | "which"
+            | "that"
+            | "this"
+            | "these"
+            | "those"
+            | "there"
+            | "here"
+            | "is"
+            | "are"
+            | "was"
+            | "were"
+            | "be"
+            | "been"
+            | "have"
+            | "has"
+            | "had"
+            | "do"
+            | "does"
+            | "did"
+            | "will"
+            | "would"
+            | "can"
+            | "could"
+            | "should"
+            | "may"
+            | "might"
+            | "must"
+            | "not"
+            | "yes"
+            | "no"
+            | "our"
+            | "your"
+            | "his"
+            | "her"
+            | "their"
+            | "its"
+            | "new"
+            | "old"
+            | "big"
+            | "best"
+            | "top"
+            | "full"
+            | "live"
+            | "official"
+            | "interview"
+            | "podcast"
+            | "episode"
+            | "part"
+            | "video"
+            | "audio"
+            | "clip"
+            | "short"
+            | "shorts"
+            | "reel"
+            | "reels"
+            | "highlight"
+            | "highlights"
+            | "review"
+            | "explained"
+            | "breaking"
+            | "news"
+            | "update"
+            | "vs"
+            // Serbian Latin sentence-initial, function, and generic media title words
+            | "ovo"
+            | "evo"
+            | "to"
+            | "taj"
+            | "ta"
+            | "ono"
+            | "onaj"
+            | "ona"
+            | "on"
+            | "oni"
+            | "one"
+            | "ovaj"
+            | "ova"
+            | "ovi"
+            | "ove"
+            | "kako"
+            | "šta"
+            | "sta"
+            | "što"
+            | "sto"
+            | "zašto"
+            | "zasto"
+            | "kada"
+            | "kad"
+            | "gde"
+            | "gdje"
+            | "kuda"
+            | "odakle"
+            | "ko"
+            | "koga"
+            | "kome"
+            | "koji"
+            | "koja"
+            | "koje"
+            | "koliko"
+            | "da"
+            | "ne"
+            | "ni"
+            | "niti"
+            | "ali"
+            | "ili"
+            | "jer"
+            | "ako"
+            | "dok"
+            | "nego"
+            | "već"
+            | "vec"
+            | "na"
+            | "za"
+            | "od"
+            | "sa"
+            | "iz"
+            | "po"
+            | "ka"
+            | "kroz"
+            | "bez"
+            | "pre"
+            | "posle"
+            | "nakon"
+            | "tokom"
+            | "zbog"
+            | "protiv"
+            | "između"
+            | "izmedju"
+            | "pojavio"
+            | "pojavila"
+            | "pojavilo"
+            | "oglasio"
+            | "oglasila"
+            | "oglasili"
+            | "otkrio"
+            | "otkrila"
+            | "otkrili"
+            | "rekao"
+            | "rekla"
+            | "rekli"
+            | "izjavio"
+            | "izjavila"
+            | "izjavili"
+            | "dobre"
+            | "dobra"
+            | "dobar"
+            | "dobro"
+            | "loše"
+            | "lose"
+            | "loša"
+            | "losa"
+            | "loš"
+            | "los"
+            | "vesti"
+            | "vest"
+            | "intervju"
+            | "podkast"
+            | "epizoda"
+            | "snimak"
+            | "uživo"
+            | "uzivo"
+            | "ceo"
+            | "cela"
+            | "celo"
+            | "sve"
+            | "svi"
+            | "svaka"
+            | "svaki"
+            | "moj"
+            | "moja"
+            | "naš"
+            | "nas"
+            | "naša"
+            | "nasa"
+            // Serbian Cyrillic equivalents
+            | "ово"
+            | "ево"
+            | "то"
+            | "како"
+            | "шта"
+            | "што"
+            | "зашто"
+            | "када"
+            | "кад"
+            | "где"
+            | "гдје"
+            | "ко"
+            | "који"
+            | "која"
+            | "које"
+            | "да"
+            | "је"
+            | "су"
+            | "не"
+            | "али"
+            | "или"
+            | "на"
+            | "за"
+            | "од"
+            | "до"
+            | "са"
+            | "из"
+            | "по"
+            | "вести"
+            | "интервју"
+            | "подкаст"
+            | "епизода"
+            | "добре"
+            | "лоше"
+            | "појавио"
+            | "појавила"
+            | "огласио"
+            | "огласила"
+            | "огласили"
+    )
+}
+
+fn is_uppercase_acronym(token: &str) -> bool {
+    let len = token.chars().count();
+    (2..=6).contains(&len)
+        && token
+            .chars()
+            .all(|c| c.is_alphabetic() && c.is_uppercase())
+}
+
+fn is_capitalized_proper_word(token: &str) -> bool {
+    let mut chars = token.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    first.is_alphabetic() && first.is_uppercase() && chars.any(|c| c.is_lowercase())
+}
+
+fn push_unique_filename_hint(hints: &mut Vec<String>, candidate: String) {
+    if hints.len() >= MAX_FILENAME_HINTS {
+        return;
+    }
+    let trimmed = candidate.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let lowered = trimmed.to_lowercase();
+    if !hints.iter().any(|existing| existing.to_lowercase() == lowered) {
+        hints.push(trimmed.to_string());
+    }
+}
+
+/// Extracts generic proper-noun phrases and 2–6 character uppercase acronyms from a media
+/// filename stem (stripping extensions, episode markers, dates/timestamps, separators, and
+/// common SR/EN sentence-initial stop-words), deduplicated and bounded to at most 12 hints.
+pub fn extract_filename_hints(audio_path: &Path) -> Vec<String> {
+    let Some(raw_stem) = audio_path.file_stem().and_then(|s| s.to_str()) else {
+        return Vec::new();
+    };
+
+    let normalized_breaks = raw_stem
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .replace(" - ", "|")
+        .replace(" – ", "|")
+        .replace(" — ", "|");
+
+    let mut hints: Vec<String> = Vec::new();
+    for segment in normalized_breaks.split(['|', '(', ')', '[', ']', '{', '}', ',', ';', ':', '/', '\\', '!', '?']) {
+        let cleaned_seg: String = segment
+            .chars()
+            .map(|c| match c {
+                '_' | '-' | '–' | '—' | '.' => ' ',
+                _ => c,
+            })
+            .collect();
+
+        let mut phrase_buf: Vec<String> = Vec::new();
+        let flush_phrase = |buf: &mut Vec<String>, out: &mut Vec<String>| {
+            if !buf.is_empty() {
+                push_unique_filename_hint(out, buf.join(" "));
+                buf.clear();
+            }
+        };
+
+        for raw_tok in cleaned_seg.split_whitespace() {
+            if hints.len() >= MAX_FILENAME_HINTS {
+                break;
+            }
+            if let Some(after_hash) = raw_tok.strip_prefix('#') {
+                if !after_hash.is_empty() && after_hash.chars().all(|c| c.is_ascii_digit()) {
+                    flush_phrase(&mut phrase_buf, &mut hints);
+                    continue;
+                }
+            }
+
+            let tok = raw_tok.trim_matches(|c: char| !c.is_alphanumeric());
+            if tok.chars().count() < 2
+                || is_episode_or_timestamp_token(tok)
+                || is_filename_stopword(tok)
+            {
+                flush_phrase(&mut phrase_buf, &mut hints);
+                continue;
+            }
+
+            if is_uppercase_acronym(tok) {
+                flush_phrase(&mut phrase_buf, &mut hints);
+                push_unique_filename_hint(&mut hints, tok.to_string());
+            } else if is_capitalized_proper_word(tok) {
+                phrase_buf.push(tok.to_string());
+                if phrase_buf.len() >= 4 {
+                    flush_phrase(&mut phrase_buf, &mut hints);
+                }
+            } else {
+                flush_phrase(&mut phrase_buf, &mut hints);
+            }
+        }
+
+        flush_phrase(&mut phrase_buf, &mut hints);
+        if hints.len() >= MAX_FILENAME_HINTS {
+            break;
+        }
+    }
+
+    hints
+}
 
 fn sanitize_whisper_prompt(raw: &str) -> Option<String> {
     let cleaned: String = raw
@@ -233,13 +649,48 @@ pub fn build_whisper_prompt(glossary: &BTreeMap<String, String>) -> Option<Strin
     }
 }
 
-/// Builds a Whisper `--prompt` string combining optional probed `topic_context`, glossary terms,
-/// and a minimal language-matched punctuation style primer, strictly bounded to `<= 400` chars
-/// with an alphanumeric prefix so `--prompt` can never be parsed as a CLI flag (`V05-M3`).
-pub fn build_whisper_prompt_for_lang_with_topic(
+fn collect_sanitized_filename_hints(
+    filename_hints: &[String],
+    existing_terms: &[String],
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in filename_hints {
+        let cleaned: String = raw
+            .chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect::<String>()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let trimmed = cleaned
+            .trim_start_matches(|c: char| !c.is_alphanumeric())
+            .trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let lowered = trimmed.to_lowercase();
+        let dup_existing = existing_terms
+            .iter()
+            .any(|t| t.to_lowercase() == lowered);
+        let dup_out = out
+            .iter()
+            .any(|t: &String| t.to_lowercase() == lowered);
+        if !dup_existing && !dup_out {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
+}
+
+/// Builds a Whisper `--prompt` string combining optional probed `topic_context`, explicit user
+/// glossary terms (higher priority), lower-priority `filename_hints`, and a minimal
+/// language-matched punctuation style primer, strictly bounded to `<= 400` chars with an
+/// alphanumeric prefix so `--prompt` can never be parsed as a CLI flag (`V05-M3`).
+pub fn build_whisper_prompt_for_lang_with_hints(
     lang: &str,
     glossary: &BTreeMap<String, String>,
     topic_context: Option<&str>,
+    filename_hints: &[String],
 ) -> Option<String> {
     let clean_topic = topic_context.and_then(|raw| {
         let no_ctrl: String = raw
@@ -258,7 +709,9 @@ pub fn build_whisper_prompt_for_lang_with_topic(
         }
     });
 
-    let glossary_terms = collect_sanitized_glossary_terms(glossary);
+    let mut combined_terms = collect_sanitized_glossary_terms(glossary);
+    let hint_terms = collect_sanitized_filename_hints(filename_hints, &combined_terms);
+    combined_terms.extend(hint_terms);
 
     let primary = lang
         .trim()
@@ -279,12 +732,12 @@ pub fn build_whisper_prompt_for_lang_with_topic(
         _ => None,
     };
 
-    match (clean_topic, glossary_terms.is_empty(), primer) {
+    match (clean_topic, combined_terms.is_empty(), primer) {
         (Some(topic), false, _) => {
             let bounded_topic = cap_at_word_boundary(&topic, MAX_WHISPER_TOPIC_WITH_GLOSSARY_CHARS);
             let topic_prefix = format!("Topic: {bounded_topic}. ");
             let remaining = MAX_WHISPER_PROMPT_CHARS.saturating_sub(topic_prefix.chars().count());
-            if let Some(glossary_part) = format_bounded_glossary_section(&glossary_terms, remaining)
+            if let Some(glossary_part) = format_bounded_glossary_section(&combined_terms, remaining)
             {
                 sanitize_whisper_prompt(&format!("{topic_prefix}{glossary_part}"))
             } else {
@@ -293,10 +746,24 @@ pub fn build_whisper_prompt_for_lang_with_topic(
         }
         (Some(topic), true, Some(p)) => sanitize_whisper_prompt(&format!("Topic: {topic}. {p}")),
         (Some(topic), true, None) => sanitize_whisper_prompt(&format!("Topic: {topic}.")),
-        (None, false, _) => build_whisper_prompt(glossary),
+        (None, false, _) => {
+            format_bounded_glossary_section(&combined_terms, MAX_WHISPER_PROMPT_CHARS)
+                .and_then(|section| sanitize_whisper_prompt(&section))
+        }
         (None, true, Some(p)) => sanitize_whisper_prompt(p),
         (None, true, None) => None,
     }
+}
+
+/// Builds a Whisper `--prompt` string combining optional probed `topic_context`, glossary terms,
+/// and a minimal language-matched punctuation style primer, strictly bounded to `<= 400` chars
+/// with an alphanumeric prefix so `--prompt` can never be parsed as a CLI flag (`V05-M3`).
+pub fn build_whisper_prompt_for_lang_with_topic(
+    lang: &str,
+    glossary: &BTreeMap<String, String>,
+    topic_context: Option<&str>,
+) -> Option<String> {
+    build_whisper_prompt_for_lang_with_hints(lang, glossary, topic_context, &[])
 }
 
 /// Builds a Whisper `--prompt` string: uses the punctuated user glossary when non-empty,
@@ -1178,6 +1645,7 @@ struct WhisperProcessSpec<'a> {
     lang: &'a str,
     glossary: &'a BTreeMap<String, String>,
     topic_context: Option<&'a str>,
+    filename_hints: &'a [String],
     cancel_flag: &'a Arc<AtomicBool>,
     tick_base_progress: f64,
     emit_progress: bool,
@@ -1380,9 +1848,12 @@ where
         }
     }
 
-    if let Some(prompt) =
-        build_whisper_prompt_for_lang_with_topic(validated_lang, spec.glossary, spec.topic_context)
-    {
+    if let Some(prompt) = build_whisper_prompt_for_lang_with_hints(
+        validated_lang,
+        spec.glossary,
+        spec.topic_context,
+        spec.filename_hints,
+    ) {
         cmd.arg("--prompt").arg(prompt);
     }
 
@@ -1497,6 +1968,7 @@ async fn transcribe_wav_slice(
                 lang,
                 glossary,
                 topic_context: None,
+                filename_hints: &[],
                 cancel_flag,
                 tick_base_progress: 88.0,
                 emit_progress: false,
@@ -1821,6 +2293,7 @@ async fn decode_wav_silent(
             lang,
             glossary,
             topic_context: None,
+            filename_hints: &[],
             cancel_flag,
             tick_base_progress: 89.0,
             emit_progress: false,
@@ -2219,6 +2692,7 @@ async fn execute_whisper_once<F>(
     source_language: &str,
     glossary: &BTreeMap<String, String>,
     topic_context: Option<&str>,
+    filename_hints: &[String],
     cancel_flag: &Arc<AtomicBool>,
     on_progress: &mut F,
 ) -> std::result::Result<WhisperOutput, WhisperExecError>
@@ -2240,6 +2714,7 @@ where
                 lang: trimmed,
                 glossary,
                 topic_context,
+                filename_hints,
                 cancel_flag,
                 tick_base_progress: 15.0,
                 emit_progress: true,
@@ -2297,6 +2772,7 @@ where
             lang: effective_lang,
             glossary,
             topic_context,
+            filename_hints,
             cancel_flag,
             tick_base_progress: 15.0,
             emit_progress: true,
@@ -2342,6 +2818,7 @@ where
                         lang: forced,
                         glossary,
                         topic_context,
+                        filename_hints,
                         cancel_flag,
                         tick_base_progress: 15.0,
                         emit_progress: true,
@@ -2426,6 +2903,39 @@ pub async fn run_whisper_cli_with_topic<F>(
     glossary: &BTreeMap<String, String>,
     topic_context: Option<&str>,
     cancel_flag: &Arc<AtomicBool>,
+    on_progress: F,
+) -> Result<WhisperOutput>
+where
+    F: FnMut(f64, String),
+{
+    run_whisper_cli_with_topic_and_hints(
+        whisper_bin,
+        whisper_model_path,
+        vad_model_path,
+        wav_path,
+        source_language,
+        glossary,
+        topic_context,
+        &[],
+        cancel_flag,
+        on_progress,
+    )
+    .await
+}
+
+/// Runs `whisper-cli` on a 16 kHz mono WAV file with optional sanitized topic context and
+/// lower-priority filename entity hints (`V05-M3`).
+#[allow(clippy::too_many_arguments)]
+pub async fn run_whisper_cli_with_topic_and_hints<F>(
+    whisper_bin: &Path,
+    whisper_model_path: &Path,
+    vad_model_path: Option<&Path>,
+    wav_path: &Path,
+    source_language: &str,
+    glossary: &BTreeMap<String, String>,
+    topic_context: Option<&str>,
+    filename_hints: &[String],
+    cancel_flag: &Arc<AtomicBool>,
     mut on_progress: F,
 ) -> Result<WhisperOutput>
 where
@@ -2505,6 +3015,7 @@ where
         source_language,
         glossary,
         topic_context,
+        filename_hints,
         cancel_flag,
         &mut on_progress,
     )
@@ -2534,6 +3045,7 @@ where
                         source_language,
                         glossary,
                         topic_context,
+                        filename_hints,
                         cancel_flag,
                         &mut on_progress,
                     )
@@ -2744,6 +3256,97 @@ mod tests {
         assert!(combined.contains("Gudurić"));
         assert!(combined.contains("Efes"));
         assert!(combined.chars().count() <= MAX_WHISPER_PROMPT_CHARS);
+    }
+
+    #[test]
+    fn extract_filename_hints_handles_acronyms_serbian_diacritics_and_stopwords_generically() {
+        // 1. Acronyms + Serbian diacritics + episode markers + timestamps + stop-words
+        let hints = extract_filename_hints(Path::new(
+            "/media/20261202_Podcast_#4_Oglasili_se_Željko_Obradović_i_KSS_o_ABA_ep01_(S01E02).mkv",
+        ));
+        assert_eq!(hints, vec!["Željko Obradović", "KSS", "ABA"]);
+
+        // 2. Sentence-initial SR/EN stop-words skipped while preserving entities & multi-word names
+        let sr_headline = extract_filename_hints(Path::new(
+            "Ovo je razlog - Pojavio se Novak Đoković u Novom Sadu, Dobre vesti za EU i FIBA.mp4",
+        ));
+        assert_eq!(
+            sr_headline,
+            vec!["Novak Đoković", "Novom Sadu", "EU", "FIBA"]
+        );
+
+        let en_interview = extract_filename_hints(Path::new(
+            "How OpenAI and NVIDIA shape AI Strategy - Interview with Sam Altman [2026-12-02].wav",
+        ));
+        assert_eq!(
+            en_interview,
+            vec!["OpenAI", "NVIDIA", "AI", "Strategy", "Sam Altman"]
+        );
+
+        // 3. Pure technical / numeric / lowercase / generic filenames produce no hints
+        assert!(extract_filename_hints(Path::new("/tmp/20261202_19-30-00_1080p_final_v2.mp4")).is_empty());
+        assert!(extract_filename_hints(Path::new("/tmp/podcast_interview_episode_#12.wav")).is_empty());
+
+        // 4. Deduplication (case-insensitive) and max bound (12 terms)
+        let many = (1..=20)
+            .map(|i| format!("Entity{i} Name{i}"))
+            .collect::<Vec<_>>()
+            .join(" - ");
+        let bounded = extract_filename_hints(Path::new(&format!(
+            "FIBA - fiba - Nikola Jokić - Nikola Jokić - {many}.mp4"
+        )));
+        assert_eq!(bounded.len(), MAX_FILENAME_HINTS);
+        assert_eq!(bounded[0], "FIBA");
+        assert_eq!(bounded[1], "Nikola Jokić");
+        assert!(!bounded[1..].iter().any(|h| h.eq_ignore_ascii_case("fiba")));
+    }
+
+    #[test]
+    fn whisper_prompt_places_filename_hints_behind_explicit_user_glossary_within_budget() {
+        let mut glossary = BTreeMap::new();
+        // Fill ~360 chars with explicit user glossary terms so filename hints only fit in remaining
+        // budget or get truncated first without ever displacing user terms.
+        for i in 0..14 {
+            let term = format!("UserGlossaryTerm{i:02}Alpha");
+            glossary.insert(term.clone(), term);
+        }
+
+        let hints = vec![
+            "FilenameEntityOne".to_string(),
+            "UserGlossaryTerm00Alpha".to_string(), // duplicate of explicit glossary term
+            "FilenameEntityTwo".to_string(),
+            "VeryLongLowerPriorityFilenameHintThatExceedsRemainingBudget".to_string(),
+        ];
+
+        let prompt = build_whisper_prompt_for_lang_with_hints("sr", &glossary, None, &hints).unwrap();
+        assert!(prompt.chars().count() <= MAX_WHISPER_PROMPT_CHARS);
+        for i in 0..14 {
+            let term = format!("UserGlossaryTerm{i:02}Alpha");
+            assert!(
+                prompt.contains(&term),
+                "explicit user glossary term '{term}' must never be displaced: {prompt}"
+            );
+        }
+        assert!(
+            prompt.contains("FilenameEntityOne"),
+            "expected first filename hint to fit in remaining budget: {prompt}"
+        );
+        assert!(
+            !prompt.contains("VeryLongLowerPriorityFilenameHintThatExceedsRemainingBudget"),
+            "excess lower-priority filename hint must yield to 400-char budget: {prompt}"
+        );
+
+        // When glossary is empty and hints are present, hints populate the prompt cleanly
+        let empty = BTreeMap::new();
+        let hints_only = build_whisper_prompt_for_lang_with_hints(
+            "sr",
+            &empty,
+            Some("Sports press conference"),
+            &["FIBA".to_string(), "Nikola Jokić".to_string()],
+        )
+        .unwrap();
+        assert!(hints_only.starts_with("Topic: Sports press conference."));
+        assert!(hints_only.contains("Glossary: FIBA, Nikola Jokić."));
     }
 
     #[tokio::test]
