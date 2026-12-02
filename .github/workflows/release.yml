@@ -220,6 +220,53 @@ jobs:
           npm test
           cargo test --manifest-path src-tauri/Cargo.toml
 
+      - name: Diagnose Windows test binary DLL imports
+        if: failure() && matrix.platform == 'windows-latest'
+        shell: pwsh
+        run: |
+          $exe = Get-ChildItem -Path "src-tauri\target\debug" -Recurse -Filter "easysrt_studio_lib-*.exe" -File | Select-Object -First 1
+          if (-not $exe) { Write-Output "No test exe found"; exit 0 }
+          Write-Output "Test EXE: $($exe.FullName)"
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1
+          $dumpbin = Get-ChildItem -Path (Join-Path $vsPath "VC\Tools\MSVC") -Recurse -Filter "dumpbin.exe" -File | Where-Object { $_.FullName -match 'Hostx64\\x64' } | Select-Object -First 1
+          if (-not $dumpbin) { Write-Output "dumpbin not found"; exit 0 }
+          $env:PATH = "$($exe.DirectoryName);$PWD\src-tauri\target\debug;$PWD\src-tauri\target\debug\deps;$env:PATH"
+          & $dumpbin.FullName /dependents $exe.FullName
+          $importsText = & $dumpbin.FullName /imports $exe.FullName | Out-String
+          $importsText | Out-File -FilePath "$env:TEMP\imports.txt" -Encoding utf8
+          python -c @"
+          import ctypes, re
+          k32 = ctypes.WinDLL('kernel32', use_last_error=True)
+          k32.LoadLibraryW.restype = ctypes.c_void_p
+          k32.GetProcAddress.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+          k32.GetProcAddress.restype = ctypes.c_void_p
+          k32.GetModuleFileNameW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_uint32]
+          txt = open(r'$env:TEMP\imports.txt', encoding='utf-8-sig').read()
+          cur_dll = None
+          cur_h = None
+          for line in txt.splitlines():
+              m_dll = re.match(r'^\s{4}(\S+\.dll)\s*$', line, re.I)
+              if m_dll:
+                  cur_dll = m_dll.group(1)
+                  cur_h = k32.LoadLibraryW(cur_dll)
+                  if not cur_h:
+                      print(f'MISSING DLL: {cur_dll} err={ctypes.get_last_error()}')
+                  else:
+                      buf = ctypes.create_unicode_buffer(512)
+                      k32.GetModuleFileNameW(cur_h, buf, 512)
+                      print(f'LOADED {cur_dll} -> {buf.value}')
+                  continue
+              if cur_dll and cur_h:
+                  m_fn = re.match(r'^\s+[0-9A-F]+\s+(\S+)\s*$', line)
+                  if m_fn:
+                      fn = m_fn.group(1)
+                      if not fn.startswith('Ordinal'):
+                          addr = k32.GetProcAddress(cur_h, fn.encode('ascii'))
+                          if not addr:
+                              print(f'  MISSING ENTRYPOINT: {cur_dll} ! {fn}')
+          "@
+
       - name: Stage Windows MSVC Runtime DLLs
         if: matrix.platform == 'windows-latest'
         shell: pwsh
