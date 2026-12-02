@@ -385,6 +385,20 @@ fn is_filename_stopword(token: &str) -> bool {
             | "nas"
             | "naša"
             | "nasa"
+            // Honorific titles that cause speaker-label prompt leakage when prefixed to names
+            | "dr"
+            | "prof"
+            | "mr"
+            | "mrs"
+            | "ms"
+            | "ing"
+            | "doc"
+            | "gdin"
+            | "gđa"
+            | "gdja"
+            | "др"
+            | "проф"
+            | "мр"
             // Serbian Cyrillic equivalents
             | "ово"
             | "ево"
@@ -472,7 +486,8 @@ pub fn extract_filename_hints(audio_path: &Path) -> Vec<String> {
         .collect::<String>()
         .replace(" - ", "|")
         .replace(" – ", "|")
-        .replace(" — ", "|");
+        .replace(" — ", "|")
+        .replace("_ ", "|");
 
     let mut hints: Vec<String> = Vec::new();
     for segment in normalized_breaks.split(['|', '(', ')', '[', ']', '{', '}', ',', ';', ':', '/', '\\', '!', '?']) {
@@ -535,9 +550,19 @@ pub fn extract_filename_hints(audio_path: &Path) -> Vec<String> {
 }
 
 fn sanitize_whisper_prompt(raw: &str) -> Option<String> {
+    // Never pass colons (`:`) into whisper-cli --prompt: whisper.cpp treats `Name:` or `Topic:`
+    // patterns as dialogue script headers and hallucinates `Speaker Name:` prefixes in output.
     let cleaned: String = raw
         .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
+        .map(|c| {
+            if c.is_control() {
+                ' '
+            } else if c == ':' {
+                ','
+            } else {
+                c
+            }
+        })
         .collect();
     let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
     let no_leading_dash = collapsed
@@ -612,11 +637,10 @@ fn cap_at_word_boundary(text: &str, max_chars: usize) -> String {
 }
 
 fn format_bounded_glossary_section(terms: &[String], max_chars: usize) -> Option<String> {
-    if terms.is_empty() || max_chars <= "Glossary: .".len() {
+    if terms.is_empty() || max_chars <= 2 {
         return None;
     }
-    let prefix = "Glossary: ";
-    let mut out = String::from(prefix);
+    let mut out = String::new();
     let mut added = 0usize;
     for term in terms {
         let sep = if added == 0 { "" } else { ", " };
@@ -629,7 +653,7 @@ fn format_bounded_glossary_section(terms: &[String], max_chars: usize) -> Option
         added += 1;
     }
     if added == 0 {
-        let first = cap_at_word_boundary(&terms[0], max_chars.saturating_sub(prefix.len() + 1));
+        let first = cap_at_word_boundary(&terms[0], max_chars.saturating_sub(1));
         if first.is_empty() {
             return None;
         }
@@ -639,20 +663,68 @@ fn format_bounded_glossary_section(terms: &[String], max_chars: usize) -> Option
     Some(out)
 }
 
-/// Formats the user's glossary terms into a concise `--prompt` string for Whisper.
+/// Formats the user's glossary terms into a concise, colon-free `--prompt` string for Whisper.
 pub fn build_whisper_prompt(glossary: &BTreeMap<String, String>) -> Option<String> {
     let terms = collect_sanitized_glossary_terms(glossary);
     if terms.is_empty() {
         None
     } else {
-        sanitize_whisper_prompt(&format!("Glossary: {}.", terms.join(", ")))
+        sanitize_whisper_prompt(&format!("{}.", terms.join(", ")))
     }
+}
+
+fn contains_slavic_or_cyrillic_hint_script(text: &str) -> bool {
+    text.chars().any(|c| {
+        matches!(c, 'č' | 'ć' | 'ž' | 'š' | 'đ' | 'Č' | 'Ć' | 'Ž' | 'Š' | 'Đ')
+            || ('\u{0400}'..='\u{04FF}').contains(&c)
+    })
+}
+
+fn contains_cyrillic(text: &str) -> bool {
+    text.chars()
+        .any(|c| ('\u{0400}'..='\u{04FF}').contains(&c))
+}
+
+fn fold_slavic_latin_to_ascii(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            'č' | 'ć' => out.push('c'),
+            'Č' | 'Ć' => out.push('C'),
+            'š' => out.push('s'),
+            'Š' => out.push('S'),
+            'ž' => out.push('z'),
+            'Ž' => out.push('Z'),
+            'đ' => out.push_str("dj"),
+            'Đ' => out.push_str("Dj"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+fn strip_leading_honorific_words(phrase: &str) -> String {
+    let mut words: Vec<&str> = phrase.split_whitespace().collect();
+    while let Some(&first) = words.first() {
+        let stem = first.trim_end_matches('.').to_lowercase();
+        if matches!(
+            stem.as_str(),
+            "dr" | "prof" | "mr" | "mrs" | "ms" | "ing" | "doc" | "gdin" | "gđa" | "gdja" | "др" | "проф" | "мр"
+        ) {
+            words.remove(0);
+        } else {
+            break;
+        }
+    }
+    words.join(" ")
 }
 
 fn collect_sanitized_filename_hints(
     filename_hints: &[String],
     existing_terms: &[String],
+    primary_lang: &str,
 ) -> Vec<String> {
+    let ascii_only_lang = matches!(primary_lang, "en" | "nl" | "id");
     let mut out = Vec::new();
     for raw in filename_hints {
         let cleaned: String = raw
@@ -662,13 +734,36 @@ fn collect_sanitized_filename_hints(
             .split_whitespace()
             .collect::<Vec<_>>()
             .join(" ");
-        let trimmed = cleaned
-            .trim_start_matches(|c: char| !c.is_alphanumeric())
-            .trim();
+        let trimmed = strip_leading_honorific_words(
+            cleaned
+                .trim_start_matches(|c: char| !c.is_alphanumeric())
+                .trim(),
+        );
         if trimmed.is_empty() {
             continue;
         }
-        let lowered = trimmed.to_lowercase();
+
+        let normalized = if ascii_only_lang {
+            if contains_cyrillic(&trimmed) {
+                continue;
+            }
+            if trimmed.split_whitespace().count() <= 1
+                && contains_slavic_or_cyrillic_hint_script(&trimmed)
+            {
+                // Skip isolated non-English diacritic words from localized titles (e.g. "Vežbanje")
+                // so Whisper never switches into Serbian while transcribing English audio.
+                continue;
+            }
+            let folded = fold_slavic_latin_to_ascii(&trimmed);
+            if !folded.is_ascii() {
+                continue;
+            }
+            folded
+        } else {
+            trimmed
+        };
+
+        let lowered = normalized.to_lowercase();
         let dup_existing = existing_terms
             .iter()
             .any(|t| t.to_lowercase() == lowered);
@@ -676,7 +771,7 @@ fn collect_sanitized_filename_hints(
             .iter()
             .any(|t: &String| t.to_lowercase() == lowered);
         if !dup_existing && !dup_out {
-            out.push(trimmed.to_string());
+            out.push(normalized);
         }
     }
     out
@@ -684,8 +779,8 @@ fn collect_sanitized_filename_hints(
 
 /// Builds a Whisper `--prompt` string combining optional probed `topic_context`, explicit user
 /// glossary terms (higher priority), lower-priority `filename_hints`, and a minimal
-/// language-matched punctuation style primer, strictly bounded to `<= 400` chars with an
-/// alphanumeric prefix so `--prompt` can never be parsed as a CLI flag (`V05-M3`).
+/// language-matched punctuation style primer, strictly bounded to `<= 400` chars, colon-free,
+/// and with an alphanumeric prefix so `--prompt` can never be parsed as a CLI flag (`V05-M3`).
 pub fn build_whisper_prompt_for_lang_with_hints(
     lang: &str,
     glossary: &BTreeMap<String, String>,
@@ -695,7 +790,7 @@ pub fn build_whisper_prompt_for_lang_with_hints(
     let clean_topic = topic_context.and_then(|raw| {
         let no_ctrl: String = raw
             .chars()
-            .map(|c| if c.is_control() { ' ' } else { c })
+            .map(|c| if c.is_control() { ' ' } else if c == ':' { ',' } else { c })
             .collect();
         let collapsed = no_ctrl.split_whitespace().collect::<Vec<_>>().join(" ");
         let trimmed = collapsed
@@ -709,16 +804,16 @@ pub fn build_whisper_prompt_for_lang_with_hints(
         }
     });
 
-    let mut combined_terms = collect_sanitized_glossary_terms(glossary);
-    let hint_terms = collect_sanitized_filename_hints(filename_hints, &combined_terms);
-    combined_terms.extend(hint_terms);
-
     let primary = lang
         .trim()
         .split('-')
         .next()
         .unwrap_or("")
         .to_ascii_lowercase();
+
+    let mut combined_terms = collect_sanitized_glossary_terms(glossary);
+    let hint_terms = collect_sanitized_filename_hints(filename_hints, &combined_terms, &primary);
+    combined_terms.extend(hint_terms);
 
     let primer = match primary.as_str() {
         "en" => Some("Hello. How are you? Well, let's see."),
@@ -735,17 +830,17 @@ pub fn build_whisper_prompt_for_lang_with_hints(
     match (clean_topic, combined_terms.is_empty(), primer) {
         (Some(topic), false, _) => {
             let bounded_topic = cap_at_word_boundary(&topic, MAX_WHISPER_TOPIC_WITH_GLOSSARY_CHARS);
-            let topic_prefix = format!("Topic: {bounded_topic}. ");
+            let topic_prefix = format!("{bounded_topic}. ");
             let remaining = MAX_WHISPER_PROMPT_CHARS.saturating_sub(topic_prefix.chars().count());
             if let Some(glossary_part) = format_bounded_glossary_section(&combined_terms, remaining)
             {
                 sanitize_whisper_prompt(&format!("{topic_prefix}{glossary_part}"))
             } else {
-                sanitize_whisper_prompt(&format!("Topic: {bounded_topic}."))
+                sanitize_whisper_prompt(&format!("{bounded_topic}."))
             }
         }
-        (Some(topic), true, Some(p)) => sanitize_whisper_prompt(&format!("Topic: {topic}. {p}")),
-        (Some(topic), true, None) => sanitize_whisper_prompt(&format!("Topic: {topic}.")),
+        (Some(topic), true, Some(p)) => sanitize_whisper_prompt(&format!("{topic}. {p}")),
+        (Some(topic), true, None) => sanitize_whisper_prompt(&format!("{topic}.")),
         (None, false, _) => {
             format_bounded_glossary_section(&combined_terms, MAX_WHISPER_PROMPT_CHARS)
                 .and_then(|section| sanitize_whisper_prompt(&section))
@@ -1102,6 +1197,51 @@ fn map_point_onto_vad_subs(
     (last.1, subs.len().saturating_sub(1))
 }
 
+fn is_speaker_label_word(token: &str, is_label_end: bool) -> bool {
+    let trimmed = if is_label_end {
+        token.strip_suffix(':')
+    } else {
+        Some(token)
+    };
+    let Some(stem) = trimmed else {
+        return false;
+    };
+    let core = stem.trim_end_matches('.');
+    if core.is_empty() || core.chars().any(|c| c.is_ascii_digit()) {
+        return false;
+    }
+    let mut chars = core.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    first.is_alphabetic() && first.is_uppercase()
+}
+
+/// Strips Whisper hallucinated dialogue script headers at the start of a segment
+/// (e.g. `["Dr", "Lorenco", "Skocva:"]` or `["Ken", "Karni:"]`) while preserving
+/// numeric ratios/timestamps (`"12:30"`) and single-token cues.
+pub fn strip_hallucinated_speaker_prefix(seg_words: &mut Vec<TimedWord>) {
+    if seg_words.len() < 2 {
+        return;
+    }
+    let max_prefix_end = seg_words.len().saturating_sub(1).min(3);
+    for end_idx in 0..max_prefix_end {
+        if !seg_words[end_idx].text.ends_with(':') {
+            continue;
+        }
+        let all_label_tokens = (0..=end_idx)
+            .all(|idx| is_speaker_label_word(&seg_words[idx].text, idx == end_idx));
+        let next_has_alpha = seg_words[end_idx + 1]
+            .text
+            .chars()
+            .any(|c| c.is_alphabetic());
+        if all_label_tokens && next_has_alpha {
+            seg_words.drain(0..=end_idx);
+            return;
+        }
+    }
+}
+
 fn is_trailing_silence_hallucination(
     seg_idx: usize,
     seg_count: usize,
@@ -1345,6 +1485,8 @@ pub fn parse_whisper_ojf_json_with_vad(
                 }
             }
 
+            strip_hallucinated_speaker_prefix(&mut seg_words);
+
             if is_trailing_silence_hallucination(
                 seg_idx,
                 seg_count,
@@ -1483,6 +1625,7 @@ pub fn parse_whisper_ojf_json_with_vad(
         }
 
         align_segment_words_to_offsets(&mut seg_words, seg_from, seg_to);
+        strip_hallucinated_speaker_prefix(&mut seg_words);
         if is_trailing_silence_hallucination(
             seg_idx,
             seg_count,
@@ -3163,7 +3306,8 @@ mod tests {
         glossary.insert("EasySRT".to_string(), "EasySRT Studio".to_string());
         glossary.insert("Beograd".to_string(), "Београд".to_string());
         let prompt = build_whisper_prompt(&glossary).unwrap();
-        assert_eq!(prompt, "Glossary: Beograd, Београд, EasySRT, EasySRT Studio.");
+        assert!(!prompt.contains(':'));
+        assert_eq!(prompt, "Beograd, Београд, EasySRT, EasySRT Studio.");
     }
 
     #[test]
@@ -3217,23 +3361,24 @@ mod tests {
         assert_eq!(build_whisper_prompt_for_lang("auto", &empty), None);
         assert_eq!(build_whisper_prompt_for_lang("ja", &empty), None);
 
-        // Non-empty glossary takes precedence and remains cleanly punctuated
+        // Non-empty glossary takes precedence and remains cleanly punctuated without colons
         let mut glossary = BTreeMap::new();
         glossary.insert("EasySRT".to_string(), "EasySRT Studio".to_string());
         assert_eq!(
             build_whisper_prompt_for_lang("en", &glossary).as_deref(),
-            Some("Glossary: EasySRT, EasySRT Studio.")
+            Some("EasySRT, EasySRT Studio.")
         );
 
-        // Topic prompt sanitization & bounds (V05-M3): <= 400 chars, no control chars, no leading '-'
+        // Topic prompt sanitization & bounds (V05-M3): <= 400 chars, no colons, no control chars, no leading '-'
         let with_topic = build_whisper_prompt_for_lang_with_topic(
             "en",
             &glossary,
-            Some("Basketball post-game strategy interview"),
+            Some("Basketball post-game: strategy interview"),
         )
         .unwrap();
-        assert!(with_topic.starts_with("Topic: Basketball post-game strategy interview."));
-        assert!(with_topic.contains("Glossary: EasySRT, EasySRT Studio."));
+        assert!(!with_topic.contains(':'));
+        assert!(with_topic.starts_with("Basketball post-game, strategy interview."));
+        assert!(with_topic.contains("EasySRT, EasySRT Studio."));
 
         let adversarial_topic = format!("--flag-injection\n\r{}", "x".repeat(500));
         let sanitized =
@@ -3251,8 +3396,8 @@ mod tests {
         let combined =
             build_whisper_prompt_for_lang_with_topic("sr", &shared_glossary, Some(long_topic))
                 .unwrap();
-        assert!(combined.starts_with("Topic: "));
-        assert!(combined.contains("Glossary:"));
+        assert!(!combined.contains(':'));
+        assert!(combined.starts_with("Extended multi-speaker podcast"));
         assert!(combined.contains("Gudurić"));
         assert!(combined.contains("Efes"));
         assert!(combined.chars().count() <= MAX_WHISPER_PROMPT_CHARS);
@@ -3336,7 +3481,7 @@ mod tests {
             "excess lower-priority filename hint must yield to 400-char budget: {prompt}"
         );
 
-        // When glossary is empty and hints are present, hints populate the prompt cleanly
+        // When glossary is empty and hints are present, hints populate the prompt cleanly without colons
         let empty = BTreeMap::new();
         let hints_only = build_whisper_prompt_for_lang_with_hints(
             "sr",
@@ -3345,8 +3490,9 @@ mod tests {
             &["FIBA".to_string(), "Nikola Jokić".to_string()],
         )
         .unwrap();
-        assert!(hints_only.starts_with("Topic: Sports press conference."));
-        assert!(hints_only.contains("Glossary: FIBA, Nikola Jokić."));
+        assert!(!hints_only.contains(':'));
+        assert!(hints_only.starts_with("Sports press conference."));
+        assert!(hints_only.contains("FIBA, Nikola Jokić."));
     }
 
     #[tokio::test]
@@ -4587,5 +4733,96 @@ printf '{"result":{"language":"sr"},"transcription":[{"offsets":{"from":0,"to":2
         );
 
         let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn whisper_prompt_strips_honorifics_skips_foreign_diacritics_for_en_and_strips_speaker_labels() {
+        // 1. Honorific "Dr" stripped in extract_filename_hints
+        let hints = extract_filename_hints(Path::new(
+            "/media/Dr Lorenco Skocafava_ Vežbanje može biti štetno.mp3",
+        ));
+        assert!(
+            !hints.iter().any(|h| h.starts_with("Dr ") || h == "Dr"),
+            "honorific Dr should be stripped from hints: {hints:?}"
+        );
+        assert!(hints.contains(&"Lorenco Skocafava".to_string()));
+
+        // 2. For English ("en"), colon-free prompt strips "Dr", skips isolated Serbian diacritic word "Vežbanje",
+        // and ASCII-folds multi-word diacritic names while preserving explicit glossary terms.
+        let empty = BTreeMap::new();
+        let en_prompt = build_whisper_prompt_for_lang_with_hints(
+            "en",
+            &empty,
+            Some("Speaker: exercise physiology"),
+            &[
+                "Dr Lorenco Skocafava".to_string(),
+                "Vežbanje".to_string(),
+                "Željko Obradović".to_string(),
+            ],
+        )
+        .unwrap();
+        assert!(!en_prompt.contains(':'), "prompt must not contain colons: {en_prompt}");
+        assert!(!en_prompt.contains("Dr "), "prompt must not contain Dr honorific: {en_prompt}");
+        assert!(!en_prompt.contains("Vežbanje"), "EN prompt must skip isolated Serbian diacritic word: {en_prompt}");
+        assert!(en_prompt.contains("Lorenco Skocafava"), "{en_prompt}");
+        assert!(en_prompt.contains("Zeljko Obradovic"), "{en_prompt}");
+
+        // 3. Parse Whisper output strips hallucinated `Name:` speaker labels while keeping timestamps intact
+        let payload = r#"{
+            "result": { "language": "en" },
+            "transcription": [
+                {
+                    "offsets": { "from": 0, "to": 2000 },
+                    "text": " Dr Lorenco Skocva: Exercise can be helpful.",
+                    "tokens": [
+                        { "text": " Dr", "offsets": { "from": 100, "to": 300 }, "p": 0.9 },
+                        { "text": " Lorenco", "offsets": { "from": 300, "to": 700 }, "p": 0.9 },
+                        { "text": " Skocva:", "offsets": { "from": 700, "to": 1000 }, "p": 0.9 },
+                        { "text": " Exercise", "offsets": { "from": 1000, "to": 1400 }, "p": 0.95 },
+                        { "text": " can", "offsets": { "from": 1400, "to": 1600 }, "p": 0.96 },
+                        { "text": " be", "offsets": { "from": 1600, "to": 1750 }, "p": 0.96 },
+                        { "text": " helpful.", "offsets": { "from": 1750, "to": 1950 }, "p": 0.96 }
+                    ]
+                },
+                {
+                    "offsets": { "from": 2200, "to": 3600 },
+                    "text": " Ken Karni: Yes, at 12:30 today.",
+                    "tokens": [
+                        { "text": " Ken", "offsets": { "from": 2250, "to": 2450 }, "p": 0.9 },
+                        { "text": " Karni:", "offsets": { "from": 2450, "to": 2700 }, "p": 0.9 },
+                        { "text": " Yes,", "offsets": { "from": 2700, "to": 2950 }, "p": 0.95 },
+                        { "text": " at", "offsets": { "from": 2950, "to": 3100 }, "p": 0.95 },
+                        { "text": " 12:30", "offsets": { "from": 3100, "to": 3350 }, "p": 0.97 },
+                        { "text": " today.", "offsets": { "from": 3350, "to": 3550 }, "p": 0.97 }
+                    ]
+                }
+            ]
+        }"#;
+        let out = parse_whisper_ojf_json(payload).unwrap();
+        let texts: Vec<&str> = out.words.iter().map(|w| w.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            vec!["Exercise", "can", "be", "helpful.", "Yes,", "at", "12:30", "today."]
+        );
+
+        // 4. Timestamp-only prefix or non-capitalized colon is never stripped
+        let mut numeric_words = vec![
+            TimedWord {
+                start_ms: 0,
+                end_ms: 400,
+                text: "12:".to_string(),
+                probability: 0.9,
+                speaker_change: false,
+            },
+            TimedWord {
+                start_ms: 400,
+                end_ms: 800,
+                text: "30".to_string(),
+                probability: 0.9,
+                speaker_change: false,
+            },
+        ];
+        strip_hallucinated_speaker_prefix(&mut numeric_words);
+        assert_eq!(numeric_words.len(), 2);
     }
 }

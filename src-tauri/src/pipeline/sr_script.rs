@@ -1701,6 +1701,103 @@ pub fn normalize_serbian_vocatives(text: &str) -> String {
     out
 }
 
+fn normalize_impersonal_trebati_segment(segment: &str) -> String {
+    let tokens = scan_alphanum_tokens(segment);
+    if tokens.len() < 2 {
+        return segment.to_string();
+    }
+
+    let mut out = String::with_capacity(segment.len());
+    let mut cursor = 0usize;
+
+    for idx in 0..(tokens.len() - 1) {
+        let aux = &tokens[idx];
+        let next = &tokens[idx + 1];
+        if !aux.is_pure_alpha || !next.is_pure_alpha || next.lower_latin != "trebalo" {
+            continue;
+        }
+        let gap = &segment[aux.end..next.start];
+        if gap.is_empty() || !gap.chars().all(char::is_whitespace) {
+            continue;
+        }
+
+        let target_latin = if matches!(
+            aux.lower_latin.as_str(),
+            "nisam" | "nisi" | "nismo" | "niste" | "nisu"
+        ) {
+            Some("nije")
+        } else if matches!(aux.lower_latin.as_str(), "sam" | "si" | "smo" | "ste" | "su") {
+            let preceded_by_personal_pronoun = idx > 0
+                && tokens[idx - 1].is_pure_alpha
+                && segment[tokens[idx - 1].end..aux.start]
+                    .chars()
+                    .all(char::is_whitespace)
+                && matches!(
+                    tokens[idx - 1].lower_latin.as_str(),
+                    "ja" | "ti" | "mi" | "vi" | "oni" | "one" | "ona"
+                );
+            if preceded_by_personal_pronoun {
+                None
+            } else {
+                Some("je")
+            }
+        } else {
+            None
+        };
+
+        let Some(target) = target_latin else {
+            continue;
+        };
+
+        let orig = &segment[aux.start..aux.end];
+        let was_cyrillic = orig.chars().any(is_cyrillic_alpha);
+        let latin = if was_cyrillic {
+            to_latin(orig)
+        } else {
+            orig.to_string()
+        };
+        let cased = apply_case_pattern(&latin, target);
+        let replacement = if was_cyrillic {
+            to_cyrillic(&cased)
+        } else {
+            cased
+        };
+        out.push_str(&segment[cursor..aux.start]);
+        out.push_str(&replacement);
+        cursor = aux.end;
+    }
+
+    if cursor < segment.len() {
+        out.push_str(&segment[cursor..]);
+    }
+    out
+}
+
+/// Repairs ungrammatical personal-auxiliary hybrids with neuter impersonal `trebalo`
+/// (`nisam trebalo` -> `nije trebalo`, `smo trebalo` -> `je trebalo`, Latin & Cyrillic)
+/// while preserving casing, script, and protected spans.
+pub fn normalize_impersonal_trebati(text: &str) -> String {
+    let re = protected_span_regex();
+    let mut out = String::with_capacity(text.len());
+    let mut last_end = 0;
+
+    for m in re.find_iter(text) {
+        if m.start() > last_end {
+            out.push_str(&normalize_impersonal_trebati_segment(
+                &text[last_end..m.start()],
+            ));
+        }
+        out.push_str(m.as_str());
+        last_end = m.end();
+    }
+
+    if last_end < text.len() {
+        out.push_str(&normalize_impersonal_trebati_segment(&text[last_end..]));
+    }
+
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2326,6 +2423,35 @@ mod tests {
         assert_eq!(
             normalize_serbian_vocatives(protected),
             "https://example.com/trenere [TRENERE] <i>Treneru</i>, idemo!"
+        );
+    }
+
+    #[test]
+    fn normalizes_impersonal_trebati_preserving_case_script_and_protected_spans() {
+        assert_eq!(
+            normalize_impersonal_trebati("Tako da nisam trebalo tako nisko da se spustim."),
+            "Tako da nije trebalo tako nisko da se spustim."
+        );
+        assert_eq!(
+            normalize_impersonal_trebati("Nisam trebalo to da kažem, a smo trebalo da pobedimo."),
+            "Nije trebalo to da kažem, a je trebalo da pobedimo."
+        );
+        assert_eq!(
+            normalize_impersonal_trebati("Нисам требало тако да поступим, а смо требало боље."),
+            "Није требало тако да поступим, а је требало боље."
+        );
+        assert_eq!(
+            normalize_impersonal_trebati("NISU TREBALO to da urade."),
+            "NIJE TREBALO to da urade."
+        );
+        // Valid forms and personal pronouns before `sam`/`smo` untouched
+        assert_eq!(
+            normalize_impersonal_trebati("Nije trebalo to raditi. Trebalo je da pazimo."),
+            "Nije trebalo to raditi. Trebalo je da pazimo."
+        );
+        assert_eq!(
+            normalize_impersonal_trebati("Mi smo uradili sve. https://example.com/nisam_trebalo [nisam trebalo]"),
+            "Mi smo uradili sve. https://example.com/nisam_trebalo [nisam trebalo]"
         );
     }
 }

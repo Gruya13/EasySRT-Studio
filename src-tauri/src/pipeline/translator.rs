@@ -917,7 +917,8 @@ fn build_serbian_style_guidelines(
          avoid archaisms and invented words.\n\
          - SERBIAN VERB TRANSITIVITY & CASE GOVERNMENT: Respect transitivity ('lopta kruži', NEVER \
          'kružiti loptu'), case ('impresionirati nekoga [acc.]', NEVER dative 'nekome'), and impersonal \
-         'trebati' ('trebalo je'/'nije trebalo', NEVER 'sam trebao'/'smo trebali'/'nisam trebao').\n\
+         3rd-person singular neuter 'trebati' ONLY ('nije trebalo da se spustim', 'trebalo je da pobedimo' \
+         — NEVER 'nisam trebao', 'nisam trebalo', 'smo trebali').\n\
          - VOCATIVES, POSSESSIVES & TRANSLITERATION: Keep foreign masculine names in -k/-g/-h \
          unpalatalized in vocative ('Derek', 'Mark', 'Erik', NEVER 'Dereče') and use 'Treneru' \
          (NEVER 'Trenere'); capitalize proper-noun possessives in -ov/-ev/-in ('Partizanovi navijači', \
@@ -1267,6 +1268,44 @@ fn is_dangling_trailing_word(word: &str) -> bool {
             | "cija"
             | "čije"
             | "cije"
+            | "je"
+            | "su"
+            | "sam"
+            | "si"
+            | "smo"
+            | "ste"
+            | "bi"
+            | "bih"
+            | "će"
+            | "ce"
+            | "ću"
+            | "cu"
+            | "ćeš"
+            | "ces"
+            | "ćemo"
+            | "cemo"
+            | "ćete"
+            | "cete"
+            | "ne"
+            | "ni"
+            | "niti"
+            | "dok"
+            | "ako"
+            | "kad"
+            | "kada"
+            | "gde"
+            | "što"
+            | "sto"
+            | "kako"
+            | "bez"
+            | "kod"
+            | "uz"
+            | "nad"
+            | "pod"
+            | "pred"
+            | "pre"
+            | "posle"
+            | "zbog"
     )
 }
 
@@ -1485,7 +1524,9 @@ fn shift_trailing_orphan_starters_inner(cues: &mut [SubtitleCue], rules: &Segmen
                 let post_punct_orphan =
                     ends_with_boundary_punct(penultimate) && !is_abbreviation_or_ordinal(penultimate);
                 let unpunctuated_dangling = is_dangling_trailing_word(last_word);
-                let max_gap = if ends_with_clause_punct(penultimate) && next_starts_lower {
+                let max_gap = if (ends_with_clause_punct(penultimate) || unpunctuated_dangling)
+                    && next_starts_lower
+                {
                     POST_COMMA_ORPHAN_MAX_GAP_MS
                 } else {
                     ORPHAN_SHIFT_MAX_GAP_MS
@@ -2787,7 +2828,8 @@ where
                 }
                 let scripted = if is_serbian_target {
                     let ekavian = sr_script::normalize_ekavian(&parsed.text);
-                    let vocatives = sr_script::normalize_serbian_vocatives(&ekavian);
+                    let impersonal = sr_script::normalize_impersonal_trebati(&ekavian);
+                    let vocatives = sr_script::normalize_serbian_vocatives(&impersonal);
                     let stutters_cleaned = if remove_fillers
                         && matches!(
                             operation,
@@ -5559,5 +5601,46 @@ mod tests {
             ),
             Some(AddressForm::PoliteVi)
         );
+    }
+
+    #[test]
+    fn shifts_trailing_dangling_sr_auxiliaries_conjunctions_and_prepositions() {
+        let rules = SegmentRules::default();
+        let cases = vec![
+            ("Sve su nas podržali i", "ostali uz tim.", 400, "Sve su nas podržali", "i ostali uz tim."),
+            ("Ušli smo u taj rang, ali", "moramo još više.", 350, "Ušli smo u taj rang,", "ali moramo još više."),
+            ("Samo je trčao, kao", "da nema sutra.", 500, "Samo je trčao,", "kao da nema sutra."),
+            ("To prosto je", "neverovatno danas.", 950, "To prosto", "je neverovatno danas."),
+            ("Danas govorimo o", "novom planu igre.", 1050, "Danas govorimo", "o novom planu igre."),
+        ];
+
+        for (i, (src_a, src_b, gap, exp_a, exp_b)) in cases.into_iter().enumerate() {
+            let mut cues = vec![
+                SubtitleCue {
+                    id: (i * 2 + 1) as u32,
+                    start_ms: 0,
+                    end_ms: 2000,
+                    source_text: src_a.to_string(),
+                    translated_text: src_a.to_string(),
+                    translated_variants: BTreeMap::new(),
+                    cps: 10.0,
+                    warnings: vec![],
+                },
+                SubtitleCue {
+                    id: (i * 2 + 2) as u32,
+                    start_ms: 2000 + gap,
+                    end_ms: 4200 + gap,
+                    source_text: src_b.to_string(),
+                    translated_text: src_b.to_string(),
+                    translated_variants: BTreeMap::new(),
+                    cps: 10.0,
+                    warnings: vec![],
+                },
+            ];
+            shift_trailing_orphan_starters(&mut cues, &rules);
+            assert_eq!(cues[0].translated_text.replace('\n', " "), exp_a, "cue 0 failed for '{src_a}'");
+            assert_eq!(cues[1].translated_text.replace('\n', " "), exp_b, "cue 1 failed for '{src_a}'");
+            assert!(cues[1].start_ms.saturating_sub(cues[0].end_ms) >= MIN_GAP_MS);
+        }
     }
 }
