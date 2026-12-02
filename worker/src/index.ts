@@ -144,7 +144,8 @@ export type RateLimitRoute =
   | "update"
   | "jobMetrics"
   | "export"
-  | "trainingPairs";
+  | "trainingPairs"
+  | "admin";
 
 export const SERVICE_NAME = "easysrt-telemetry";
 export const MAX_BODY_BYTES = 131_072; // 128 KiB hard cap for bug/crash reports
@@ -172,6 +173,7 @@ export const RATE_LIMITS: Readonly<Record<RateLimitRoute, number>> = {
   jobMetrics: 30,
   export: 30,
   trainingPairs: 20,
+  admin: 20,
 };
 
 export const GITHUB_USER_AGENT = "EasySRT-Telemetry-Worker";
@@ -419,14 +421,18 @@ export function extractSubnetPrefix(rawIp: string): string {
   return "unknown";
 }
 
-async function computeSubnetHash(rawIp: string, env: Env, utcDate: string): Promise<string> {
-  const prefix = extractSubnetPrefix(rawIp);
+export async function computeSubnetHash(
+  rawIp: string,
+  env: Env,
+  utcDate: string,
+): Promise<string | null> {
   const secret = typeof env.SUBNET_HMAC_SECRET === "string" ? env.SUBNET_HMAC_SECRET.trim() : "";
-  if (secret.length > 0) {
-    return (await hmacSha256Hex(secret, prefix)).slice(0, 32);
+  if (secret.length < 32) {
+    console.error(JSON.stringify({ event: "misconfigured_subnet_hmac_secret" }));
+    return null;
   }
-  // Test/dev fallback when SUBNET_HMAC_SECRET is not configured: ephemeral daily-salted hash.
-  return (await sha256Hex(`${prefix}:${utcDate}:${getDailyRateLimitSalt(utcDate)}`)).slice(0, 32);
+  const prefix = extractSubnetPrefix(rawIp);
+  return (await hmacSha256Hex(secret, `${utcDate.slice(0, 7)}:${prefix}`)).slice(0, 32);
 }
 
 /**
@@ -2279,51 +2285,53 @@ async function handleExportTelemetry(request: Request, env: Env): Promise<Respon
   if (d.ngramDiffs.length > 0) {
     const clientIp = extractClientIp(request);
     const subnetHash = await computeSubnetHash(clientIp, env, utcDate);
-    const seenInRequest = new Set<string>();
+    if (subnetHash !== null) {
+      const seenInRequest = new Set<string>();
 
-    for (const diff of d.ngramDiffs) {
-      const pairHash = await sha256Hex(`${diff.langPair}|${diff.oldSpan}->${diff.newSpan}`);
-      const dedupeKey = `${pairHash}:${diff.cohortProof}`;
-      if (seenInRequest.has(dedupeKey)) {
-        continue;
-      }
-      seenInRequest.add(dedupeKey);
+      for (const diff of d.ngramDiffs) {
+        const pairHash = await sha256Hex(`${diff.langPair}|${diff.oldSpan}->${diff.newSpan}`);
+        const dedupeKey = `${pairHash}:${diff.cohortProof}`;
+        if (seenInRequest.has(dedupeKey)) {
+          continue;
+        }
+        seenInRequest.add(dedupeKey);
 
-      const cohortInsert = await env.DB.prepare(
-        `INSERT OR IGNORE INTO ngram_cohorts (pair_hash, cohort_proof, subnet_hash, created_at)
-         VALUES (?, ?, ?, ?)`,
-      )
-        .bind(pairHash, diff.cohortProof, subnetHash, nowIso)
-        .run();
-
-      if ((cohortInsert.meta?.changes ?? 0) > 0) {
-        await env.DB.prepare(
-          `INSERT INTO ngram_candidates (
-            pair_hash, lang_pair, old_span, new_span, cohort_count, subnet_count, created_at, updated_at
-          )
-          VALUES (
-            ?, ?, ?, ?,
-            (SELECT COUNT(*) FROM ngram_cohorts WHERE pair_hash = ?),
-            (SELECT COUNT(DISTINCT subnet_hash) FROM ngram_cohorts WHERE pair_hash = ?),
-            ?, ?
-          )
-          ON CONFLICT(pair_hash) DO UPDATE SET
-            cohort_count = (SELECT COUNT(*) FROM ngram_cohorts WHERE pair_hash = excluded.pair_hash),
-            subnet_count = (SELECT COUNT(DISTINCT subnet_hash) FROM ngram_cohorts WHERE pair_hash = excluded.pair_hash),
-            updated_at = excluded.updated_at`,
+        const cohortInsert = await env.DB.prepare(
+          `INSERT OR IGNORE INTO ngram_cohorts (pair_hash, cohort_proof, subnet_hash, created_at)
+           VALUES (?, ?, ?, ?)`,
         )
-          .bind(
-            pairHash,
-            diff.langPair,
-            diff.oldSpan,
-            diff.newSpan,
-            pairHash,
-            pairHash,
-            nowIso,
-            nowIso,
-          )
+          .bind(pairHash, diff.cohortProof, subnetHash, nowIso)
           .run();
-        recordedNgrams += 1;
+
+        if ((cohortInsert.meta?.changes ?? 0) > 0) {
+          await env.DB.prepare(
+            `INSERT INTO ngram_candidates (
+              pair_hash, lang_pair, old_span, new_span, cohort_count, subnet_count, created_at, updated_at
+            )
+            VALUES (
+              ?, ?, ?, ?,
+              (SELECT COUNT(*) FROM ngram_cohorts WHERE pair_hash = ?),
+              (SELECT COUNT(DISTINCT subnet_hash) FROM ngram_cohorts WHERE pair_hash = ?),
+              ?, ?
+            )
+            ON CONFLICT(pair_hash) DO UPDATE SET
+              cohort_count = (SELECT COUNT(*) FROM ngram_cohorts WHERE pair_hash = excluded.pair_hash),
+              subnet_count = (SELECT COUNT(DISTINCT subnet_hash) FROM ngram_cohorts WHERE pair_hash = excluded.pair_hash),
+              updated_at = excluded.updated_at`,
+          )
+            .bind(
+              pairHash,
+              diff.langPair,
+              diff.oldSpan,
+              diff.newSpan,
+              pairHash,
+              pairHash,
+              nowIso,
+              nowIso,
+            )
+            .run();
+          recordedNgrams += 1;
+        }
       }
     }
   }
@@ -2388,9 +2396,18 @@ async function handleTrainingPairs(request: Request, env: Env): Promise<Response
 }
 
 async function handleAdminDigest(request: Request, env: Env): Promise<Response> {
+  const rateLimit = await checkRateLimit(request, "admin", Date.now(), env);
+  if (!rateLimit.allowed) {
+    return jsonResponse(
+      { ok: false, error: "Rate limit exceeded. Please try again later." },
+      429,
+      { "Retry-After": String(rateLimit.retryAfterSeconds) },
+    );
+  }
+
   const expectedToken =
     typeof env.TELEMETRY_ADMIN_TOKEN === "string" ? env.TELEMETRY_ADMIN_TOKEN.trim() : "";
-  if (expectedToken.length === 0) {
+  if (expectedToken.length < 32) {
     console.error(JSON.stringify({ event: "misconfigured_admin_token" }));
     return jsonResponse({ ok: false, error: "Admin telemetry token is not configured" }, 500);
   }

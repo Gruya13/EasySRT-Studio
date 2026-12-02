@@ -1,5 +1,6 @@
 import type { UnlistenFn } from "@tauri-apps/api/event";
 import type {
+  AddressForm,
   ApiKeyStatus,
   AppConfig,
   BugReportRequest,
@@ -23,6 +24,7 @@ import type {
   SubtitleCue,
   SubtitleProject,
   TelemetrySamplePayloads,
+  TimelineAudioClip,
   TranslationProviderKind,
   TranslationStyle,
   UpdateCheckResult,
@@ -268,7 +270,10 @@ let mockConfig: AppConfig = {
     batchSize: 20,
     contextWindow: 4096,
   },
-  defaultSegmentRules: getPresetSegmentRules("standard"),
+  defaultSegmentRules: {
+    ...getPresetSegmentRules("standard"),
+    dialogueDashes: true,
+  },
   defaultScript: "latin",
   export: {
     outputDir: null,
@@ -276,6 +281,7 @@ let mockConfig: AppConfig = {
     includeSourceSrt: true,
     formats: ["srt"],
     utf8Bom: true,
+    multiClipMode: "unified",
   },
   hasCompletedSetup: true,
   privacyConsentVersion: 0,
@@ -289,6 +295,8 @@ let mockConfig: AppConfig = {
   autoProbeOnImport: true,
   autoCheckpoints: true,
   allowLocalEncryptedVault: false,
+  glossaryProfiles: [],
+  activeGlossaryProfileId: null,
 };
 
 let mockApiKeyStatus: ApiKeyStatus = {
@@ -628,7 +636,18 @@ export const browserFallback = {
   async saveConfig(config: AppConfig): Promise<AppConfig> {
     mockConfig = {
       ...config,
-      defaultSegmentRules: normalizeSegmentRules(config.defaultSegmentRules),
+      defaultSegmentRules: {
+        ...normalizeSegmentRules(config.defaultSegmentRules),
+        dialogueDashes: config.defaultSegmentRules?.dialogueDashes ?? true,
+      },
+      export: {
+        ...config.export,
+        multiClipMode: config.export?.multiClipMode ?? "unified",
+      },
+      glossaryProfiles: Array.isArray(config.glossaryProfiles)
+        ? config.glossaryProfiles
+        : [],
+      activeGlossaryProfileId: config.activeGlossaryProfileId ?? null,
     };
     mockApiKeyStatus = {
       ...mockApiKeyStatus,
@@ -692,6 +711,8 @@ export const browserFallback = {
     options: JobOptions,
     jobId?: string | null,
     topicContext?: string | null,
+    timelineClips?: TimelineAudioClip[] | null,
+    _suggestedAddress?: AddressForm | null,
   ): Promise<SubtitleProject> {
     const id = jobId ?? `job-${Date.now()}`;
     const phases: Array<{ phase: JobProgressEvent["phase"]; pct: number; detail: string }> = [
@@ -711,8 +732,17 @@ export const browserFallback = {
       );
     }
     const baseProject = createDemoProject(audioPath, options, id);
+    const hasClips = Boolean(timelineClips && timelineClips.length > 0);
+    const clipsDurationMs = hasClips
+      ? timelineClips!.reduce(
+          (max, c) => Math.max(max, c.timelineStartMs + c.durationMs),
+          0,
+        )
+      : 0;
     const project: SubtitleProject = {
       ...baseProject,
+      durationMs: clipsDurationMs > 0 ? clipsDurationMs : baseProject.durationMs,
+      timelineClips: hasClips ? timelineClips! : undefined,
       topicContext: topicContext ?? baseProject.topicContext ?? null,
       options: {
         ...baseProject.options,
@@ -749,7 +779,10 @@ export const browserFallback = {
     return updated;
   },
 
-  async translateProject(project: SubtitleProject): Promise<SubtitleProject> {
+  async translateProject(
+    project: SubtitleProject,
+    _suggestedAddress?: AddressForm | null,
+  ): Promise<SubtitleProject> {
     jobListeners.forEach((fn) =>
       fn({
         jobId: project.jobId,
@@ -916,6 +949,8 @@ export const browserFallback = {
     options: JobOptions,
     jobId?: string | null,
     topicContext?: string | null,
+    timelineClips?: TimelineAudioClip[] | null,
+    _suggestedAddress?: AddressForm | null,
   ): Promise<SubtitleProject> {
     const id = jobId ?? `job-${Date.now()}`;
     const phases: Array<{ phase: JobProgressEvent["phase"]; pct: number; detail: string }> = [
@@ -936,8 +971,17 @@ export const browserFallback = {
       );
     }
     const baseProject = createDemoProject(audioPath, options, id);
+    const hasClips = Boolean(timelineClips && timelineClips.length > 0);
+    const clipsDurationMs = hasClips
+      ? timelineClips!.reduce(
+          (max, c) => Math.max(max, c.timelineStartMs + c.durationMs),
+          0,
+        )
+      : 0;
     const project: SubtitleProject = {
       ...baseProject,
+      durationMs: clipsDurationMs > 0 ? clipsDurationMs : baseProject.durationMs,
+      timelineClips: hasClips ? timelineClips! : undefined,
       topicContext: topicContext ?? baseProject.topicContext ?? null,
     };
     mockCheckpoints = [
@@ -1102,9 +1146,30 @@ export const browserFallback = {
     const baseDir = options.saveBesideAudio
       ? project.audioPath.replace(/[\\/][^\\/]+$/, "") || "C:/Exports"
       : options.outputDir || "C:/Exports";
+    const targetLang = project.options.targetLanguage || "sr";
+    if (
+      options.multiClipMode === "splitPerClip" &&
+      project.timelineClips &&
+      project.timelineClips.length > 1
+    ) {
+      const writtenFiles: string[] = [];
+      for (const clip of project.timelineClips) {
+        const clipDir = options.saveBesideAudio
+          ? clip.audioPath.replace(/[\\/][^\\/]+$/, "") || baseDir
+          : options.outputDir || "C:/Exports";
+        const clipStem = clip.audioFileName.replace(/\.[^.]+$/, "");
+        for (const fmt of options.formats) {
+          writtenFiles.push(`${clipDir}/${clipStem}.${targetLang}.${fmt}`);
+        }
+        if (options.includeSourceSrt && options.formats.includes("srt")) {
+          writtenFiles.push(`${clipDir}/${clipStem}.source.srt`);
+        }
+      }
+      return { writtenFiles };
+    }
     const stem = project.audioFileName.replace(/\.[^.]+$/, "");
     const writtenFiles = options.formats.map(
-      (fmt) => `${baseDir}/${stem}.${project.options.targetLanguage || "sr"}.${fmt}`,
+      (fmt) => `${baseDir}/${stem}.${targetLang}.${fmt}`,
     );
     if (options.includeSourceSrt && options.formats.includes("srt")) {
       writtenFiles.push(`${baseDir}/${stem}.source.srt`);
@@ -1178,6 +1243,17 @@ export const browserFallback = {
     writeAscii(36, "data");
     view.setUint32(40, dataSize, true);
     return buffer;
+  },
+
+  async prepareAudioPlaybackUrl(audioPath: string) {
+    const wavBuf = await this.readAudioPlaybackBytes(audioPath);
+    const blob = new Blob([wavBuf], { type: "audio/wav" });
+    return {
+      streamUrl: URL.createObjectURL(blob),
+      mimeType: "audio/wav",
+      byteLength: wavBuf.byteLength,
+      canUseWebAudio: true,
+    };
   },
 
   async probeMediaFile(
@@ -1349,6 +1425,10 @@ export const browserFallback = {
       releaseDate: null,
       lastUpdateCheckEpochSec: nowSec,
     };
+  },
+
+  async installAppUpdate(): Promise<boolean> {
+    return false;
   },
 
   async getTelemetrySamplePayloads(): Promise<TelemetrySamplePayloads> {

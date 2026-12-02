@@ -1475,6 +1475,87 @@ pub fn delete_checkpoint(app: &AppHandle, job_id: &str) -> Result<()> {
     delete_checkpoint_for_paths(&paths, job_id)
 }
 
+// ---------------------------------------------------------------------------
+// Private Playback Temp Directory & Stale Temp Cleanup
+// ---------------------------------------------------------------------------
+
+/// Ensures `<data_dir>/temp` and `<data_dir>/temp/playback` exist with private
+/// directory permissions (`0o700` on Unix) and returns the `playback` directory path.
+pub fn ensure_private_playback_temp_dir(data_dir: &Path) -> Result<PathBuf> {
+    let temp_dir = data_dir.join("temp");
+    let playback_dir = temp_dir.join("playback");
+
+    fs::create_dir_all(&temp_dir).with_context(|| {
+        format!("Failed to create temp directory: {}", temp_dir.display())
+    })?;
+    fs::create_dir_all(&playback_dir).with_context(|| {
+        format!(
+            "Failed to create playback temp directory: {}",
+            playback_dir.display()
+        )
+    })?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&temp_dir, fs::Permissions::from_mode(0o700)).with_context(|| {
+            format!(
+                "Failed to set 0700 permissions on temp directory: {}",
+                temp_dir.display()
+            )
+        })?;
+        fs::set_permissions(&playback_dir, fs::Permissions::from_mode(0o700)).with_context(
+            || {
+                format!(
+                    "Failed to set 0700 permissions on playback temp directory: {}",
+                    playback_dir.display()
+                )
+            },
+        )?;
+    }
+
+    Ok(playback_dir)
+}
+
+/// Removes leftover temporary files inside `<data_dir>/temp/playback/` and stale `.wav`
+/// files inside `<data_dir>/temp/` (called once during application startup).
+pub fn cleanup_stale_temp_files(data_dir: &Path) {
+    let temp_dir = data_dir.join("temp");
+    let playback_dir = temp_dir.join("playback");
+
+    if playback_dir.is_dir() {
+        if let Ok(entries) = fs::read_dir(&playback_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if let Ok(ft) = entry.file_type() {
+                    if ft.is_file() || ft.is_symlink() {
+                        let _ = fs::remove_file(&path);
+                    }
+                }
+            }
+        }
+    }
+
+    if temp_dir.is_dir() {
+        if let Ok(entries) = fs::read_dir(&temp_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let is_wav = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("wav"));
+                if is_wav {
+                    if let Ok(ft) = entry.file_type() {
+                        if ft.is_file() || ft.is_symlink() {
+                            let _ = fs::remove_file(&path);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1522,6 +1603,7 @@ mod tests {
             completed_translation_batches: 1,
             topic_context: None,
             completed_translation_style: Some(crate::models::TranslationStyle::Natural),
+            timeline_clips: Vec::new(),
             error_message: None,
             updated_at: "2026-11-22T10:00:00Z".to_string(),
         }
@@ -2157,6 +2239,136 @@ mod tests {
             .unwrap()
             .exists());
         assert!(save_baseline_cues_for_paths(&paths, "../escape", &baseline).is_err());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn timeline_clips_roundtrip_and_legacy_checkpoint_compatibility() {
+        use crate::models::{
+            effective_timeline_clips, recompute_magnetic_clip_offsets, TimelineAudioClip,
+        };
+
+        let base = make_temp_dir("multiclip_cp");
+        let paths = resolve_storage_paths_from_root(&base, StorageMode::Installed, None).unwrap();
+
+        let mut clips = vec![
+            TimelineAudioClip {
+                clip_id: "clip-1".to_string(),
+                audio_path: "/tmp/01.mp3".to_string(),
+                audio_file_name: "01.mp3".to_string(),
+                timeline_start_ms: 999,
+                duration_ms: 4_000,
+                gap_before_ms: 0,
+            },
+            TimelineAudioClip {
+                clip_id: "clip-2".to_string(),
+                audio_path: "/tmp/02.mp3".to_string(),
+                audio_file_name: "02.mp3".to_string(),
+                timeline_start_ms: 999,
+                duration_ms: 3_500,
+                gap_before_ms: 500,
+            },
+        ];
+        recompute_magnetic_clip_offsets(&mut clips);
+        assert_eq!(clips[0].timeline_start_ms, 0);
+        assert_eq!(clips[1].timeline_start_ms, 4_500);
+
+        let mut multi_proj = sample_project("job-multiclip-01");
+        multi_proj.duration_ms = 8_000;
+        multi_proj.timeline_clips = clips.clone();
+        save_checkpoint_for_paths(&paths, &multi_proj).unwrap();
+
+        let loaded = load_checkpoint_for_paths(&paths, "job-multiclip-01").unwrap();
+        assert_eq!(loaded.timeline_clips, clips);
+        assert_eq!(effective_timeline_clips(&loaded), clips);
+
+        // Legacy 1-file checkpoint without `timelineClips` or `dialogueDashes`
+        let cp_path = Path::new(&paths.data_dir)
+            .join("checkpoints")
+            .join("legacy-single-clip.easysrt.json");
+        let legacy_json = serde_json::json!({
+            "jobId": "legacy-single-clip",
+            "audioPath": "/tmp/legacy.mp3",
+            "audioFileName": "legacy.mp3",
+            "durationMs": 12000,
+            "detectedLanguage": "en",
+            "options": {
+                "sourceLanguage": "en",
+                "targetLanguage": "sr",
+                "script": "latin",
+                "segmentRules": {
+                    "preset": "standard",
+                    "maxCharsPerLine": 42,
+                    "maxLines": 2,
+                    "minDurationMs": 1000,
+                    "maxDurationMs": 7000,
+                    "maxCps": 17.0
+                },
+                "glossary": {},
+                "polishSerbian": true,
+                "providerOverride": null
+            },
+            "words": [],
+            "cues": [],
+            "phase": "completed",
+            "completedTranslationBatches": 0,
+            "errorMessage": null,
+            "updatedAt": "2026-11-22T12:00:00Z"
+        });
+        fs::write(&cp_path, serde_json::to_vec_pretty(&legacy_json).unwrap()).unwrap();
+
+        let legacy_loaded = load_checkpoint_for_paths(&paths, "legacy-single-clip").unwrap();
+        assert!(legacy_loaded.options.segment_rules.dialogue_dashes);
+        assert!(legacy_loaded.timeline_clips.is_empty());
+        let effective = effective_timeline_clips(&legacy_loaded);
+        assert_eq!(effective.len(), 1);
+        assert_eq!(effective[0].audio_path, "/tmp/legacy.mp3");
+        assert_eq!(effective[0].timeline_start_ms, 0);
+        assert_eq!(effective[0].duration_ms, 12000);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn private_playback_temp_dir_and_stale_temp_cleanup() {
+        let base = make_temp_dir("private_playback_temp");
+        let data_dir = base.join("data");
+        fs::create_dir_all(&data_dir).unwrap();
+
+        let playback_dir = ensure_private_playback_temp_dir(&data_dir).unwrap();
+        assert_eq!(playback_dir, data_dir.join("temp").join("playback"));
+        assert!(playback_dir.is_dir());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let temp_mode = fs::metadata(data_dir.join("temp"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            let playback_mode = fs::metadata(&playback_dir)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(temp_mode, 0o700);
+            assert_eq!(playback_mode, 0o700);
+        }
+
+        let stale_playback_mp3 = playback_dir.join("old_remux.mp3");
+        let stale_wav = data_dir.join("temp").join("job-1.16k.wav");
+        let keep_log = data_dir.join("temp").join("llama-server.log");
+        fs::write(&stale_playback_mp3, b"mp3").unwrap();
+        fs::write(&stale_wav, b"wav").unwrap();
+        fs::write(&keep_log, b"log").unwrap();
+
+        cleanup_stale_temp_files(&data_dir);
+
+        assert!(!stale_playback_mp3.exists());
+        assert!(!stale_wav.exists());
+        assert!(keep_log.is_file());
 
         let _ = fs::remove_dir_all(&base);
     }

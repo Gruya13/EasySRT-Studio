@@ -249,6 +249,31 @@ fn extract_snippet_text(words: &[crate::models::TimedWord], max_words: usize) ->
         .join(" ")
 }
 
+fn apply_topic_classification_to_probe_result(
+    result: &mut MediaProbeResult,
+    classification: translator::MediaTopicClassification,
+) {
+    let resolved_addr = translator::resolve_auto_address_from_context(
+        result.duration_ms,
+        Some(&classification.topic),
+        Some(classification.suggested_style == crate::models::TranslationStyle::Formal),
+        classification.suggested_address,
+    );
+    result.topic = Some(classification.topic);
+    result.suggested_style = Some(classification.suggested_style);
+    if let Some(addr) = resolved_addr {
+        result.suggested_address = Some(addr);
+    }
+    if let Some(llm_speakers) = classification.estimated_speakers {
+        let merged = result
+            .estimated_speakers
+            .unwrap_or(1)
+            .max(llm_speakers)
+            .clamp(1, 3);
+        result.estimated_speakers = Some(merged);
+    }
+}
+
 fn emit_probe_progress(app: &AppHandle, result: &MediaProbeResult) {
     let _ = app.emit(EVENT_PROBE_PROGRESS, result.clone());
 }
@@ -262,16 +287,25 @@ fn build_probe_temp_path(temp_dir: &Path, probe_nonce: &str, suffix: &str) -> Pa
 /// Emits progressive `probe-progress` events (`"acoustic"` -> `"asr"` -> `"topic"` -> `"completed"`
 /// or `"cancelled"` / `"failed"`) and guarantees all temporary WAV files and any transient
 /// `llama-server` process are cleaned up before returning.
-pub async fn probe_media_file(
-    app: &AppHandle,
-    state: &PipelineState,
-    job_id: &str,
-    audio_path: &str,
-) -> Result<MediaProbeResult> {
+/// Validates a media probe `job_id` against `storage::validate_job_id` before any probe state
+/// or subprocess is created.
+pub fn validate_probe_job_id(job_id: &str) -> Result<&str> {
     let resolved_job_id = job_id.trim();
     if resolved_job_id.is_empty() {
         return Err(anyhow!("Media probe job_id must not be empty"));
     }
+    storage::validate_job_id(resolved_job_id)?;
+    Ok(resolved_job_id)
+}
+
+async fn probe_media_file_entry(
+    app: Option<&AppHandle>,
+    state: &PipelineState,
+    job_id: &str,
+    audio_path: &str,
+) -> Result<MediaProbeResult> {
+    let resolved_job_id = validate_probe_job_id(job_id)?;
+    let app = app.ok_or_else(|| anyhow!("AppHandle is required"))?;
 
     // Serialize probes strictly one-at-a-time: preempt any previous in-flight probe first.
     let (cancel_flag, _probe_guard) = state.begin_probe(resolved_job_id).await;
@@ -669,19 +703,7 @@ pub async fn probe_media_file(
 
                 match topic_res {
                     Ok(classification) => {
-                        result.topic = Some(classification.topic);
-                        result.suggested_style = Some(classification.suggested_style);
-                        if classification.suggested_address.is_some() {
-                            result.suggested_address = classification.suggested_address;
-                        }
-                        if let Some(llm_speakers) = classification.estimated_speakers {
-                            let merged = result
-                                .estimated_speakers
-                                .unwrap_or(1)
-                                .max(llm_speakers)
-                                .clamp(1, 3);
-                            result.estimated_speakers = Some(merged);
-                        }
+                        apply_topic_classification_to_probe_result(&mut result, classification);
                         result.stage = "topic".to_string();
                         emit_probe_progress(app, &result);
                     }
@@ -709,6 +731,20 @@ pub async fn probe_media_file(
     result.stage = "completed".to_string();
     emit_probe_progress(app, &result);
     Ok(result)
+}
+
+/// Executes the 3-stage preemptible background media intake probe for `audio_path`.
+///
+/// Emits progressive `probe-progress` events (`"acoustic"` -> `"asr"` -> `"topic"` -> `"completed"`
+/// or `"cancelled"` / `"failed"`) and guarantees all temporary WAV files and any transient
+/// `llama-server` process are cleaned up before returning.
+pub async fn probe_media_file(
+    app: &AppHandle,
+    state: &PipelineState,
+    job_id: &str,
+    audio_path: &str,
+) -> Result<MediaProbeResult> {
+    probe_media_file_entry(Some(app), state, job_id, audio_path).await
 }
 
 #[cfg(test)]
@@ -847,6 +883,104 @@ mod tests {
             assert!((start - exp_start).abs() < 1e-6);
             assert!((dur - 14.0).abs() < 1e-6);
         }
+    }
+
+    #[test]
+    fn maps_and_forwards_suggested_address_on_topic_classification() {
+        let mut result = MediaProbeResult {
+            job_id: "probe-addr-1".to_string(),
+            audio_path: "/tmp/interview.wav".to_string(),
+            stage: "asr".to_string(),
+            duration_ms: Some(32_000),
+            speech_ratio: Some(0.85),
+            estimated_speakers: Some(1),
+            detected_language: Some("en".to_string()),
+            topic: None,
+            suggested_style: None,
+            suggested_address: None,
+            error: None,
+        };
+
+        apply_topic_classification_to_probe_result(
+            &mut result,
+            translator::MediaTopicClassification {
+                topic: "TV sports press interview".to_string(),
+                suggested_style: crate::models::TranslationStyle::Natural,
+                suggested_address: Some(crate::models::AddressForm::PoliteVi),
+                estimated_speakers: Some(2),
+            },
+        );
+        assert_eq!(result.topic.as_deref(), Some("TV sports press interview"));
+        assert_eq!(
+            result.suggested_style,
+            Some(crate::models::TranslationStyle::Natural)
+        );
+        assert_eq!(
+            result.suggested_address,
+            Some(crate::models::AddressForm::PoliteVi)
+        );
+        assert_eq!(result.estimated_speakers, Some(2));
+
+        // Omitted suggested_address preserves existing value cleanly
+        apply_topic_classification_to_probe_result(
+            &mut result,
+            translator::MediaTopicClassification {
+                topic: "Casual peer podcast".to_string(),
+                suggested_style: crate::models::TranslationStyle::Natural,
+                suggested_address: Some(crate::models::AddressForm::InformalTi),
+                estimated_speakers: Some(1),
+            },
+        );
+        assert_eq!(
+            result.suggested_address,
+            Some(crate::models::AddressForm::InformalTi)
+        );
+        assert_eq!(result.estimated_speakers, Some(2));
+
+        // Long casual podcast (>= 20 min) in Auto resolves to InformalTi
+        let mut long_podcast = MediaProbeResult {
+            job_id: "probe-addr-2".to_string(),
+            audio_path: "/tmp/podcast.wav".to_string(),
+            stage: "asr".to_string(),
+            duration_ms: Some(25 * 60 * 1000),
+            speech_ratio: Some(0.9),
+            estimated_speakers: Some(2),
+            detected_language: Some("en".to_string()),
+            topic: None,
+            suggested_style: None,
+            suggested_address: None,
+            error: None,
+        };
+        apply_topic_classification_to_probe_result(
+            &mut long_podcast,
+            translator::MediaTopicClassification {
+                topic: "Tech discussion between hosts".to_string(),
+                suggested_style: crate::models::TranslationStyle::Natural,
+                suggested_address: Some(crate::models::AddressForm::Auto),
+                estimated_speakers: Some(2),
+            },
+        );
+        assert_eq!(
+            long_podcast.suggested_address,
+            Some(crate::models::AddressForm::InformalTi)
+        );
+
+        // Long TV/press interview in Auto resolves to PoliteVi
+        let mut tv_interview = long_podcast.clone();
+        tv_interview.suggested_address = None;
+        apply_topic_classification_to_probe_result(
+            &mut tv_interview,
+            translator::MediaTopicClassification {
+                topic: "TV press interview with coach".to_string(),
+                suggested_style: crate::models::TranslationStyle::Natural,
+                suggested_address: Some(crate::models::AddressForm::Auto),
+                estimated_speakers: Some(2),
+            },
+        );
+        assert_eq!(
+            tv_interview.suggested_address,
+            Some(crate::models::AddressForm::PoliteVi)
+        );
     }
 
     #[test]
@@ -1032,5 +1166,23 @@ mod tests {
 
         drop(cleanup);
         let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[tokio::test]
+    async fn probe_media_file_rejects_traversal_job_id_immediately() {
+        assert_eq!(validate_probe_job_id(" probe-123 ").unwrap(), "probe-123");
+        assert!(validate_probe_job_id("   ").is_err());
+
+        let state = PipelineState::default();
+        for bad in ["../escape", "/tmp/escape"] {
+            assert!(validate_probe_job_id(bad).is_err());
+            let err = probe_media_file_entry(None, &state, bad, "/nonexistent/audio.wav")
+                .await
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("Invalid checkpoint job_id"),
+                "unexpected probe error for {bad:?}: {err:#}"
+            );
+        }
     }
 }

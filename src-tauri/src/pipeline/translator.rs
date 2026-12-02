@@ -25,9 +25,14 @@ use std::time::Duration;
 
 const MIN_GAP_MS: u64 = 80;
 const ORPHAN_SHIFT_MAX_GAP_MS: u64 = 800;
+const POST_COMMA_ORPHAN_MAX_GAP_MS: u64 = 1200;
+const DANGLING_CONJUNCTION_LONG_PAUSE_MAX_GAP_MS: u64 = 2200;
+const DUPLICATE_CONJUNCTION_MAX_GAP_MS: u64 = 3000;
 const MAX_TOPIC_CONTEXT_CHARS: usize = 200;
 const MAX_GLOSSARY_TERM_CHARS: usize = 60;
 const MAX_AUTO_DOMAIN_GLOSSARY_ENTRIES: usize = 15;
+const MAX_ESTABLISHED_ENTITIES: usize = 25;
+const LONG_PODCAST_THRESHOLD_MS: u64 = 20 * 60 * 1000;
 const AWS_IMDS_V6: Ipv6Addr = Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -282,10 +287,12 @@ struct ChatChoice {
 }
 
 #[derive(Debug, Serialize)]
-struct BatchPromptPayload {
+struct BatchPromptPayload<'a> {
     context_before: Vec<PromptCueItem>,
     translate_cues: Vec<PromptCueItem>,
     context_after: Vec<PromptCueItem>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    established_names: Option<&'a [String]>,
 }
 
 #[derive(Debug, Serialize)]
@@ -854,88 +861,79 @@ fn build_serbian_style_guidelines(
 ) -> String {
     let address_rule = match address_form {
         AddressForm::PoliteVi => {
-            "ADDRESS REGISTER (Explicit polite 'Vi'): Consistently use polite 'Vi' address \
-             ('rekli ste', 'šta mislite', 'morate da vodite računa', 'treba Vam') across \
-             `context_before`, `translate_cues`, and `context_after`, and keep one consistent \
-             rendering for generic English 'you' without mixing 'ti' and 'Vi' toward the same addressee."
+            "ADDRESS REGISTER (Explicit polite 'Vi'): Use polite 'Vi' ('rekli ste', 'šta mislite', \
+             'morate da vodite računa', 'treba Vam', 'hvala Vam') across `context_before`, `translate_cues`, \
+             and `context_after`, holding 'Vi' through closing sign-offs/thank-yous; never mix 'ti' and 'Vi'."
         }
         AddressForm::InformalTi => {
-            "ADDRESS REGISTER (Explicit informal 'ti'): Consistently use direct conversational 'ti' \
-             address ('rekao si', 'šta misliš', 'moraš da paziš', 'treba ti') across \
-             `context_before`, `translate_cues`, and `context_after`, and keep generic 'you' \
-             consistent within each speaker's turn without slipping into 'Vi'."
+            "ADDRESS REGISTER (Explicit informal 'ti'): Use direct 'ti' ('rekao si', 'šta misliš', \
+             'moraš da paziš', 'treba ti', 'hvala ti') across `context_before`, `translate_cues`, and \
+             `context_after`, holding 'ti' through closing sign-offs/thank-yous; never slip into 'Vi'."
         }
         AddressForm::Auto => {
-            "ADDRESS REGISTER (Context-aware 'Vi' vs 'ti'): Choose polite 'Vi' ('rekli ste', \
-             'šta mislite', 'morate da vodite računa') for interviews, TV/press conferences, Q&As, \
-             lectures, and public/professional speakers; choose informal 'ti' ('rekao si', \
-             'šta misliš') ONLY for casual peer dialogue, friends, or family. For generic English \
-             'you', maintain ONE consistent form (either 'Vi', 'ti', or impersonal 'čovek'/reflexive 'se') \
-             across `context_before`, `translate_cues`, and `context_after` — never mix 'ti' and 'Vi'."
+            "ADDRESS REGISTER (Context-aware 'Vi' vs 'ti'): Use polite 'Vi' ('rekli ste', 'šta mislite') \
+             for TV/press interviews, lectures, formal talks, and public figures; use 'ti' ('rekao si', \
+             'šta misliš') for casual/long podcasts or peer friends. Hold the chosen register uniform \
+             (including closing thank-yous) across `context_before`, `translate_cues`, and `context_after`."
         }
     };
 
     let register_rule = if formal_style {
         "STYLE TONE (Formal broadcast/documentary Serbian — standardni književni stil): \
-         Use polished standard Ekavian broadcast/documentary Serbian ('smatrati', 'oceniti', \
-         'neophodno je', 'izuzetno', 'nesumnjivo', 'u redu') with clean infinitive complements or \
-         standard clauses ('moramo voditi računa', 'potrebno je sagledati'), avoiding casual slang \
-         and colloquialisms ('baš', 'skroz', 'fali', 'okej', 'važi', 'brate') while staying clear \
-         and idiomatic (u duhu srpskog jezika) rather than stiff bureaucratese.\n\
-         - DOMAIN-NEUTRAL CONTRAST EXAMPLES:\n\
-           * [TV interview] \"What did you change before the release?\" -> \"Šta ste izmenili pre objave?\"\n\
-           * [Documentary narration] \"You have to protect the archive.\" -> \"Neophodno je zaštititi arhivu.\"\n\
-           * [Broadcast confirmation] \"Understood, we will check that.\" -> \"Razumem, proverićemo to.\""
+         Polished Ekavian ('smatrati', 'oceniti', 'neophodno je', 'izuzetno') with standard clauses \
+         ('moramo voditi računa'), avoiding slang ('baš', 'skroz', 'fali', 'okej', 'važi', 'brate') \
+         while staying idiomatic (u duhu srpskog jezika).\n\
+         - EXAMPLES: [Interview] \"What did you change before the release?\" -> \"Šta ste izmenili pre objave?\" | \
+         [Doc] \"You have to protect the archive.\" -> \"Neophodno je zaštititi arhivu.\" | \
+         [Confirm] \"Understood, we will check that.\" -> \"Razumem, proverićemo to.\""
     } else {
         "STYLE TONE (Natural contemporary spoken Serbian — prirodan govorni srpski): \
-         Use living everyday Ekavian Serbian syntax, preferring natural spoken 'da' + present \
-         constructions ('moramo da naučimo', 'treba da pazimo', 'možemo da proverimo') over \
-         bookish infinitives, and natural everyday phrasing over stiff newspaper wording ('adekvatno', \
-         'realizovati', 'konstatovati'). This natural tone works seamlessly with EITHER polite 'Vi' \
-         for interviews (\"Šta mislite da je razlog?\", \"Morate da pazite na rokove.\") OR 'ti' for \
-         peers (\"Šta misliš zašto se desilo?\"), keeping it authentic without forced caricature slang.\n\
-         - DOMAIN-NEUTRAL CONTRAST EXAMPLES:\n\
-           * [TV interview, polite Vi] \"How do you handle the pressure?\" -> \"Kako se nosite sa pritiskom?\"\n\
-           * [Peer podcast, informal ti] \"You really need to hear this part.\" -> \"Stvarno moraš da čuješ ovaj deo.\"\n\
-           * [Casual confirmation] \"That works, let's move on.\" -> \"Važi, idemo dalje.\""
+         Living Ekavian syntax preferring 'da' + present ('moramo da naučimo', 'treba da pazimo') over \
+         bookish infinitives and stiff wording ('adekvatno', 'realizovati', 'konstatovati'), pairing \
+         cleanly with polite 'Vi' for interviews or 'ti' for peers.\n\
+         - EXAMPLES: [Interview, Vi] \"How do you handle the pressure?\" -> \"Kako se nosite sa pritiskom?\" | \
+         [Podcast, ti] \"You really need to hear this part.\" -> \"Stvarno moraš da čuješ ovaj deo.\" | \
+         [Confirm] \"That works, let's move on.\" -> \"Važi, idemo dalje.\""
     };
 
     let idioms_rule = if remove_fillers {
-        "NATURAL IDIOMS: Translate communicative intent rather than literal English wording \
-         ('at the end of the day' -> 'na kraju krajeva', 'it makes sense' -> 'ima smisla'). \
-         Do NOT translate empty spoken fillers like 'you know' or 'kind of' when they carry zero \
-         semantic meaning — omit them cleanly."
+        "NATURAL IDIOMS: Translate intent rather than literal words ('at the end of the day' -> \
+         'na kraju krajeva', 'it makes sense' -> 'ima smisla'); omit empty spoken fillers."
     } else {
-        "NATURAL IDIOMS & DISCOURSE MARKERS: Translate conversational expressions authentically \
-         ('you know' -> 'znaš' / 'znate', 'kind of' -> 'nekako' / 'donekle', \
-         'at the end of the day' -> 'na kraju krajeva', 'it makes sense' -> 'ima smisla')."
+        "NATURAL IDIOMS & DISCOURSE MARKERS: Translate expressions authentically ('you know' -> \
+         'znaš'/'znate', 'kind of' -> 'nekako'/'donekle', 'at the end of the day' -> \
+         'na kraju krajeva', 'it makes sense' -> 'ima smisla')."
     };
 
     format!(
         "SERBIAN LINGUISTIC & STYLISTIC RULES (u duhu srpskog jezika):\n\
-         - STRICT EKAVIAN SERBIAN: Always use standard Serbian Ekavian vocabulary \
-         ('mleko', 'devojka', 'vreme', 'gde', 'lepo', 'hiljada', 'muzika', 'nedelja', 'uslov', 'voz', 'hleb') — \
-         NEVER Ijekavian or Croatian lexical forms ('mlijeko', 'vrijeme', 'tko', 'krajolik', \
-         'tisuća', 'glazba', 'tjedan', 'uvjet', 'vlak', 'kruh'). Use accurate Serbian grammar and cases; \
-         never invent non-existent words.\n\
-         - ANTI-CALQUE & PRAGMATIC MEANING: Translate speaker intent rather than first-match dictionary \
-         equivalents or English sentence frames: avoid literal 'osećam da' for cognitive \"I feel like...\" \
-         (use 'mislim da', 'imam utisak da', 'čini mi se da'); avoid combative 'izazvao nas je' for leadership \
-         \"challenged us to do better\" (use 'pozvao nas je na odgovornost', 'tražio je od nas'); tighten stacked \
-         adverbs ('verovatno jednostavno' -> 'prosto' / 'verovatno samo'), redundant verb-noun pairs \
-         ('iskoristiti X u svoju korist' -> 'iskoristiti podršku/prednost X'), and verbose 'još uvek' when \
-         concise 'još' preserves meaning.\n\
-         - ACTIVE & REFLEXIVE VOICE: Prefer active or reflexive ('se') constructions over unnatural \
-         English-style 'od strane' passives ('it was decided by the committee' -> 'odbor je odlučio' / 'odlučeno je').\n\
-         - NO REDUNDANT POSSESSIVES: Omit unnecessary English possessives ('moj', 'tvoj', 'njegov', 'njen') \
-         on body parts, family, and personal items ('stavio je ruke u džepove'), using reflexive 'svoj' when referring \
-         back to the subject.\n\
-         - STRICT ENCLITIC PLACEMENT: Place Serbian enclitics ('je', 'sam', 'si', 'smo', 'ste', 'su', \
-         'bih', 'bi', 'se', 'mi', 'ti', 'mu', 'joj', 'ga', 'ih') in the natural second syntactic slot of the clause — \
-         never strand them awkwardly after pauses or cue boundaries.\n\
-         - SERBIAN PUNCTUATION HYGIENE: Under Serbian Pravopis, NEVER copy English commas after sentence-initial \
-         conjunctions ('I,', 'A,', 'Ali,', 'Pa,', 'Tako da,' -> write 'I mislim...', 'Tako da je...', 'Ali to...') \
-         unless bounding a genuine parenthetical insertion with a closing comma ('I, naravno, pobedili smo.').\n\
+         - STRICT EKAVIAN: Standard Ekavian ('mleko', 'vreme', 'gde', 'lepo', 'hiljada', 'muzika', \
+         'nedelja', 'uslov', 'voz', 'hleb') — NEVER Ijekavian/Croatian ('mlijeko', 'vrijeme', 'tko', \
+         'krajolik', 'tisuća', 'glazba', 'tjedan', 'uvjet', 'vlak', 'kruh'); never invent words.\n\
+         - ANTI-CALQUE & PRAGMATIC MEANING: Translate speaker intent, not literal frames: 'I feel like' -> \
+         'mislim da'/'čini mi se da' (not 'osećam da'); 'off the top of my head' -> 'iz glave'/'napamet' \
+         (not 's vrha glave'); watch false friends ('rezervacija' booking vs 'rezervat' reserve; monetary \
+         'iznos', NEVER 'količina'); non-combative 'challenged us' -> 'pozvao nas je na odgovornost' \
+         (not 'izazvao nas je'); tighten stacked adverbs ('verovatno jednostavno' -> 'prosto'), \
+         'iskoristiti X u svoju korist' -> 'iskoristiti podršku X', and verbose 'još uvek' -> 'još'; \
+         avoid archaisms and invented words.\n\
+         - SERBIAN VERB TRANSITIVITY & CASE GOVERNMENT: Respect transitivity ('lopta kruži', NEVER \
+         'kružiti loptu'), case ('impresionirati nekoga [acc.]', NEVER dative 'nekome'), and impersonal \
+         3rd-person singular neuter 'trebati' ONLY ('nije trebalo da se spustim', 'trebalo je da pobedimo' \
+         — NEVER 'nisam trebao', 'nisam trebalo', 'smo trebali').\n\
+         - VOCATIVES, POSSESSIVES & TRANSLITERATION: Keep foreign masculine names in -k/-g/-h \
+         unpalatalized in vocative ('Derek', 'Mark', 'Erik', NEVER 'Dereče') and use 'Treneru' \
+         (NEVER 'Trenere'); capitalize proper-noun possessives in -ov/-ev/-in ('Partizanovi navijači', \
+         'Beogradovi', 'Markov'); use consistent Serbian phonetic transliteration of foreign names across \
+         `context_before`, `translate_cues`, `context_after`.\n\
+         - ACTIVE/REFLEXIVE & POSSESSIVES: Prefer active/'se' over 'od strane' passives ('odbor je odlučio'); \
+         drop redundant 'moj'/'tvoj'/'njegov'/'njen' on body parts/family, using reflexive 'svoj'.\n\
+         - STRICT ENCLITIC PLACEMENT: Keep enclitics ('je', 'sam', 'si', 'smo', 'ste', 'su', 'bih', 'bi', \
+         'se', 'mi', 'ti', 'mu', 'joj', 'ga', 'ih') in the clause's second syntactic slot.\n\
+         - SERBIAN PUNCTUATION HYGIENE & QUOTATION MARKS: Under Pravopis, NEVER put commas after \
+         conjunctions ('I,', 'i,', 'a,', 'ali,', 'pa,', 'tako da,' -> 'I mislim...', 'i onda...', 'tako da je...') \
+         unless bounding a parenthetical ('I, naravno, pobedili smo.'). Enclose direct speech or \
+         inner thoughts in consistent editorial/Serbian quotation marks („…“ / ‚…‘).\n\
          - {idioms_rule}\n\
          - {address_rule}\n\
          - {register_rule}"
@@ -946,18 +944,18 @@ fn build_filler_guidelines(serbian_examples: bool, remove_fillers: bool) -> &'st
     if remove_fillers {
         if serbian_examples {
             "SPOKEN FILLER & DISFLUENCY REMOVAL:\n\
-             - Omit pure conversational fillers, vocal hesitations, false starts, and stutters \
-             ('znači', 'ovaj', 'onaj', 'kako se zove', 'mislim', 'you know', 'like', 'I mean', 'sort of', 'basically', 'um', 'uh') \
-             whenever they carry zero semantic meaning in context.\n\
-             - STRICTLY PRESERVE lexical/semantic uses of these words (e.g., \"Ovaj čovek\", \"Šta to znači?\", \"Mislim da grešiš\", \"I like it\", \"What do you mean?\").\n\
-             - If a short cue consists exclusively of spoken fillers (e.g., \"Like,\", \"You know,\", \"Um,\", \"Znači,\", \"Ovaj,\") with no remaining semantic meaning, keep its cue ID key in the JSON and output \"[EMPTY]\" (or \"\") — NEVER translate an isolated filler literally (e.g., do NOT output \"Kao,\" or \"Znate,\")."
+             - Drop empty fillers/stutters ('znači', 'ovaj', 'onaj', 'kako se zove', 'mislim', \
+             'you know', 'like', 'I mean', 'sort of', 'basically', 'um', 'uh'), repeated-word stutters \
+             ('tako da da' -> 'tako da', 'imam, imam' -> 'imam'), and semantically empty conversational \
+             padding ('znate', 'prosto', 'rekao bih', 'nekako', 'i slično').\n\
+             - PRESERVE lexical uses (\"Ovaj čovek\", \"Šta to znači?\", \"Mislim da grešiš\", \"I like it\").\n\
+             - Output \"[EMPTY]\" (or \"\") for pure filler-only cues — NEVER translate an isolated filler literally."
         } else {
             "SPOKEN FILLER & DISFLUENCY REMOVAL:\n\
-             - Omit pure conversational fillers, vocal hesitations, false starts, and stutters \
-             ('you know', 'like', 'I mean', 'sort of', 'basically', 'um', 'uh') \
-             whenever they carry zero semantic meaning in context.\n\
-             - STRICTLY PRESERVE lexical/semantic uses of these words (e.g., \"I like it\", \"What do you mean?\").\n\
-             - If a short cue consists exclusively of spoken fillers (e.g., \"Like,\", \"You know,\", \"Um,\") with no remaining semantic meaning, keep its cue ID key in the JSON and output \"[EMPTY]\" (or \"\") — NEVER translate an isolated filler literally."
+             - Drop empty fillers/stutters ('you know', 'like', 'I mean', 'sort of', 'basically', 'um', 'uh'), \
+             repeated-word stutters, and semantically empty conversational padding.\n\
+             - PRESERVE lexical uses (\"I like it\", \"What do you mean?\").\n\
+             - Output \"[EMPTY]\" (or \"\") for pure filler-only cues — NEVER translate an isolated filler literally."
         }
     } else {
         "DISCOURSE MARKER PRESERVATION:\n\
@@ -1003,7 +1001,7 @@ pub fn build_system_prompt_with_options(
                     "You are an expert subtitle translator from '{}' to '{}' and ASR transcript proofreader. {}\n\
                      STRICT RULES:\n\
                      1. Reconstruct full sentences mentally across adjacent cues (`context_before`, `translate_cues`, `context_after`) so that phrases split across cue boundaries translate into coherent, natural grammar.\n\
-                     2. ALSO fix obvious speech-to-text phonetic/homophone errors in the source text (e.g., \"Aesip\" -> \"Aesop\", or domain-incoherent phonetic mishearings when `AUDIO TOPIC & DOMAIN CONTEXT` clarifies the real spoken phrase) based on context without altering the speaker's intended meaning, and translate using the corrected source meaning.\n\
+                     2. ALSO fix speech-to-text phonetic/homophone errors in the source text (e.g., \"Aesip\" -> \"Aesop\", non-native accent phonetic homophones, misheard numbers or domain terms clarified by `AUDIO TOPIC & DOMAIN CONTEXT`), and restore dropped sentence periods when ASR fuses opposing clauses without a period, without altering the speaker's intended meaning; translate using the corrected source meaning.\n\
                      3. Translate ONLY the items in `translate_cues`, preserving each cue's corresponding portion of the sentence and staying within each item's `max_chars` reading-speed budget whenever natural. Never open a new sentence with a single stranded word at the end of a cue when `context_after` carries the rest of that sentence.\n\
                      4. NEVER merge, split, add, or drop cues. Return the EXACT same `id` keys as in `translate_cues`.\n\
                      5. Output ONLY a valid JSON object mapping each cue ID string to an object `{{\"1\": {{\"source\": \"<corrected source text>\", \"text\": \"<translated text>\"}}}}` with no markdown fences and no commentary.",
@@ -1077,7 +1075,9 @@ pub fn build_system_prompt_with_options(
         if let Some(clean_topic) = opts.topic_context.and_then(sanitize_topic_context) {
             prompt.push_str(&format!(
                 "\n\nAUDIO TOPIC & DOMAIN CONTEXT: {clean_topic}\n\
-                 Use this domain context to disambiguate technical, specialized, or proper-noun terminology accurately across batches."
+                 Use this domain context to disambiguate technical, specialized, or proper-noun terminology \
+                 and to choose domain-native Serbian terminology, idioms, and conversational register \
+                 consistently across batches."
             ));
         }
     }
@@ -1140,8 +1140,37 @@ fn ends_with_boundary_punct(token: &str) -> bool {
     trimmed.ends_with(['.', '!', '?', '…', ',', ';', ':', '—', '–'])
 }
 
+fn ends_with_clause_punct(token: &str) -> bool {
+    let trimmed = token.trim_end_matches(['"', '\'', '”', '’', '»', ')', ']']);
+    trimmed.ends_with([',', ';', ':', '—', '–'])
+}
+
+fn ends_with_minor_clause_punct(token: &str) -> bool {
+    let trimmed = token.trim_end_matches(['"', '\'', '”', '’', '»', ')', ']']);
+    trimmed.ends_with([',', ';', ':'])
+}
+
+fn starts_with_lowercase_letter(token: &str) -> bool {
+    token
+        .trim_start_matches(['"', '\'', '„', '“', '”', '‚', '‘', '’', '«', '(', '['])
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_lowercase())
+}
+
+fn is_shiftable_orphan_word(token: &str) -> bool {
+    !ends_with_boundary_punct(token)
+        && token.chars().any(|c| c.is_alphanumeric())
+        && !(token.starts_with('[') && token.ends_with(']'))
+}
+
 fn is_abbreviation_or_ordinal(token: &str) -> bool {
-    let trimmed = token.trim_matches(|c: char| matches!(c, '"' | '\'' | '”' | '’' | '(' | ')' | '[' | ']'));
+    let trimmed = token.trim_matches(|c: char| {
+        matches!(
+            c,
+            '"' | '\'' | '”' | '“' | '’' | '‘' | '»' | '(' | ')' | '[' | ']'
+        )
+    });
     let Some(stem) = trimmed.strip_suffix('.') else {
         return false;
     };
@@ -1149,6 +1178,9 @@ fn is_abbreviation_or_ordinal(token: &str) -> bool {
         return false;
     }
     if stem.chars().all(|c| c.is_ascii_digit()) {
+        return true;
+    }
+    if stem.contains('.') && stem.chars().any(|c| c.is_alphabetic()) {
         return true;
     }
     let lower = sr_script::to_latin(stem).to_lowercase();
@@ -1172,6 +1204,9 @@ fn is_abbreviation_or_ordinal(token: &str) -> bool {
             | "npr"
             | "itd"
             | "sl"
+            | "god"
+            | "sv"
+            | "čl"
             | "e.g"
             | "i.e"
     )
@@ -1187,6 +1222,304 @@ fn starts_with_dialogue_dash(text: &str) -> bool {
         || trimmed == "—"
 }
 
+fn is_dangling_trailing_word(word: &str) -> bool {
+    if ends_with_boundary_punct(word) {
+        return false;
+    }
+    let trimmed = word.trim_matches(|c: char| !c.is_alphanumeric());
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.chars().count() == 1 && !trimmed.chars().any(|c| c.is_lowercase()) {
+        return false;
+    }
+    let lower = sr_script::to_latin(trimmed).to_lowercase();
+    matches!(
+        lower.as_str(),
+        "o" | "u"
+            | "na"
+            | "sa"
+            | "s"
+            | "da"
+            | "i"
+            | "a"
+            | "ali"
+            | "nego"
+            | "kao"
+            | "jer"
+            | "za"
+            | "od"
+            | "do"
+            | "iz"
+            | "po"
+            | "pri"
+            | "ka"
+            | "k"
+            | "kroz"
+            | "ili"
+            | "pa"
+            | "te"
+            | "već"
+            | "vec"
+            | "koji"
+            | "koja"
+            | "koje"
+            | "čiji"
+            | "ciji"
+            | "čija"
+            | "cija"
+            | "čije"
+            | "cije"
+            | "je"
+            | "su"
+            | "sam"
+            | "si"
+            | "smo"
+            | "ste"
+            | "bi"
+            | "bih"
+            | "će"
+            | "ce"
+            | "ću"
+            | "cu"
+            | "ćeš"
+            | "ces"
+            | "ćemo"
+            | "cemo"
+            | "ćete"
+            | "cete"
+            | "ne"
+            | "ni"
+            | "niti"
+            | "dok"
+            | "ako"
+            | "kad"
+            | "kada"
+            | "gde"
+            | "što"
+            | "sto"
+            | "kako"
+            | "bez"
+            | "kod"
+            | "uz"
+            | "nad"
+            | "pod"
+            | "pred"
+            | "pre"
+            | "posle"
+            | "zbog"
+    )
+}
+
+fn is_thinking_pause_conjunction(word: &str) -> bool {
+    if !is_dangling_trailing_word(word) {
+        return false;
+    }
+    let trimmed = word.trim_matches(|c: char| !c.is_alphanumeric());
+    let lower = sr_script::to_latin(trimmed).to_lowercase();
+    matches!(
+        lower.as_str(),
+        "ali" | "kao" | "nego" | "jer" | "pa" | "ili" | "već" | "vec" | "dok" | "ako" | "kad" | "kada"
+    )
+}
+
+fn is_duplicate_conjunction_token(word: &str) -> bool {
+    if !is_dangling_trailing_word(word) {
+        return false;
+    }
+    let trimmed = word.trim_matches(|c: char| !c.is_alphanumeric());
+    let lower = sr_script::to_latin(trimmed).to_lowercase();
+    matches!(
+        lower.as_str(),
+        "ali" | "kao" | "nego" | "jer" | "pa" | "ili" | "već" | "vec" | "dok" | "ako" | "kad" | "kada" | "i" | "a"
+    )
+}
+
+fn ends_with_unambiguous_sentence_terminal(text: &str) -> bool {
+    let trimmed = text
+        .trim_end()
+        .trim_end_matches(['"', '\'', '”', '“', '’', '‘', '»', ')', ']']);
+    if trimmed.is_empty() || trimmed.ends_with("..") || trimmed.ends_with('…') {
+        return false;
+    }
+    if trimmed.ends_with('!') || trimmed.ends_with('?') {
+        return true;
+    }
+    if trimmed.ends_with('.') {
+        let last_token = text.split_whitespace().last().unwrap_or("");
+        return !is_abbreviation_or_ordinal(last_token);
+    }
+    false
+}
+
+fn capitalize_first_cue_letter(text: &str) -> Option<String> {
+    let mut byte_idx = 0usize;
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    let mut pos = 0usize;
+
+    while pos < chars.len() {
+        let (idx, ch) = chars[pos];
+        if ch.is_whitespace()
+            || matches!(ch, '"' | '\'' | '„' | '“' | '”' | '‚' | '‘' | '’' | '«')
+        {
+            pos += 1;
+            continue;
+        }
+        if matches!(ch, '-' | '–' | '—') {
+            let next_is_space_or_alpha = chars
+                .get(pos + 1)
+                .is_some_and(|&(_, n)| n.is_whitespace() || n.is_alphabetic());
+            if next_is_space_or_alpha {
+                pos += 1;
+                continue;
+            }
+        }
+        if ch.is_alphabetic() && ch.is_lowercase() {
+            byte_idx = idx;
+            let upper: String = ch.to_uppercase().collect();
+            let mut out = String::with_capacity(text.len() + upper.len());
+            out.push_str(&text[..byte_idx]);
+            out.push_str(&upper);
+            out.push_str(&text[byte_idx + ch.len_utf8()..]);
+            return Some(out);
+        }
+        return None;
+    }
+
+    let _ = byte_idx;
+    None
+}
+
+/// Inspects adjacent cues `k` and `k + 1`: when cue `k` ends with unambiguous sentence-terminal
+/// punctuation (`.`, `!`, `?` — excluding ellipses `...`/`…`, abbreviations such as `npr.`/`itd.`/`dr.`,
+/// and ordinal numbers like `1.`) and cue `k + 1` begins with a lowercase letter (respecting optional
+/// leading `"- "` or opening quotes), capitalizes the first alphabetic letter of cue `k + 1`.
+pub fn fix_cross_cue_sentence_capitalization(cues: &mut [SubtitleCue]) -> bool {
+    if cues.len() < 2 {
+        return false;
+    }
+
+    let mut changed = false;
+    for k in 0..(cues.len() - 1) {
+        let use_translated_k = !cues[k].translated_text.trim().is_empty();
+        let use_translated_next = !cues[k + 1].translated_text.trim().is_empty();
+        if use_translated_k != use_translated_next {
+            continue;
+        }
+
+        let (text_k, text_next) = if use_translated_k {
+            (
+                cues[k].translated_text.as_str(),
+                cues[k + 1].translated_text.as_str(),
+            )
+        } else {
+            (cues[k].source_text.as_str(), cues[k + 1].source_text.as_str())
+        };
+
+        if !ends_with_unambiguous_sentence_terminal(text_k) {
+            continue;
+        }
+
+        if let Some(updated) = capitalize_first_cue_letter(text_next) {
+            if use_translated_k {
+                cues[k + 1].translated_text = updated;
+            } else {
+                cues[k + 1].source_text = updated;
+            }
+            changed = true;
+        }
+    }
+
+    changed
+}
+
+/// Strips false `"- "` / `"– "` / `"— "` dialogue dashes left on mid-sentence continuations or
+/// lowercase cue starts when the preceding cue does not end with sentence-terminal punctuation.
+/// Never alters intentional multi-line combined rapid-dialogue cues (`"- Line A\n- Line B"`).
+pub fn strip_false_mid_sentence_dialogue_dashes(
+    cues: &mut [SubtitleCue],
+    rules: &SegmentRules,
+) -> bool {
+    if cues.len() < 2 {
+        return false;
+    }
+    let rules = segmenter::normalize_rules(rules);
+    let mut changed = false;
+
+    for k in 0..(cues.len() - 1) {
+        let use_translated_k = !cues[k].translated_text.trim().is_empty();
+        let use_translated_next = !cues[k + 1].translated_text.trim().is_empty();
+        if use_translated_k != use_translated_next {
+            continue;
+        }
+
+        let (text_k, text_next) = if use_translated_k {
+            (
+                cues[k].translated_text.as_str(),
+                cues[k + 1].translated_text.as_str(),
+            )
+        } else {
+            (cues[k].source_text.as_str(), cues[k + 1].source_text.as_str())
+        };
+
+        let trimmed_next = text_next.trim_start();
+        let dash_prefix_bytes = if trimmed_next.starts_with("- ")
+            || trimmed_next.starts_with("– ")
+            || trimmed_next.starts_with("— ")
+        {
+            if trimmed_next
+                .lines()
+                .nth(1)
+                .is_some_and(starts_with_dialogue_dash)
+            {
+                0
+            } else {
+                trimmed_next.chars().next().map_or(0, |c| c.len_utf8()) + 1
+            }
+        } else {
+            0
+        };
+
+        if dash_prefix_bytes == 0 {
+            continue;
+        }
+
+        let stripped_flat = trimmed_next[dash_prefix_bytes..]
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if stripped_flat.is_empty() {
+            continue;
+        }
+
+        let prev_trimmed = text_k
+            .trim_end()
+            .trim_end_matches(['"', '\'', '”', '“', '’', '‘', '»', ')', ']']);
+        let prev_ends_terminal = ends_with_unambiguous_sentence_terminal(text_k)
+            || prev_trimmed.ends_with("...")
+            || prev_trimmed.ends_with('…')
+            || prev_trimmed.ends_with('—')
+            || prev_trimmed.ends_with("--");
+        let next_starts_lower = starts_with_lowercase_letter(&stripped_flat);
+
+        if !prev_ends_terminal || next_starts_lower {
+            let rewrapped = segmenter::wrap_balanced_lines(
+                &stripped_flat,
+                rules.max_chars_per_line,
+                rules.max_lines,
+            );
+            if use_translated_k {
+                cues[k + 1].translated_text = rewrapped;
+            } else {
+                cues[k + 1].source_text = rewrapped;
+            }
+            changed = true;
+        }
+    }
+
+    changed
+}
+
 fn shift_trailing_orphan_starters_inner(cues: &mut [SubtitleCue], rules: &SegmentRules) -> bool {
     if cues.len() < 2 {
         return false;
@@ -1197,119 +1530,300 @@ fn shift_trailing_orphan_starters_inner(cues: &mut [SubtitleCue], rules: &Segmen
         .max_chars_per_line
         .saturating_mul(rules.max_lines)
         .max(1) as usize;
-    let mut changed = false;
+    let mut any_changed = false;
 
-    for k in 0..(cues.len() - 1) {
-        let gap_ms = cues[k + 1].start_ms.saturating_sub(cues[k].end_ms);
-        if gap_ms > ORPHAN_SHIFT_MAX_GAP_MS {
-            continue;
-        }
-
-        let use_translated_k = !cues[k].translated_text.trim().is_empty();
-        let use_translated_next = !cues[k + 1].translated_text.trim().is_empty();
-        if use_translated_k != use_translated_next {
-            continue;
-        }
-
-        let (text_k, text_next) = if use_translated_k {
-            (
-                cues[k].translated_text.clone(),
-                cues[k + 1].translated_text.clone(),
-            )
-        } else {
-            (cues[k].source_text.clone(), cues[k + 1].source_text.clone())
-        };
-
-        if starts_with_dialogue_dash(&text_next) {
-            continue;
-        }
-
-        let words_k: Vec<&str> = text_k.split_whitespace().collect();
-        let words_next: Vec<&str> = text_next.split_whitespace().collect();
-        if words_k.len() < 2 || words_next.is_empty() {
-            continue;
-        }
-
-        let penultimate = words_k[words_k.len() - 2];
-        let last_word = words_k[words_k.len() - 1];
-
-        if !ends_with_boundary_punct(penultimate) || is_abbreviation_or_ordinal(penultimate) {
-            continue;
-        }
-        if ends_with_boundary_punct(last_word) {
-            continue;
-        }
-        if !last_word.chars().any(|c| c.is_alphanumeric())
-            || (last_word.starts_with('[') && last_word.ends_with(']'))
-        {
-            continue;
-        }
-
-        let new_k_flat = words_k[..words_k.len() - 1].join(" ");
-        let new_next_flat = format!("{last_word} {}", words_next.join(" "));
-        if new_next_flat.chars().count() > max_total_chars {
-            continue;
-        }
-
-        let wrapped_k =
-            segmenter::wrap_balanced_lines(&new_k_flat, rules.max_chars_per_line, rules.max_lines);
-        let wrapped_next = segmenter::wrap_balanced_lines(
-            &new_next_flat,
-            rules.max_chars_per_line,
-            rules.max_lines,
-        );
-
-        if use_translated_k {
-            cues[k].translated_text = wrapped_k;
-            cues[k + 1].translated_text = wrapped_next;
-        } else {
-            cues[k].source_text = wrapped_k;
-            cues[k + 1].source_text = wrapped_next;
-        }
-
-        // Proportionally nudge a tight/bridged boundary (~120-200 ms) while enforcing >= MIN_GAP_MS
-        let dur_k = cues[k].end_ms.saturating_sub(cues[k].start_ms);
-        let total_chars_k = text_k.chars().count().max(1) as u64;
-        let moved_chars = last_word.chars().count().max(1) as u64;
-        let desired_nudge = dur_k
-            .saturating_mul(moved_chars)
-            .checked_div(total_chars_k)
-            .unwrap_or(160)
-            .clamp(120, 200);
-
-        let min_k_dur = 300u64.min(dur_k / 2);
-        let earliest_e_k = cues[k].start_ms.saturating_add(min_k_dur);
-        let target_e_k = cues[k]
-            .end_ms
-            .saturating_sub(desired_nudge)
-            .max(earliest_e_k);
-        let min_next_start = target_e_k.saturating_add(MIN_GAP_MS);
-        let max_next_start = cues[k + 1].end_ms.saturating_sub(MIN_GAP_MS);
-
-        if min_next_start < cues[k + 1].end_ms && target_e_k > cues[k].start_ms {
-            let new_next_start = cues[k + 1]
-                .start_ms
-                .saturating_sub(desired_nudge)
-                .max(min_next_start)
-                .min(max_next_start.max(min_next_start));
-            let new_e_k = target_e_k.min(new_next_start.saturating_sub(MIN_GAP_MS));
-            if new_e_k > cues[k].start_ms && new_next_start < cues[k + 1].end_ms {
-                cues[k].end_ms = new_e_k;
-                cues[k + 1].start_ms = new_next_start;
-            }
-        }
-
-        segmenter::compute_cue_metrics(&mut cues[k], &rules);
-        segmenter::compute_cue_metrics(&mut cues[k + 1], &rules);
-        changed = true;
+    enum OrphanCandidate {
+        Shift {
+            new_k_flat: String,
+            new_next_flat: String,
+            moved_tail: String,
+        },
+        DropFromK {
+            new_k_flat: String,
+        },
     }
 
-    changed
+    for _pass in 0..2 {
+        let mut pass_changed = false;
+
+        for k in 0..(cues.len() - 1) {
+            let gap_ms = cues[k + 1].start_ms.saturating_sub(cues[k].end_ms);
+            if gap_ms > DUPLICATE_CONJUNCTION_MAX_GAP_MS {
+                continue;
+            }
+
+            let use_translated_k = !cues[k].translated_text.trim().is_empty();
+            let use_translated_next = !cues[k + 1].translated_text.trim().is_empty();
+            if use_translated_k != use_translated_next {
+                continue;
+            }
+
+            let (text_k, text_next) = if use_translated_k {
+                (
+                    cues[k].translated_text.clone(),
+                    cues[k + 1].translated_text.clone(),
+                )
+            } else {
+                (cues[k].source_text.clone(), cues[k + 1].source_text.clone())
+            };
+
+            if starts_with_dialogue_dash(&text_next) {
+                continue;
+            }
+
+            let words_k: Vec<&str> = text_k.split_whitespace().collect();
+            let words_next: Vec<&str> = text_next.split_whitespace().collect();
+            if words_k.len() < 2 || words_next.is_empty() {
+                continue;
+            }
+
+            let next_starts_lower = starts_with_lowercase_letter(words_next[0]);
+            let next_joined = words_next.join(" ");
+
+            let mut candidate: Option<OrphanCandidate> = None;
+
+            // Poluga 4A: fuse standalone unpunctuated Serbian superlative prefix `naj` / `нај`
+            // directly onto a lowercase alphabetic word at the start of cue `k + 1` without a space.
+            let last_word = words_k[words_k.len() - 1];
+            let next_first = words_next[0];
+            let is_naj_prefix = matches!(last_word, "naj" | "Naj" | "нај" | "Нај");
+            let next_starts_alpha_lower = next_first
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_alphabetic() && c.is_lowercase());
+            if gap_ms <= POST_COMMA_ORPHAN_MAX_GAP_MS && is_naj_prefix && next_starts_alpha_lower {
+                let has_alpha_prefix = words_k[..words_k.len() - 1]
+                    .iter()
+                    .any(|w| w.chars().any(|c| c.is_alphanumeric()));
+                let naj_is_cyr = last_word == "нај" || last_word == "Нај";
+                let next_is_cyr = sr_script::to_latin(next_first) != next_first;
+                if has_alpha_prefix && naj_is_cyr == next_is_cyr {
+                    let new_k_flat = words_k[..words_k.len() - 1].join(" ");
+                    let fused_first = format!("{last_word}{next_first}");
+                    let new_next_flat = if words_next.len() > 1 {
+                        format!("{fused_first} {}", words_next[1..].join(" "))
+                    } else {
+                        fused_first
+                    };
+                    if new_next_flat.chars().count() <= max_total_chars {
+                        candidate = Some(OrphanCandidate::Shift {
+                            new_k_flat,
+                            new_next_flat,
+                            moved_tail: last_word.to_string(),
+                        });
+                    }
+                }
+            }
+
+            if candidate.is_none() && words_k.len() >= 3 {
+                let anchor = words_k[words_k.len() - 3];
+                let starter = words_k[words_k.len() - 2];
+                let last_word = words_k[words_k.len() - 1];
+                let has_alpha_prefix = words_k[..words_k.len() - 2]
+                    .iter()
+                    .any(|w| w.chars().any(|c| c.is_alphanumeric()));
+                let starter_lower = sr_script::to_latin(
+                    starter.trim_matches(|c: char| !c.is_alphanumeric()),
+                )
+                .to_lowercase();
+                let last_lower = sr_script::to_latin(
+                    last_word.trim_matches(|c: char| !c.is_alphanumeric()),
+                )
+                .to_lowercase();
+                let is_tako_da = starter_lower == "tako"
+                    && last_lower == "da"
+                    && !ends_with_boundary_punct(starter)
+                    && is_shiftable_orphan_word(last_word);
+
+                let next_repeats_tako_da = is_tako_da
+                    && words_next.len() >= 2
+                    && sr_script::to_latin(
+                        words_next[0].trim_matches(|c: char| !c.is_alphanumeric()),
+                    )
+                    .to_lowercase()
+                        == "tako"
+                    && sr_script::to_latin(
+                        words_next[1].trim_matches(|c: char| !c.is_alphanumeric()),
+                    )
+                    .to_lowercase()
+                        == "da";
+
+                if has_alpha_prefix
+                    && next_repeats_tako_da
+                    && gap_ms <= DUPLICATE_CONJUNCTION_MAX_GAP_MS
+                {
+                    candidate = Some(OrphanCandidate::DropFromK {
+                        new_k_flat: words_k[..words_k.len() - 2].join(" "),
+                    });
+                } else {
+                    let max_gap = if is_tako_da {
+                        DANGLING_CONJUNCTION_LONG_PAUSE_MAX_GAP_MS
+                    } else if next_starts_lower {
+                        POST_COMMA_ORPHAN_MAX_GAP_MS
+                    } else {
+                        ORPHAN_SHIFT_MAX_GAP_MS
+                    };
+                    let valid_two_word_tail = is_tako_da
+                        || (ends_with_minor_clause_punct(anchor)
+                            && is_dangling_trailing_word(starter)
+                            && is_shiftable_orphan_word(last_word));
+
+                    if gap_ms <= max_gap && has_alpha_prefix && valid_two_word_tail {
+                        let moved_tail = format!("{starter} {last_word}");
+                        let new_k_flat = words_k[..words_k.len() - 2].join(" ");
+                        let new_next_flat = format!("{moved_tail} {next_joined}");
+                        if new_next_flat.chars().count() <= max_total_chars {
+                            candidate = Some(OrphanCandidate::Shift {
+                                new_k_flat,
+                                new_next_flat,
+                                moved_tail,
+                            });
+                        }
+                    }
+                }
+            }
+
+            if candidate.is_none() {
+                let penultimate = words_k[words_k.len() - 2];
+                let last_word = words_k[words_k.len() - 1];
+                let has_alpha_prefix = words_k[..words_k.len() - 1]
+                    .iter()
+                    .any(|w| w.chars().any(|c| c.is_alphanumeric()));
+                let last_lower = sr_script::to_latin(
+                    last_word.trim_matches(|c: char| !c.is_alphanumeric()),
+                )
+                .to_lowercase();
+                let next_first_clean = sr_script::to_latin(
+                    words_next[0].trim_matches(|c: char| !c.is_alphanumeric()),
+                )
+                .to_lowercase();
+
+                if has_alpha_prefix
+                    && is_duplicate_conjunction_token(last_word)
+                    && is_shiftable_orphan_word(last_word)
+                    && !last_lower.is_empty()
+                    && last_lower == next_first_clean
+                    && gap_ms <= DUPLICATE_CONJUNCTION_MAX_GAP_MS
+                {
+                    candidate = Some(OrphanCandidate::DropFromK {
+                        new_k_flat: words_k[..words_k.len() - 1].join(" "),
+                    });
+                } else {
+                    let post_punct_orphan = ends_with_boundary_punct(penultimate)
+                        && !is_abbreviation_or_ordinal(penultimate);
+                    let unpunctuated_dangling = is_dangling_trailing_word(last_word);
+                    let max_gap = if is_thinking_pause_conjunction(last_word) {
+                        DANGLING_CONJUNCTION_LONG_PAUSE_MAX_GAP_MS
+                    } else if (ends_with_clause_punct(penultimate) || unpunctuated_dangling)
+                        && next_starts_lower
+                    {
+                        POST_COMMA_ORPHAN_MAX_GAP_MS
+                    } else {
+                        ORPHAN_SHIFT_MAX_GAP_MS
+                    };
+
+                    if gap_ms <= max_gap
+                        && has_alpha_prefix
+                        && (post_punct_orphan || unpunctuated_dangling)
+                        && is_shiftable_orphan_word(last_word)
+                    {
+                        let new_k_flat = words_k[..words_k.len() - 1].join(" ");
+                        let new_next_flat = format!("{last_word} {next_joined}");
+                        if new_next_flat.chars().count() <= max_total_chars {
+                            candidate = Some(OrphanCandidate::Shift {
+                                new_k_flat,
+                                new_next_flat,
+                                moved_tail: last_word.to_string(),
+                            });
+                        }
+                    }
+                }
+            }
+
+            let Some(chosen) = candidate else {
+                continue;
+            };
+
+            let (new_k_flat, opt_next_flat, moved_tail) = match chosen {
+                OrphanCandidate::Shift {
+                    new_k_flat,
+                    new_next_flat,
+                    moved_tail,
+                } => (new_k_flat, Some(new_next_flat), Some(moved_tail)),
+                OrphanCandidate::DropFromK { new_k_flat } => (new_k_flat, None, None),
+            };
+
+            let wrapped_k =
+                segmenter::wrap_balanced_lines(&new_k_flat, rules.max_chars_per_line, rules.max_lines);
+            if use_translated_k {
+                cues[k].translated_text = wrapped_k;
+            } else {
+                cues[k].source_text = wrapped_k;
+            }
+
+            if let (Some(new_next_flat), Some(moved_tail)) = (opt_next_flat, moved_tail) {
+                let wrapped_next = segmenter::wrap_balanced_lines(
+                    &new_next_flat,
+                    rules.max_chars_per_line,
+                    rules.max_lines,
+                );
+                if use_translated_k {
+                    cues[k + 1].translated_text = wrapped_next;
+                } else {
+                    cues[k + 1].source_text = wrapped_next;
+                }
+
+                // Proportionally nudge a tight/bridged boundary (~120-200 ms) while enforcing >= MIN_GAP_MS
+                let dur_k = cues[k].end_ms.saturating_sub(cues[k].start_ms);
+                let total_chars_k = text_k.chars().count().max(1) as u64;
+                let moved_chars = moved_tail.chars().count().max(1) as u64;
+                let desired_nudge = dur_k
+                    .saturating_mul(moved_chars)
+                    .checked_div(total_chars_k)
+                    .unwrap_or(160)
+                    .clamp(120, 200);
+
+                let min_k_dur = 300u64.min(dur_k / 2);
+                let earliest_e_k = cues[k].start_ms.saturating_add(min_k_dur);
+                let target_e_k = cues[k]
+                    .end_ms
+                    .saturating_sub(desired_nudge)
+                    .max(earliest_e_k);
+                let min_next_start = target_e_k.saturating_add(MIN_GAP_MS);
+                let max_next_start = cues[k + 1].end_ms.saturating_sub(MIN_GAP_MS);
+
+                if min_next_start < cues[k + 1].end_ms && target_e_k > cues[k].start_ms {
+                    let new_next_start = cues[k + 1]
+                        .start_ms
+                        .saturating_sub(desired_nudge)
+                        .max(min_next_start)
+                        .min(max_next_start.max(min_next_start));
+                    let new_e_k = target_e_k.min(new_next_start.saturating_sub(MIN_GAP_MS));
+                    if new_e_k > cues[k].start_ms && new_next_start < cues[k + 1].end_ms {
+                        cues[k].end_ms = new_e_k;
+                        cues[k + 1].start_ms = new_next_start;
+                    }
+                }
+            }
+
+            segmenter::compute_cue_metrics(&mut cues[k], &rules);
+            segmenter::compute_cue_metrics(&mut cues[k + 1], &rules);
+            pass_changed = true;
+        }
+
+        if !pass_changed {
+            break;
+        }
+        any_changed = true;
+    }
+
+    any_changed
 }
 
-/// Deterministic post-translation pass that shifts a stranded single unpunctuated word
-/// following sentence/clause punctuation (`[. ! ? … , ; : — –]`) from the end of cue `k`
-/// onto the start of cue `k + 1` (when inter-cue silence `<= 800 ms` and capacity permits),
+/// Deterministic post-translation pass that shifts stranded 1-word (or post-comma 2-word
+/// clause-starter) unpunctuated tails following sentence/clause punctuation from the end of cue `k`
+/// onto the start of cue `k + 1` (up to `800 ms` silence, or `1200 ms` after clause punctuation
+/// when cue `k + 1` continues in lowercase, running up to 2 cascading passes when capacity permits),
 /// re-wraps both cues, nudges tight boundaries while preserving `>= 80 ms` gap, and recomputes CPS.
 pub fn shift_trailing_orphan_starters(cues: &mut [SubtitleCue], rules: &SegmentRules) {
     let _ = shift_trailing_orphan_starters_inner(cues, rules);
@@ -1347,6 +1861,265 @@ fn raw_for_op(operation: BatchOperation, c: &SubtitleCue) -> &str {
     }
 }
 
+fn is_all_caps_text(text: &str) -> bool {
+    let mut alpha_count = 0usize;
+    let all_upper = text
+        .chars()
+        .filter(|c| c.is_alphabetic())
+        .inspect(|_| alpha_count += 1)
+        .all(|c| c.is_uppercase());
+    alpha_count >= 2 && all_upper
+}
+
+fn is_roman_numeral_token(upper_latin: &str) -> bool {
+    !upper_latin.is_empty()
+        && upper_latin
+            .chars()
+            .all(|c| matches!(c, 'I' | 'V' | 'X' | 'L' | 'C' | 'D' | 'M'))
+}
+
+fn is_common_serbian_non_name(lower_latin: &str) -> bool {
+    matches!(
+        lower_latin,
+        "vi" | "vam"
+            | "vas"
+            | "vama"
+            | "vaš"
+            | "vaša"
+            | "vaše"
+            | "vaši"
+            | "vašeg"
+            | "vašem"
+            | "vašim"
+            | "vašoj"
+            | "vašom"
+            | "vaših"
+            | "vašima"
+            | "ali"
+            | "ako"
+            | "kad"
+            | "kada"
+            | "dok"
+            | "jer"
+            | "zato"
+            | "znači"
+            | "ovaj"
+            | "onaj"
+            | "ona"
+            | "oni"
+            | "one"
+            | "ono"
+            | "ovo"
+            | "taj"
+            | "samo"
+            | "sve"
+            | "svi"
+            | "svih"
+            | "svima"
+            | "moj"
+            | "moja"
+            | "moje"
+            | "tvoj"
+            | "tvoja"
+            | "tvoje"
+            | "njegov"
+            | "njen"
+            | "naš"
+            | "naša"
+            | "naše"
+            | "šta"
+            | "što"
+            | "koji"
+            | "koja"
+            | "koje"
+            | "gde"
+            | "kako"
+            | "zašto"
+            | "hvala"
+            | "molim"
+            | "izvini"
+            | "izvinite"
+            | "dobro"
+            | "jeste"
+            | "nije"
+            | "bilo"
+            | "bio"
+            | "bila"
+            | "biće"
+            | "ima"
+            | "nema"
+            | "može"
+            | "mora"
+            | "treba"
+            | "hoće"
+            | "neće"
+            | "uvek"
+            | "nikad"
+            | "nikada"
+            | "sad"
+            | "sada"
+            | "onda"
+            | "posle"
+            | "pre"
+            | "ovde"
+            | "tamo"
+            | "ovamo"
+            | "naravno"
+            | "zapravo"
+            | "međutim"
+            | "dakle"
+            | "iskreno"
+            | "stvarno"
+            | "uostalom"
+            | "možda"
+            | "verovatno"
+            | "sigurno"
+            | "očigledno"
+            | "nažalost"
+            | "srećom"
+            | "tako"
+            | "ovako"
+            | "onako"
+            | "toliko"
+            | "koliko"
+            | "mnogo"
+            | "malo"
+            | "jako"
+            | "veoma"
+            | "vrlo"
+            | "baš"
+            | "čak"
+            | "već"
+            | "još"
+            | "ipak"
+            | "nego"
+            | "inače"
+            | "upravo"
+            | "skoro"
+            | "gotovo"
+            | "jedino"
+            | "posebno"
+            | "recimo"
+            | "valjda"
+            | "znam"
+            | "mislim"
+            | "kažem"
+            | "vidim"
+            | "gospodin"
+            | "gospodine"
+            | "gospođo"
+            | "gospođice"
+            | "doktore"
+            | "profesore"
+            | "treneru"
+            | "predsedniče"
+            | "direktore"
+            | "druže"
+            | "brate"
+            | "kralju"
+    )
+}
+
+/// Scans translated cues from completed batches for mid-sentence capitalized proper nouns
+/// (`>= 3` chars, excluding sentence starters and common Serbian non-name words),
+/// deduplicating case-insensitively and capping `memory` at `max_entities`.
+pub fn extract_established_entities(
+    cues: &[SubtitleCue],
+    memory: &mut Vec<String>,
+    max_entities: usize,
+) {
+    if max_entities == 0 || memory.len() >= max_entities {
+        return;
+    }
+
+    let mut seen_lower: HashSet<String> = memory
+        .iter()
+        .map(|item| sr_script::to_latin(item).to_lowercase())
+        .collect();
+
+    let mut prev_ended_sentence = true;
+
+    for cue in cues {
+        let text = cue.translated_text.trim();
+        if text.is_empty() {
+            prev_ended_sentence = true;
+            continue;
+        }
+
+        let cue_all_caps = is_all_caps_text(text);
+        for (tok_idx, raw_tok) in text.split_whitespace().enumerate() {
+            let is_protected = raw_tok.starts_with("http://")
+                || raw_tok.starts_with("https://")
+                || raw_tok.starts_with("www.")
+                || raw_tok.contains('@')
+                || (raw_tok.starts_with('[') && raw_tok.ends_with(']'))
+                || (raw_tok.starts_with('<') && raw_tok.ends_with('>'))
+                || (raw_tok.starts_with('{') && raw_tok.ends_with('}'));
+
+            let is_mid_sentence = tok_idx > 0 && !prev_ended_sentence;
+
+            if is_mid_sentence && !cue_all_caps && !is_protected {
+                let stem = raw_tok.trim_matches(|c: char| {
+                    matches!(
+                        c,
+                        '"' | '\''
+                            | '„'
+                            | '“'
+                            | '”'
+                            | '‚'
+                            | '‘'
+                            | '’'
+                            | '«'
+                            | '»'
+                            | '('
+                            | ')'
+                            | '['
+                            | ']'
+                            | ','
+                            | '.'
+                            | '!'
+                            | '?'
+                            | ':'
+                            | ';'
+                            | '…'
+                            | '-'
+                            | '–'
+                            | '—'
+                    )
+                });
+                let first_upper = stem
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_alphabetic() && c.is_uppercase());
+                let alpha_count = stem.chars().filter(|c| c.is_alphabetic()).count();
+                let valid_chars = stem
+                    .chars()
+                    .all(|c| c.is_alphabetic() || c == '-' || c == '\'');
+
+                if first_upper && stem.chars().count() >= 3 && alpha_count >= 3 && valid_chars {
+                    let latin = sr_script::to_latin(stem);
+                    let lower_latin = latin.to_lowercase();
+                    if !is_roman_numeral_token(&latin)
+                        && !is_common_serbian_non_name(&lower_latin)
+                        && seen_lower.insert(lower_latin)
+                    {
+                        memory.push(stem.to_string());
+                        if memory.len() >= max_entities {
+                            return;
+                        }
+                    }
+                }
+            }
+
+            let trimmed_end = raw_tok.trim_end_matches(['"', '\'', '”', '“', '’', '‘', '»', ')', ']']);
+            prev_ended_sentence = ends_with_unambiguous_sentence_terminal(raw_tok)
+                || trimmed_end.ends_with(['…', ':', '—', '–'])
+                || trimmed_end.ends_with("..")
+                || raw_tok == "-";
+        }
+    }
+}
+
 fn build_user_prompt(
     operation: BatchOperation,
     rules: &SegmentRules,
@@ -1354,6 +2127,7 @@ fn build_user_prompt(
     context_before: &[SubtitleCue],
     target_indices: &[usize],
     context_after: &[SubtitleCue],
+    established_names: &[String],
 ) -> Result<String> {
     let to_context_item = |c: &SubtitleCue| -> PromptCueItem {
         PromptCueItem {
@@ -1378,6 +2152,7 @@ fn build_user_prompt(
             .map(|&idx| to_target_item(&all_cues[idx]))
             .collect(),
         context_after: context_after.iter().map(to_context_item).collect(),
+        established_names: (!established_names.is_empty()).then_some(established_names),
     };
 
     serde_json::to_string(&payload).context("Failed to serialize batch prompt payload")
@@ -1531,6 +2306,66 @@ pub fn parse_address_form_hint(raw: &str) -> Option<AddressForm> {
     }
 }
 
+/// Resolves `Auto` (or missing) address register hints deterministically using media duration,
+/// topic/genre cues, and style: long casual podcasts (`>= 20 min`) or informal peer host+guest shows
+/// resolve to `InformalTi`, while press/TV interviews, lectures, and formal talks resolve to `PoliteVi`.
+pub fn resolve_auto_address_from_context(
+    duration_ms: Option<u64>,
+    topic: Option<&str>,
+    formal_style: Option<bool>,
+    raw_address: Option<AddressForm>,
+) -> Option<AddressForm> {
+    if matches!(
+        raw_address,
+        Some(AddressForm::PoliteVi | AddressForm::InformalTi)
+    ) {
+        return raw_address;
+    }
+
+    let topic_lower = topic
+        .map(|t| sr_script::to_latin(t).to_lowercase())
+        .unwrap_or_default();
+
+    let is_formal_interview_or_talk = topic_lower.contains("press")
+        || topic_lower.contains("tv ")
+        || topic_lower.ends_with(" tv")
+        || topic_lower.contains("television")
+        || topic_lower.contains("televiz")
+        || topic_lower.contains("lecture")
+        || topic_lower.contains("predavanj")
+        || topic_lower.contains("news")
+        || topic_lower.contains("vesti")
+        || topic_lower.contains("conference")
+        || topic_lower.contains("konferenc")
+        || topic_lower.contains("keynote")
+        || topic_lower.contains("documentary")
+        || topic_lower.contains("dokumentar")
+        || topic_lower.contains("official")
+        || topic_lower.contains("formal")
+        || formal_style == Some(true);
+
+    if is_formal_interview_or_talk {
+        return Some(AddressForm::PoliteVi);
+    }
+
+    let is_casual_podcast_or_peer = topic_lower.contains("podcast")
+        || topic_lower.contains("podkast")
+        || topic_lower.contains("peer")
+        || topic_lower.contains("vlog")
+        || topic_lower.contains("casual")
+        || topic_lower.contains("friends")
+        || topic_lower.contains("prijatelj")
+        || topic_lower.contains("neformaln")
+        || topic_lower.contains("opusten");
+    let is_long_media = duration_ms.is_some_and(|ms| ms >= LONG_PODCAST_THRESHOLD_MS);
+
+    if is_casual_podcast_or_peer || (is_long_media && formal_style != Some(true)) {
+        return Some(AddressForm::InformalTi);
+    }
+
+    raw_address
+}
+
 /// Classifies a short media transcript snippet into a concise topic/domain summary,
 /// recommended Serbian translation register (`Natural` vs `Formal`), optional address form (`Vi` vs `ti`),
 /// and conservative transcript-based speaker count estimate (`1..=3` when clearly evidenced).
@@ -1561,7 +2396,7 @@ pub async fn classify_media_topic(
          RULES:\n\
          - Use \"natural\" for podcasts, interviews, vlogs, dialogue, gaming, comedy, or everyday conversational speech.\n\
          - Use \"formal\" for documentaries, news broadcasts, academic/scientific lectures, legal/medical/corporate presentations, or official speeches.\n\
-         - For `suggestedAddress`: use \"vi\" for TV/press interviews, public figures, lectures, or news; use \"ti\" for peer podcasts, friends, or casual vlogs; use \"auto\" if unclear.\n\
+         - For `suggestedAddress`: use \"vi\" for TV/press interviews, public figures, lectures, formal talks, or news; use \"ti\" for casual podcasts, long informal peer host+guest shows (>= 20 min), friends, or vlogs; use \"auto\" if unclear.\n\
          - For `estimatedSpeakers`: use 1 for monologues, narrations, single-anchor news reports, lectures, tutorials, poetry, or storytelling (including rhetorical questions or quotes spoken by one narrator).\n\
          - Use 2 ONLY when the snippet unmistakably shows back-and-forth exchange between two distinct people (e.g., an interviewer asking a question and an interviewee answering, or two people greeting/conversing).\n\
          - Use 3 ONLY when 3 or more distinct speakers clearly participate in the snippet.\n\
@@ -1774,11 +2609,15 @@ pub async fn build_translation_context_brief(
          RULES:\n\
          - Extract 8-15 domain-specific idioms, recurring technical terms, or polysemous phrases present in this snippet that must NOT be translated word-for-word literally.\n\
          - Keep every key and value concise (< 60 chars, single line, no newlines or '=>' characters).\n\
-         - Use \"vi\" for TV/press interviews, lectures, news, or public figures; \"ti\" for peer podcasts or friends; \"auto\" if unclear."
+         - Use \"vi\" for TV/press interviews, lectures, formal talks, news, or public figures; use \"ti\" for casual podcasts, long informal peer host+guest shows (>= 20 min), or friends; \"auto\" if unclear."
     );
 
+    let duration_ms = cues
+        .last()
+        .map(|last| last.end_ms.saturating_sub(cues.first().map(|f| f.start_ms).unwrap_or(0)));
     let user_payload = serde_json::json!({
         "existing_topic": existing_topic.and_then(sanitize_topic_context),
+        "duration_minutes": duration_ms.map(|ms| ms / 60_000),
         "snippet": snippet,
     });
     let user_prompt = serde_json::to_string(&user_payload)
@@ -1822,7 +2661,14 @@ pub async fn build_translation_context_brief(
     )
     .await?;
 
-    parse_translation_context_brief_json(&raw)
+    let mut brief = parse_translation_context_brief_json(&raw)?;
+    brief.suggested_address = resolve_auto_address_from_context(
+        duration_ms,
+        brief.topic.as_deref().or(existing_topic),
+        None,
+        brief.suggested_address,
+    );
+    Ok(brief)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1836,6 +2682,7 @@ async fn translate_slice_with_subdivision(
     system_prompt: &str,
     all_cues: &[SubtitleCue],
     target_indices: &[usize],
+    established_names: &[String],
     cancel_flag: &Arc<AtomicBool>,
 ) -> Result<BTreeMap<u32, ParsedCueText>> {
     let mut out = BTreeMap::new();
@@ -1868,6 +2715,7 @@ async fn translate_slice_with_subdivision(
             ctx_before,
             slice_indices,
             ctx_after,
+            established_names,
         )?;
         let response_format =
             build_response_format(endpoint, &expected_ids, correct_source_asr, operation);
@@ -2067,6 +2915,8 @@ where
         }
     }
 
+    let mut entity_memory: Vec<String> = Vec::new();
+
     for batch_idx in 0..total_batches {
         if cancel_flag.load(Ordering::SeqCst) {
             return Err(anyhow!("Job cancelled"));
@@ -2095,6 +2945,11 @@ where
                         }
                     }
                 }
+                extract_established_entities(
+                    &project.cues[start..end],
+                    &mut entity_memory,
+                    MAX_ESTABLISHED_ENTITIES,
+                );
                 let pct = ((batch_idx + 1) as f64 / total_batches as f64) * 100.0;
                 on_progress(
                     pct,
@@ -2128,6 +2983,15 @@ where
             continue;
         }
 
+        let batch_entities = if matches!(
+            operation,
+            BatchOperation::Translate | BatchOperation::PolishSerbian
+        ) {
+            entity_memory.as_slice()
+        } else {
+            &[]
+        };
+
         let batch_results = translate_slice_with_subdivision(
             &client,
             endpoint,
@@ -2138,6 +3002,7 @@ where
             &system_prompt,
             &project.cues,
             &target_indices,
+            batch_entities,
             cancel_flag,
         )
         .await?;
@@ -2148,8 +3013,16 @@ where
                 if operation == BatchOperation::Translate && project.options.correct_source_asr {
                     if let Some(src) = &parsed.source {
                         if !src.trim().is_empty() {
+                            let cleaned_src = if matches!(
+                                effective_source_lang.trim().to_ascii_lowercase().as_str(),
+                                "sr" | "bs" | "hr"
+                            ) {
+                                sr_script::clean_serbian_conjunction_commas(src)
+                            } else {
+                                src.clone()
+                            };
                             cue.source_text = segmenter::wrap_balanced_lines(
-                                src,
+                                &cleaned_src,
                                 rules.max_chars_per_line,
                                 rules.max_lines,
                             );
@@ -2164,7 +3037,19 @@ where
                 }
                 let scripted = if is_serbian_target {
                     let ekavian = sr_script::normalize_ekavian(&parsed.text);
-                    let cleaned_commas = sr_script::clean_serbian_conjunction_commas(&ekavian);
+                    let impersonal = sr_script::normalize_impersonal_trebati(&ekavian);
+                    let vocatives = sr_script::normalize_serbian_vocatives(&impersonal);
+                    let stutters_cleaned = if remove_fillers
+                        && matches!(
+                            operation,
+                            BatchOperation::Translate | BatchOperation::PolishSerbian
+                        ) {
+                        sr_script::collapse_spoken_stutters(&vocatives)
+                    } else {
+                        vocatives
+                    };
+                    let cleaned_commas =
+                        sr_script::clean_serbian_conjunction_commas(&stutters_cleaned);
                     sr_script::convert_script(&cleaned_commas, project.options.script)
                 } else {
                     parsed.text.clone()
@@ -2184,6 +3069,17 @@ where
                 }
                 segmenter::compute_cue_metrics(cue, &rules);
             }
+        }
+
+        if matches!(
+            operation,
+            BatchOperation::Translate | BatchOperation::PolishSerbian
+        ) {
+            extract_established_entities(
+                &project.cues[start..end],
+                &mut entity_memory,
+                MAX_ESTABLISHED_ENTITIES,
+            );
         }
 
         if operation != BatchOperation::CondenseCps {
@@ -2222,7 +3118,18 @@ where
                 post_pass_changed = true;
             }
         }
-        if shift_trailing_orphan_starters_inner(&mut project.cues, &rules) {
+        if strip_false_mid_sentence_dialogue_dashes(&mut project.cues, &rules)
+            | shift_trailing_orphan_starters_inner(&mut project.cues, &rules)
+        {
+            for cue in &mut project.cues {
+                if !cue.translated_text.trim().is_empty() {
+                    cue.translated_variants
+                        .insert(active_style, cue.translated_text.clone());
+                }
+            }
+            post_pass_changed = true;
+        }
+        if fix_cross_cue_sentence_capitalization(&mut project.cues) {
             for cue in &mut project.cues {
                 if !cue.translated_text.trim().is_empty() {
                     cue.translated_variants
@@ -2421,6 +3328,7 @@ mod tests {
             completed_translation_batches: 0,
             topic_context: None,
             completed_translation_style: None,
+            timeline_clips: Vec::new(),
             error_message: None,
             updated_at: "2026-11-22T18:00:00Z".to_string(),
         }
@@ -2943,6 +3851,7 @@ mod tests {
             completed_translation_batches: 0,
             topic_context: None,
             completed_translation_style: None,
+            timeline_clips: Vec::new(),
             error_message: None,
             updated_at: "2026-11-22T22:00:00Z".to_string(),
         };
@@ -4020,6 +4929,7 @@ mod tests {
             max_duration_ms: 3500,
             max_cps: 18.0,
             split_on_speaker_change: true,
+            dialogue_dashes: false,
         };
         let mut full_next = vec![
             SubtitleCue {
@@ -4536,6 +5446,485 @@ mod tests {
         assert_eq!(
             parsed.domain_glossary.get("rebounding").map(String::as_str),
             Some("kontrola skoka")
+        );
+    }
+
+    #[test]
+    fn shifts_dangling_unpunctuated_serbian_prepositions_and_conjunctions() {
+        let rules = SegmentRules::default();
+        let mk = |id: u32, start_ms: u64, end_ms: u64, text: &str| SubtitleCue {
+            id,
+            start_ms,
+            end_ms,
+            source_text: text.to_string(),
+            translated_text: text.to_string(),
+            translated_variants: BTreeMap::new(),
+            cps: 10.0,
+            warnings: vec![],
+        };
+
+        for (prefix, dangling, tail) in [
+            ("Ima mnogo predrasuda", "o", "ovom delu sveta."),
+            ("Čini mi se", "da", "smo spremni za sutra."),
+            ("Pa igraš", "sa", "najboljim timom u ligi."),
+            ("Bili smo u gradu", "i", "kupili smo karte."),
+            ("Ostali smo kod kuće", "jer", "je padala jaka kiša."),
+        ] {
+            let mut cues = vec![
+                mk(1, 0, 1500, &format!("{prefix} {dangling}")),
+                mk(2, 1650, 3500, tail),
+            ];
+            shift_trailing_orphan_starters(&mut cues, &rules);
+            assert_eq!(cues[0].translated_text, prefix);
+            assert_eq!(cues[1].translated_text, format!("{dangling} {tail}"));
+            assert!(cues[1].start_ms.saturating_sub(cues[0].end_ms) >= MIN_GAP_MS);
+        }
+
+        // Uppercase Roman numeral "I" after proper noun must NOT be treated as lowercase "i"
+        let mut roman = vec![
+            mk(1, 0, 1500, "Kralj Petar I"),
+            mk(2, 1650, 3200, "vladao je dugo."),
+        ];
+        shift_trailing_orphan_starters(&mut roman, &rules);
+        assert_eq!(roman[0].translated_text, "Kralj Petar I");
+        assert_eq!(roman[1].translated_text, "vladao je dugo.");
+
+        // Dialogue-dashed single-word cue ("- Da") must NOT lose its only word leaving lone "-"
+        let mut lone_dash = vec![
+            mk(1, 0, 800, "- Da"),
+            mk(2, 950, 2000, "idemo dalje."),
+        ];
+        shift_trailing_orphan_starters(&mut lone_dash, &rules);
+        assert_eq!(lone_dash[0].translated_text, "- Da");
+    }
+
+    #[test]
+    fn shifts_post_comma_orphans_across_1000ms_gap_and_two_word_clause_starter_tails() {
+        let rules = SegmentRules::default();
+        let mk = |id: u32, start_ms: u64, end_ms: u64, text: &str| SubtitleCue {
+            id,
+            start_ms,
+            end_ms,
+            source_text: text.to_string(),
+            translated_text: text.to_string(),
+            translated_variants: BTreeMap::new(),
+            cps: 10.0,
+            warnings: vec![],
+        };
+
+        // 1. Single post-comma orphan shifts across 1000ms gap when next cue starts lowercase
+        let mut post_comma_1000ms = vec![
+            mk(1, 0, 1500, "Došli smo kući, i"),
+            mk(2, 2500, 4200, "odmah smo krenuli."),
+        ];
+        shift_trailing_orphan_starters(&mut post_comma_1000ms, &rules);
+        assert_eq!(post_comma_1000ms[0].translated_text, "Došli smo kući,");
+        assert_eq!(post_comma_1000ms[1].translated_text, "i odmah smo krenuli.");
+        assert!(post_comma_1000ms[1].start_ms.saturating_sub(post_comma_1000ms[0].end_ms) >= MIN_GAP_MS);
+
+        // 2. Post-comma orphan does NOT shift across >1200ms gap (e.g. 1300ms)
+        let mut post_comma_1300ms = vec![
+            mk(1, 0, 1500, "Došli smo kući, i"),
+            mk(2, 2800, 4200, "odmah smo krenuli."),
+        ];
+        shift_trailing_orphan_starters(&mut post_comma_1300ms, &rules);
+        assert_eq!(post_comma_1300ms[0].translated_text, "Došli smo kući, i");
+        assert_eq!(post_comma_1300ms[1].translated_text, "odmah smo krenuli.");
+
+        // 3. Post-period orphan still stays untouched at 1000ms (> 800ms)
+        let mut post_period_1000ms = vec![
+            mk(1, 0, 1500, "Došli smo kući. Šta"),
+            mk(2, 2500, 4200, "radimo sada?"),
+        ];
+        shift_trailing_orphan_starters(&mut post_period_1000ms, &rules);
+        assert_eq!(post_period_1000ms[0].translated_text, "Došli smo kući. Šta");
+        assert_eq!(post_period_1000ms[1].translated_text, "radimo sada?");
+
+        // 4. Two-word post-comma starter tail ("..., i onda" + "smo krenuli.") shifts both words
+        let mut two_word_tail = vec![
+            mk(1, 0, 1600, "Došli smo kući, i onda"),
+            mk(2, 2600, 4300, "smo krenuli."),
+        ];
+        shift_trailing_orphan_starters(&mut two_word_tail, &rules);
+        assert_eq!(two_word_tail[0].translated_text, "Došli smo kući,");
+        assert_eq!(two_word_tail[1].translated_text, "i onda smo krenuli.");
+        assert!(two_word_tail[1].start_ms.saturating_sub(two_word_tail[0].end_ms) >= MIN_GAP_MS);
+
+        // 5. Two-pass cascading tail (". Šta da" + "radimo?" -> "." + "Šta da radimo?")
+        let mut cascading = vec![
+            mk(1, 0, 1500, "Ne znam. Šta da"),
+            mk(2, 1650, 3200, "radimo sada?"),
+        ];
+        shift_trailing_orphan_starters(&mut cascading, &rules);
+        assert_eq!(cascading[0].translated_text, "Ne znam.");
+        assert_eq!(cascading[1].translated_text, "Šta da radimo sada?");
+    }
+
+    #[test]
+    fn fixes_cross_cue_sentence_capitalization_with_orthographic_guards() {
+        let mk = |id: u32, text: &str| SubtitleCue {
+            id,
+            start_ms: id as u64 * 1000,
+            end_ms: id as u64 * 1000 + 800,
+            source_text: text.to_string(),
+            translated_text: text.to_string(),
+            translated_variants: BTreeMap::new(),
+            cps: 10.0,
+            warnings: vec![],
+        };
+
+        let mut cues = vec![
+            mk(1, "Imamo dobar plan za sutra."),
+            mk(2, "samo da svi budu spremni!"),
+            mk(3, "- naravno da hoće."),
+            mk(4, "Ponekad kažemo..."),
+            mk(5, "da nije sve lako."), // after '...' -> stays lowercase
+            mk(6, "Koristimo alate kao npr."),
+            mk(7, "lokalni model za prevod."), // after 'npr.' -> stays lowercase
+            mk(8, "On je zauzeo 1."),
+            mk(9, "mesto na listi."), // after ordinal '1.' -> stays lowercase
+            mk(10, "Razgovarao sam sa dr."),
+            mk(11, "markom jutros?"), // after 'dr.' -> stays lowercase; '?' triggers next
+            mk(12, "„da, sve je jasno.“"), // opening Serbian quote + lowercase -> capitalizes
+            mk(13, "Završili smo."),
+            mk(14, "20 minuta je prošlo."), // starts with digit -> untouched
+        ];
+
+        assert!(fix_cross_cue_sentence_capitalization(&mut cues));
+        assert_eq!(cues[1].translated_text, "Samo da svi budu spremni!");
+        assert_eq!(cues[2].translated_text, "- Naravno da hoće.");
+        assert_eq!(cues[4].translated_text, "da nije sve lako.");
+        assert_eq!(cues[6].translated_text, "lokalni model za prevod.");
+        assert_eq!(cues[8].translated_text, "mesto na listi.");
+        assert_eq!(cues[10].translated_text, "markom jutros?");
+        assert_eq!(cues[11].translated_text, "„Da, sve je jasno.“");
+        assert_eq!(cues[13].translated_text, "20 minuta je prošlo.");
+    }
+
+    #[test]
+    fn serbian_prompts_include_morphology_vocatives_possessives_quotes_and_chained_fillers() {
+        let glossary = BTreeMap::new();
+        let prompt = build_system_prompt_with_options(
+            BatchOperation::Translate,
+            "en",
+            "sr",
+            &glossary,
+            false,
+            &PromptOptions {
+                formal_style: false,
+                address_form: AddressForm::PoliteVi,
+                remove_fillers: true,
+                topic_context: Some("Sports conference"),
+            },
+        );
+
+        assert!(prompt.contains("SERBIAN VERB TRANSITIVITY & CASE GOVERNMENT"));
+        assert!(prompt.contains("lopta kruži") && prompt.contains("impresionirati nekoga"));
+        assert!(prompt.contains("Derek") && prompt.contains("Dereče"));
+        assert!(prompt.contains("Partizanovi") && prompt.contains("-ov/-ev/-in"));
+        assert!(prompt.contains("iz glave") && prompt.contains("napamet"));
+        assert!(prompt.contains("rezervat"));
+        assert!(prompt.contains("QUOTATION MARKS"));
+        assert!(prompt.contains("tako da da") && prompt.contains("rekao bih"));
+        assert!(prompt.contains("trebalo je") && prompt.contains("Treneru"));
+        assert!(prompt.contains("iznos") && prompt.contains("količina"));
+        assert!(prompt.contains("hvala Vam"));
+        assert!(prompt.contains("domain-native Serbian terminology"));
+        // Compact budget suitable for 4B local models (both correct_source_asr false & true)
+        assert!(
+            prompt.chars().count() < 6_500,
+            "system prompt too bloated for local 4B model: {} chars",
+            prompt.chars().count()
+        );
+        let prompt_asr = build_system_prompt_with_options(
+            BatchOperation::Translate,
+            "en",
+            "sr",
+            &glossary,
+            true,
+            &PromptOptions {
+                formal_style: false,
+                address_form: AddressForm::InformalTi,
+                remove_fillers: true,
+                topic_context: Some("Sports podcast"),
+            },
+        );
+        assert!(prompt_asr.contains("non-native accent phonetic homophones"));
+        assert!(prompt_asr.contains("hvala ti"));
+        assert!(
+            prompt_asr.chars().count() < 6_500,
+            "ASR system prompt too bloated for local 4B model: {} chars",
+            prompt_asr.chars().count()
+        );
+    }
+
+    #[test]
+    fn fuses_trailing_serbian_naj_prefix_onto_next_cue_word_without_space() {
+        let rules = SegmentRules::default();
+        let mk = |id: u32, start_ms: u64, end_ms: u64, text: &str| SubtitleCue {
+            id,
+            start_ms,
+            end_ms,
+            source_text: text.to_string(),
+            translated_text: text.to_string(),
+            translated_variants: BTreeMap::new(),
+            cps: 10.0,
+            warnings: vec![],
+        };
+
+        let mut latin = vec![
+            mk(1, 0, 1500, "Imamo naj"),
+            mk(2, 1650, 3500, "važnije vesti za tim."),
+        ];
+        shift_trailing_orphan_starters(&mut latin, &rules);
+        assert_eq!(latin[0].translated_text, "Imamo");
+        assert_eq!(latin[1].translated_text, "najvažnije vesti za tim.");
+        assert!(latin[1].start_ms.saturating_sub(latin[0].end_ms) >= MIN_GAP_MS);
+
+        // Two-pass cascade: `naj` fuses onto `važnijih`, then dangling `od` shifts in pass 2
+        let mut cascade = vec![
+            mk(1, 0, 1500, "To je jedan od naj"),
+            mk(2, 1650, 3500, "važnijih trenutaka u sezoni."),
+        ];
+        shift_trailing_orphan_starters(&mut cascade, &rules);
+        assert_eq!(cascade[0].translated_text, "To je jedan");
+        assert_eq!(
+            cascade[1].translated_text,
+            "od najvažnijih trenutaka u sezoni."
+        );
+
+        let mut cyr = vec![
+            mk(1, 0, 1500, "Имамо нај"),
+            mk(2, 1650, 3500, "важнијих вести данас."),
+        ];
+        shift_trailing_orphan_starters(&mut cyr, &rules);
+        assert_eq!(cyr[0].translated_text, "Имамо");
+        assert_eq!(cyr[1].translated_text, "најважнијих вести данас.");
+
+        // Sentence-initial `Naj` after period fuses capitalized
+        let mut cap = vec![
+            mk(1, 0, 1500, "Sve je jasno. Naj"),
+            mk(2, 1650, 3200, "bolje tek dolazi."),
+        ];
+        shift_trailing_orphan_starters(&mut cap, &rules);
+        assert_eq!(cap[0].translated_text, "Sve je jasno.");
+        assert_eq!(cap[1].translated_text, "Najbolje tek dolazi.");
+    }
+
+    #[test]
+    fn extracts_established_entities_and_serializes_in_user_prompt_only_when_non_empty() {
+        let rules = SegmentRules::default();
+        let mk = |id: u32, text: &str| SubtitleCue {
+            id,
+            start_ms: id as u64 * 1000,
+            end_ms: id as u64 * 1000 + 800,
+            source_text: text.to_string(),
+            translated_text: text.to_string(),
+            translated_variants: BTreeMap::new(),
+            cps: 10.0,
+            warnings: vec![],
+        };
+
+        let cues = vec![
+            mk(1, "Zatim je Nikola Jokić pohvalio Denver."),
+            mk(2, "Međutim, NIKOLA i Partizan su razgovarali sa Vi."),
+            mk(3, "SVE VELIKA SLOVA U BEOGRADU"),
+            mk(4, "Posle meča, Bogdanović je pozdravio Beograd i Evroligu."),
+        ];
+
+        let mut memory = Vec::new();
+        extract_established_entities(&cues, &mut memory, MAX_ESTABLISHED_ENTITIES);
+        // Sentence starters ("Zatim", "Međutim", "Posle"), short/non-names ("Vi"), and ALL-CAPS cues are excluded;
+        // "NIKOLA" is deduplicated case-insensitively with "Nikola".
+        assert_eq!(
+            memory,
+            vec!["Nikola", "Jokić", "Denver", "Partizan", "Bogdanović", "Beograd", "Evroligu"]
+        );
+
+        // Cap at max_entities (e.g., 25)
+        let mut big_cues = Vec::new();
+        for i in 0..40u32 {
+            let c1 = (b'a' + (i / 26) as u8) as char;
+            let c2 = (b'a' + (i % 26) as u8) as char;
+            big_cues.push(mk(i + 1, &format!("Rekao je da Ime{c1}{c2} igra.")));
+        }
+        let mut capped = Vec::new();
+        extract_established_entities(&big_cues, &mut capped, 25);
+        assert_eq!(capped.len(), 25);
+
+        // User prompt omits `established_names` when empty and includes it when non-empty
+        let empty_prompt = build_user_prompt(
+            BatchOperation::Translate,
+            &rules,
+            &cues,
+            &[],
+            &[0],
+            &[cues[1].clone()],
+            &[],
+        )
+        .unwrap();
+        let empty_val: serde_json::Value = serde_json::from_str(&empty_prompt).unwrap();
+        assert!(empty_val.get("established_names").is_none());
+
+        let with_names_prompt = build_user_prompt(
+            BatchOperation::Translate,
+            &rules,
+            &cues,
+            &[],
+            &[0],
+            &[cues[1].clone()],
+            &memory,
+        )
+        .unwrap();
+        let with_val: serde_json::Value = serde_json::from_str(&with_names_prompt).unwrap();
+        assert_eq!(
+            with_val["established_names"],
+            serde_json::json!(memory)
+        );
+    }
+
+    #[test]
+    fn resolves_auto_address_for_long_podcasts_vs_formal_press_interviews() {
+        assert_eq!(
+            resolve_auto_address_from_context(
+                Some(25 * 60 * 1000),
+                Some("Sports talk show"),
+                Some(false),
+                Some(AddressForm::Auto),
+            ),
+            Some(AddressForm::InformalTi)
+        );
+        assert_eq!(
+            resolve_auto_address_from_context(
+                Some(5 * 60 * 1000),
+                Some("Casual peer podcast"),
+                Some(false),
+                None,
+            ),
+            Some(AddressForm::InformalTi)
+        );
+        assert_eq!(
+            resolve_auto_address_from_context(
+                Some(35 * 60 * 1000),
+                Some("TV press interview with coach"),
+                Some(false),
+                Some(AddressForm::Auto),
+            ),
+            Some(AddressForm::PoliteVi)
+        );
+    }
+
+    #[test]
+    fn shifts_trailing_dangling_sr_auxiliaries_conjunctions_and_prepositions() {
+        let rules = SegmentRules::default();
+        let cases = vec![
+            ("Sve su nas podržali i", "ostali uz tim.", 400, "Sve su nas podržali", "i ostali uz tim."),
+            ("Ušli smo u taj rang, ali", "moramo još više.", 350, "Ušli smo u taj rang,", "ali moramo još više."),
+            ("Samo je trčao, kao", "da nema sutra.", 500, "Samo je trčao,", "kao da nema sutra."),
+            ("To prosto je", "neverovatno danas.", 950, "To prosto", "je neverovatno danas."),
+            ("Danas govorimo o", "novom planu igre.", 1050, "Danas govorimo", "o novom planu igre."),
+        ];
+
+        for (i, (src_a, src_b, gap, exp_a, exp_b)) in cases.into_iter().enumerate() {
+            let mut cues = vec![
+                SubtitleCue {
+                    id: (i * 2 + 1) as u32,
+                    start_ms: 0,
+                    end_ms: 2000,
+                    source_text: src_a.to_string(),
+                    translated_text: src_a.to_string(),
+                    translated_variants: BTreeMap::new(),
+                    cps: 10.0,
+                    warnings: vec![],
+                },
+                SubtitleCue {
+                    id: (i * 2 + 2) as u32,
+                    start_ms: 2000 + gap,
+                    end_ms: 4200 + gap,
+                    source_text: src_b.to_string(),
+                    translated_text: src_b.to_string(),
+                    translated_variants: BTreeMap::new(),
+                    cps: 10.0,
+                    warnings: vec![],
+                },
+            ];
+            shift_trailing_orphan_starters(&mut cues, &rules);
+            assert_eq!(cues[0].translated_text.replace('\n', " "), exp_a, "cue 0 failed for '{src_a}'");
+            assert_eq!(cues[1].translated_text.replace('\n', " "), exp_b, "cue 1 failed for '{src_a}'");
+            assert!(cues[1].start_ms.saturating_sub(cues[0].end_ms) >= MIN_GAP_MS);
+        }
+    }
+
+    #[test]
+    fn strips_false_mid_sentence_dialogue_dashes_and_fixes_long_pause_or_duplicate_conjunctions() {
+        let rules = SegmentRules::default();
+        let mk = |id: u32, start_ms: u64, end_ms: u64, text: &str| SubtitleCue {
+            id,
+            start_ms,
+            end_ms,
+            source_text: text.to_string(),
+            translated_text: text.to_string(),
+            translated_variants: BTreeMap::new(),
+            cps: 10.0,
+            warnings: vec![],
+        };
+
+        // 1. Mid-sentence and lowercase dialogue dashes must be stripped; genuine turn dashes remain
+        let mut dash_cues = vec![
+            mk(1, 0, 1400, "To je zapravo, pa"),
+            mk(2, 1600, 3200, "- verujem da jeste."),
+            mk(3, 3500, 4800, "Nismo znali šta sledi."),
+            mk(4, 5100, 6500, "- Ali smo ipak probali."),
+            mk(5, 6700, 8000, "- Kako si?\n- Odlično."),
+        ];
+        assert!(strip_false_mid_sentence_dialogue_dashes(&mut dash_cues, &rules));
+        assert_eq!(dash_cues[1].translated_text, "verujem da jeste.");
+        assert_eq!(dash_cues[3].translated_text, "- Ali smo ipak probali.");
+        assert_eq!(dash_cues[4].translated_text, "- Kako si?\n- Odlično.");
+
+        // 2. Long thinking-pause dangling conjunctions (ali @ 1850ms, kao @ 1710ms, tako da @ 1470ms)
+        let mut long_pause_cues = vec![
+            mk(1, 0, 1500, "Idemo pravo u vrh, ali"),
+            mk(2, 3350, 5000, "moramo da ostanemo fokusirani."),
+            mk(3, 6000, 7500, "To ti važi, kao"),
+            mk(4, 9210, 11000, "kad igraš najvažniji meč."),
+            mk(5, 12000, 13500, "Znaš, tako da"),
+            mk(6, 14970, 16500, "sve zavisi od nas."),
+        ];
+        shift_trailing_orphan_starters(&mut long_pause_cues, &rules);
+        assert_eq!(long_pause_cues[0].translated_text, "Idemo pravo u vrh,");
+        assert_eq!(
+            long_pause_cues[1].translated_text.replace('\n', " "),
+            "ali moramo da ostanemo fokusirani."
+        );
+        assert_eq!(long_pause_cues[2].translated_text, "To ti važi,");
+        assert_eq!(
+            long_pause_cues[3].translated_text.replace('\n', " "),
+            "kao kad igraš najvažniji meč."
+        );
+        assert_eq!(long_pause_cues[4].translated_text, "Znaš,");
+        assert_eq!(
+            long_pause_cues[5].translated_text.replace('\n', " "),
+            "tako da sve zavisi od nas."
+        );
+
+        // 3. Redundant trailing conjunction dropped when next cue repeats it (even at 2690ms gap)
+        let mut dup_cues = vec![
+            mk(1, 0, 1500, "Možemo stalno pobeđivati, ali"),
+            mk(2, 4190, 6000, "Ali da bismo uspeli moramo raditi."),
+            mk(3, 7000, 8500, "Vidimo problem tako da"),
+            mk(4, 11000, 12800, "Tako da krećemo odmah."),
+        ];
+        shift_trailing_orphan_starters(&mut dup_cues, &rules);
+        assert_eq!(dup_cues[0].translated_text, "Možemo stalno pobeđivati,");
+        assert_eq!(
+            dup_cues[1].translated_text.replace('\n', " "),
+            "Ali da bismo uspeli moramo raditi."
+        );
+        assert_eq!(dup_cues[2].translated_text, "Vidimo problem");
+        assert_eq!(
+            dup_cues[3].translated_text.replace('\n', " "),
+            "Tako da krećemo odmah."
         );
     }
 }

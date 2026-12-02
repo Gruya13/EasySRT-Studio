@@ -11,6 +11,7 @@ import worker, {
   MAX_BODY_BYTES,
   MAX_TELEMETRY_BODY_BYTES,
   MAX_TRAINING_PAIRS_BODY_BYTES,
+  computeSubnetHash,
   extractSubnetPrefix,
   neutralizeGitHubMentions,
   runScheduledCleanup,
@@ -1038,7 +1039,10 @@ describe("Zero-IP Rate Limiting & Subnet Prefix Extraction (V05-H1 / V05-M2)", (
       }),
     });
 
-    const res = await worker.fetch(req, { ...TEST_ENV, SUBNET_HMAC_SECRET: "unit-test-hmac-secret" });
+    const res = await worker.fetch(req, {
+      ...TEST_ENV,
+      SUBNET_HMAC_SECRET: "unit-test-hmac-secret-at-least-32-chars",
+    });
     assert.equal(res.status, 201);
     assert.ok(cacheKeys.length >= 2);
     for (const key of cacheKeys) {
@@ -1233,7 +1237,11 @@ describe("Telemetry Ingestion, Sybil Guard (V05-M2), Admin Digest & Cron Purge",
 
   it("rejects unsafe n-gram diffs containing uppercase, digits, or symbols", async () => {
     const { db } = createTestD1();
-    const env: Env = { ...TEST_ENV, DB: db, SUBNET_HMAC_SECRET: "sybil-secret" };
+    const env: Env = {
+      ...TEST_ENV,
+      DB: db,
+      SUBNET_HMAC_SECRET: "sybil-secret-at-least-32-characters!",
+    };
 
     for (const badDiff of [
       { langPair: "en-sr", oldSpan: "Marko", newSpan: "petar", cohortProof: "a".repeat(24) },
@@ -1267,11 +1275,12 @@ describe("Telemetry Ingestion, Sybil Guard (V05-M2), Admin Digest & Cron Purge",
 
   it("enforces K>=5 cohorts AND >=3 distinct /24 or /48 subnets (Sybil Guard) before exposing in /v1/admin/digest", async () => {
     const { db } = createTestD1();
+    const adminToken = "super-secret-admin-token-42-32chars-min";
     const env: Env = {
       ...TEST_ENV,
       DB: db,
-      SUBNET_HMAC_SECRET: "test-sybil-hmac-secret",
-      TELEMETRY_ADMIN_TOKEN: "super-secret-admin-token-42",
+      SUBNET_HMAC_SECRET: "test-sybil-hmac-secret-32-chars-minimum",
+      TELEMETRY_ADMIN_TOKEN: adminToken,
     };
 
     const sendExport = (ip: string, ngramDiffs: Array<{ langPair: string; oldSpan: string; newSpan: string; cohortProof: string }>) =>
@@ -1368,7 +1377,7 @@ describe("Telemetry Ingestion, Sybil Guard (V05-M2), Admin Digest & Cron Purge",
     // Authorized digest must expose ONLY "tijekom -> tokom" (5 cohorts, 3 subnets).
     const digestRes = await worker.fetch(
       new Request("https://telemetry.example.workers.dev/v1/admin/digest?days=999", {
-        headers: { Authorization: "Bearer super-secret-admin-token-42" },
+        headers: { Authorization: `Bearer ${adminToken}` },
       }),
       env,
     );
@@ -1395,10 +1404,11 @@ describe("Telemetry Ingestion, Sybil Guard (V05-M2), Admin Digest & Cron Purge",
 
   it("sanitizes Level 3 training pairs, enforces 64 KiB / 25-pair limits, and exports JSONL", async () => {
     const { db } = createTestD1();
+    const adminToken = "admin-token-jsonl-at-least-32-chars!";
     const env: Env = {
       ...TEST_ENV,
       DB: db,
-      TELEMETRY_ADMIN_TOKEN: "admin-token-jsonl",
+      TELEMETRY_ADMIN_TOKEN: adminToken,
     };
 
     const tooManyPairs = Array.from({ length: 26 }, () => ({
@@ -1458,7 +1468,7 @@ describe("Telemetry Ingestion, Sybil Guard (V05-M2), Admin Digest & Cron Purge",
 
     const jsonlRes = await worker.fetch(
       new Request("https://telemetry.example.workers.dev/v1/admin/digest?format=jsonl", {
-        headers: { Authorization: "Bearer admin-token-jsonl" },
+        headers: { Authorization: `Bearer ${adminToken}` },
       }),
       env,
     );
@@ -1540,5 +1550,152 @@ describe("Telemetry Ingestion, Sybil Guard (V05-M2), Admin Digest & Cron Purge",
         .all() as Array<Record<string, unknown>>
     ).map((r) => ({ ...r }));
     assert.deepEqual(remainingPairs, [{ source_text: "fresh" }]);
+  });
+});
+
+describe("Admin Digest & Subnet HMAC Hardening (SEC-051-M4)", () => {
+  it("enforces 20 requests per 10 minutes per IP on GET /v1/admin/digest and returns 429 on 21st request", async () => {
+    (globalThis as { caches?: { default: Cache } }).caches = {
+      default: createInMemoryCache(),
+    };
+    const { db } = createTestD1();
+    const adminToken = "admin-rate-limit-token-at-least-32-chars!";
+    const env: Env = {
+      ...TEST_ENV,
+      DB: db,
+      TELEMETRY_ADMIN_TOKEN: adminToken,
+      SUBNET_HMAC_SECRET: "rate-limit-hmac-secret-at-least-32-chars!",
+    };
+
+    const makeReq = (ip: string) =>
+      new Request("https://telemetry.example.workers.dev/v1/admin/digest", {
+        method: "GET",
+        headers: {
+          Authorization: `Bearer ${adminToken}`,
+          "CF-Connecting-IP": ip,
+        },
+      });
+
+    for (let i = 0; i < 20; i++) {
+      const res = await worker.fetch(makeReq("203.0.113.55"), env);
+      assert.equal(res.status, 200, `Admin request ${i + 1} should succeed`);
+    }
+
+    const blocked = await worker.fetch(makeReq("203.0.113.55"), env);
+    assert.equal(blocked.status, 429);
+    assert.ok(Number(blocked.headers.get("Retry-After")) >= 1);
+
+    // Different IP remains unaffected
+    const otherIp = await worker.fetch(makeReq("203.0.113.56"), env);
+    assert.equal(otherIp.status, 200);
+  });
+
+  it("rejects missing or weak (< 32 chars) TELEMETRY_ADMIN_TOKEN with HTTP 500", async () => {
+    const { db } = createTestD1();
+    const originalError = console.error;
+    const loggedErrors: string[] = [];
+    console.error = (...args: unknown[]) => {
+      loggedErrors.push(args.map((a) => String(a)).join(" "));
+    };
+
+    try {
+      for (const weakToken of [undefined, "", "short-token", "a".repeat(31)]) {
+        const env: Env = {
+          ...TEST_ENV,
+          DB: db,
+          ...(weakToken !== undefined ? { TELEMETRY_ADMIN_TOKEN: weakToken } : {}),
+        };
+        const res = await worker.fetch(
+          new Request("https://telemetry.example.workers.dev/v1/admin/digest", {
+            method: "GET",
+            headers: { Authorization: `Bearer ${weakToken ?? "anything"}` },
+          }),
+          env,
+        );
+        assert.equal(
+          res.status,
+          500,
+          `Expected 500 for weak token length ${weakToken?.length ?? 0}`,
+        );
+      }
+      assert.equal(loggedErrors.length, 4);
+    } finally {
+      console.error = originalError;
+    }
+  });
+
+  it("scopes subnet_hash to YYYY-MM UTC month (stable within month, rotates across months)", async () => {
+    const env: Env = {
+      ...TEST_ENV,
+      SUBNET_HMAC_SECRET: "monthly-rotation-secret-at-least-32-chars",
+    };
+
+    const novEarly = await computeSubnetHash("203.0.113.42", env, "2026-11-01");
+    const novLate = await computeSubnetHash("203.0.113.99", env, "2026-11-30");
+    const decEarly = await computeSubnetHash("203.0.113.42", env, "2026-12-01");
+
+    assert.ok(novEarly !== null && novEarly.length === 32);
+    assert.equal(novEarly, novLate, "Same /24 and same YYYY-MM month must produce identical hash");
+    assert.notEqual(novEarly, decEarly, "Different YYYY-MM month must rotate subnet hash");
+  });
+
+  it("fails closed when SUBNET_HMAC_SECRET is missing or < 32 chars without writing unkeyed cohort hash", async () => {
+    const { db, sqlite } = createTestD1();
+    const originalError = console.error;
+    const loggedErrors: string[] = [];
+    console.error = (...args: unknown[]) => {
+      loggedErrors.push(args.map((a) => String(a)).join(" "));
+    };
+
+    try {
+      for (const badSecret of [undefined, "", "too-short", "s".repeat(31)]) {
+        const env: Env = {
+          ...TEST_ENV,
+          DB: db,
+          ...(badSecret !== undefined ? { SUBNET_HMAC_SECRET: badSecret } : {}),
+        };
+
+        assert.equal(await computeSubnetHash("203.0.113.42", env, "2026-11-28"), null);
+
+        const res = await worker.fetch(
+          new Request("https://telemetry.example.workers.dev/v1/telemetry/export", {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              "CF-Connecting-IP": "203.0.113.42",
+            },
+            body: JSON.stringify({
+              appVersion: "0.5.1",
+              os: "linux",
+              sourceLang: "en",
+              targetLang: "sr",
+              translationStyle: "natural",
+              addressForm: "auto",
+              metrics: buildSampleExportMetrics(),
+              ngramDiffs: [
+                {
+                  langPair: "en-sr",
+                  oldSpan: "tijekom",
+                  newSpan: "tokom",
+                  cohortProof: "a1".repeat(12),
+                },
+              ],
+            }),
+          }),
+          env,
+        );
+        assert.equal(res.status, 201);
+        const json = (await res.json()) as { ok: boolean; recordedNgrams: number };
+        assert.deepEqual(json, { ok: true, recordedNgrams: 0 });
+      }
+
+      const cohortRows = sqlite.prepare("SELECT * FROM ngram_cohorts").all();
+      const candidateRows = sqlite.prepare("SELECT * FROM ngram_candidates").all();
+      assert.equal(cohortRows.length, 0);
+      assert.equal(candidateRows.length, 0);
+      assert.ok(loggedErrors.length >= 8);
+    } finally {
+      console.error = originalError;
+    }
   });
 });

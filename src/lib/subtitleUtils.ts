@@ -975,6 +975,9 @@ function linguisticSplitPenalty(words: string[], k: number): number {
   }
   const clean = normalizeWrapToken(prev);
   let penalty = 0;
+  if (k >= 2 && endsWithClausePunct(words[k - 2])) {
+    penalty = Math.max(penalty, 32);
+  }
   if (WRAP_NEGATIONS.has(clean)) {
     penalty = Math.max(penalty, 42);
   }

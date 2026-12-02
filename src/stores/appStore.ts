@@ -16,6 +16,13 @@ import {
   shouldActivateSyncedProject,
 } from "../lib/subtitleUtils.ts";
 import {
+  getEffectiveTimelineClips,
+  getTimelineClipsTotalDurationMs,
+  isSubtitleOnlyPath,
+  recomputeMagneticClips,
+  reorderMagneticClips,
+} from "../lib/timelineUtils.ts";
+import {
   cancelJob,
   cancelMediaProbe,
   checkAppUpdate,
@@ -64,6 +71,7 @@ import {
   type DownloadProgressEvent,
   type ExportOptions,
   type ExportResult,
+  type GlossaryProfile,
   type JobOptions,
   type JobPhase,
   type MediaProbeResult,
@@ -73,6 +81,7 @@ import {
   type SetupStatus,
   type SubtitleCue,
   type SubtitleProject,
+  type TimelineAudioClip,
   type TranslationProviderKind,
   type TranslationStyle,
   type UpdateCheckResult,
@@ -188,6 +197,56 @@ export function getTranslationStyleCacheStatus(
   return { natural: hasNatural, formal: hasFormal };
 }
 
+function normalizeStoreSegmentRules(
+  rules?: Partial<SegmentRules> | null,
+  fallbackSplit?: boolean,
+): SegmentRules {
+  const base = normalizeSegmentRules({
+    ...rules,
+    splitOnSpeakerChange:
+      rules?.splitOnSpeakerChange ?? fallbackSplit ?? true,
+  });
+  return {
+    ...base,
+    dialogueDashes: rules?.dialogueDashes ?? true,
+  };
+}
+
+function normalizeGlossaryTerms(
+  terms?: Record<string, string> | null,
+): Record<string, string> {
+  if (!terms || typeof terms !== "object") return {};
+  const clean: Record<string, string> = {};
+  for (const [rawKey, rawVal] of Object.entries(terms)) {
+    const key = rawKey.trim();
+    if (!key) continue;
+    const val = typeof rawVal === "string" ? rawVal.trim() : "";
+    clean[key] = val || key;
+  }
+  return clean;
+}
+
+function normalizeGlossaryProfiles(
+  profiles?: GlossaryProfile[] | null,
+): GlossaryProfile[] {
+  if (!Array.isArray(profiles)) return [];
+  const result: GlossaryProfile[] = [];
+  const seenIds = new Set<string>();
+  for (const item of profiles) {
+    if (!item || typeof item !== "object") continue;
+    const id = typeof item.id === "string" ? item.id.trim() : "";
+    const name = typeof item.name === "string" ? item.name.trim() : "";
+    if (!id || !name || seenIds.has(id)) continue;
+    seenIds.add(id);
+    result.push({
+      id,
+      name,
+      terms: normalizeGlossaryTerms(item.terms),
+    });
+  }
+  return result;
+}
+
 export function seedProjectTranslatedVariants(
   project: SubtitleProject,
 ): SubtitleProject {
@@ -197,7 +256,7 @@ export function seedProjectTranslatedVariants(
   const normalizedOptions: JobOptions = {
     ...DEFAULT_JOB_OPTIONS,
     ...project.options,
-    segmentRules: normalizeSegmentRules(project.options.segmentRules),
+    segmentRules: normalizeStoreSegmentRules(project.options.segmentRules),
     correctSourceAsr: Boolean(project.options.correctSourceAsr),
     translationStyle: normalizeTranslationStyle(
       project.options.translationStyle,
@@ -269,7 +328,38 @@ export function isEffectiveCrashReportingEnabled(cfg: AppConfig): boolean {
   );
 }
 
-const DEFAULT_SEGMENT_RULES: SegmentRules = getPresetSegmentRules("standard");
+export function materializePrivacyConsentPatch(
+  prevConfig: Pick<
+    AppConfig,
+    | "privacyConsentVersion"
+    | "autoSendCrashReports"
+    | "shareAnonymousUsageMetrics"
+    | "shareAnonymizedTranslationEdits"
+  >,
+  patch: Partial<AppConfig>,
+): Partial<AppConfig> {
+  const prevVersion = prevConfig.privacyConsentVersion ?? 0;
+  const nextVersion = patch.privacyConsentVersion ?? prevVersion;
+  if (
+    prevVersion < CURRENT_PRIVACY_CONSENT_VERSION &&
+    nextVersion >= CURRENT_PRIVACY_CONSENT_VERSION
+  ) {
+    return {
+      ...patch,
+      privacyConsentVersion: nextVersion,
+      autoSendCrashReports: patch.autoSendCrashReports === true,
+      shareAnonymousUsageMetrics: patch.shareAnonymousUsageMetrics === true,
+      shareAnonymizedTranslationEdits:
+        patch.shareAnonymizedTranslationEdits === true,
+    };
+  }
+  return patch;
+}
+
+export const DEFAULT_SEGMENT_RULES: SegmentRules = {
+  ...getPresetSegmentRules("standard"),
+  dialogueDashes: true,
+};
 
 const DEFAULT_CONFIG: AppConfig = {
   uiLanguage: "en",
@@ -293,6 +383,7 @@ const DEFAULT_CONFIG: AppConfig = {
     includeSourceSrt: true,
     formats: ["srt"],
     utf8Bom: true,
+    multiClipMode: "unified",
   },
   hasCompletedSetup: false,
   privacyConsentVersion: 0,
@@ -307,6 +398,8 @@ const DEFAULT_CONFIG: AppConfig = {
   autoCheckpoints: true,
   followPlayhead: true,
   allowLocalEncryptedVault: false,
+  glossaryProfiles: [],
+  activeGlossaryProfileId: null,
 };
 
 const DEFAULT_JOB_OPTIONS: JobOptions = {
@@ -419,11 +512,18 @@ export interface AppStoreState {
   checkpoints: SubtitleProject[];
 
   jobOptions: JobOptions;
+  workflowMode: "sequence" | "batch";
   batchQueue: BatchQueueItem[];
   activeJobId: string | null;
   activeProject: SubtitleProject | null;
   isRunningBatch: boolean;
   queueCancelRequested: boolean;
+  sequenceProgress: {
+    jobId: string;
+    phase: JobPhase;
+    percent: number;
+    detail: string;
+  } | null;
   probeResults: Record<string, MediaProbeResult>;
 
   downloadProgress: Record<string, DownloadProgressEvent>;
@@ -486,6 +586,9 @@ export interface AppStoreState {
   runClearApiKey: (provider: TranslationProviderKind) => Promise<void>;
 
   setJobOptions: (patch: Partial<JobOptions>) => void;
+  saveGlossaryProfile: (name: string) => Promise<void>;
+  applyGlossaryProfile: (profileId: string | null) => Promise<void>;
+  deleteGlossaryProfile: (profileId: string) => Promise<void>;
   switchTranslationStyle: (style: TranslationStyle) => void;
   setEffectiveProvider: (provider: TranslationProviderKind) => Promise<void>;
   setSegmentPreset: (preset: SegmentPreset) => void;
@@ -493,7 +596,13 @@ export interface AppStoreState {
   applyResegmentToActiveProject: () => Promise<void>;
   convertActiveProjectScript: (targetScript: SerbianScript) => Promise<void>;
 
+  setWorkflowMode: (mode: "sequence" | "batch") => void;
   enqueueAudioFiles: (paths: string[]) => void;
+  addMediaToTimeline: (jobIds: string[]) => void;
+  reorderTimelineClips: (fromIdx: number, toIdx: number) => void;
+  removeTimelineClip: (clipId: string) => void;
+  setTimelineClipGap: (clipId: string, gapMs: number) => void;
+  updateTimelineClipDuration: (clipId: string, durationMs: number) => void;
   importSubtitleFromPath: (path: string) => Promise<void>;
   importSubtitleFromText: (fileName: string, content: string) => void;
   removeQueueItem: (jobId: string) => void;
@@ -509,6 +618,7 @@ export interface AppStoreState {
   confirmOnlineAction: (rememberForSession: boolean) => void;
 
   startBatchPipeline: (mode: "full" | "transcribeOnly") => Promise<void>;
+  runTimelineSequence: (mode?: "full" | "transcribeOnly") => Promise<void>;
   stopProcessingQueue: () => Promise<void>;
   translateActiveProject: () => Promise<void>;
   polishActiveProject: () => Promise<void>;
@@ -584,45 +694,61 @@ export function createAppStore(depsOverrides?: Partial<AppStoreDeps>) {
   const normalizeLoadedConfig = (
     loaded: AppConfig,
     fallbackSplitOnSpeakerChange?: boolean,
-  ): AppConfig => ({
-    ...DEFAULT_CONFIG,
-    ...loaded,
-    defaultSegmentRules: normalizeSegmentRules({
-      ...loaded.defaultSegmentRules,
-      splitOnSpeakerChange:
-        loaded.defaultSegmentRules?.splitOnSpeakerChange ??
-        fallbackSplitOnSpeakerChange ??
-        true,
-    }),
-    privacyConsentVersion:
-      typeof loaded.privacyConsentVersion === "number" &&
-      Number.isFinite(loaded.privacyConsentVersion)
-        ? Math.max(0, Math.floor(loaded.privacyConsentVersion))
-        : 0,
-    autoSendCrashReports: loaded.autoSendCrashReports ?? false,
-    shareAnonymousUsageMetrics: loaded.shareAnonymousUsageMetrics ?? false,
-    shareAnonymizedTranslationEdits:
-      loaded.shareAnonymizedTranslationEdits ?? false,
-    autoCheckUpdates: loaded.autoCheckUpdates ?? true,
-    lastUpdateCheckEpochSec:
-      typeof loaded.lastUpdateCheckEpochSec === "number" &&
-      Number.isFinite(loaded.lastUpdateCheckEpochSec)
-        ? Math.max(0, Math.floor(loaded.lastUpdateCheckEpochSec))
-        : 0,
-    editorSourceFontSize: clampEditorFontSize(
-      "source",
-      loaded.editorSourceFontSize ?? EDITOR_SOURCE_FONT_DEFAULT,
-    ),
-    editorTranslatedFontSize: clampEditorFontSize(
-      "translated",
-      loaded.editorTranslatedFontSize ?? EDITOR_TRANSLATED_FONT_DEFAULT,
-    ),
-    autoProbeOnImport: loaded.autoProbeOnImport ?? true,
-    autoCheckpoints: loaded.autoCheckpoints ?? true,
-    followPlayhead: loaded.followPlayhead ?? true,
-    allowLocalEncryptedVault: loaded.allowLocalEncryptedVault ?? false,
-    uiLanguage: normalizeUiLanguage(loaded.uiLanguage),
-  });
+  ): AppConfig => {
+    const glossaryProfiles = normalizeGlossaryProfiles(loaded.glossaryProfiles);
+    const rawActiveProfileId =
+      typeof loaded.activeGlossaryProfileId === "string"
+        ? loaded.activeGlossaryProfileId.trim()
+        : "";
+    const activeGlossaryProfileId =
+      rawActiveProfileId &&
+      glossaryProfiles.some((p) => p.id === rawActiveProfileId)
+        ? rawActiveProfileId
+        : null;
+    return {
+      ...DEFAULT_CONFIG,
+      ...loaded,
+      defaultSegmentRules: normalizeStoreSegmentRules(
+        loaded.defaultSegmentRules,
+        fallbackSplitOnSpeakerChange,
+      ),
+      export: {
+        ...DEFAULT_CONFIG.export,
+        ...(loaded.export ?? {}),
+        multiClipMode: loaded.export?.multiClipMode ?? "unified",
+      },
+      privacyConsentVersion:
+        typeof loaded.privacyConsentVersion === "number" &&
+        Number.isFinite(loaded.privacyConsentVersion)
+          ? Math.max(0, Math.floor(loaded.privacyConsentVersion))
+          : 0,
+      autoSendCrashReports: loaded.autoSendCrashReports ?? false,
+      shareAnonymousUsageMetrics: loaded.shareAnonymousUsageMetrics ?? false,
+      shareAnonymizedTranslationEdits:
+        loaded.shareAnonymizedTranslationEdits ?? false,
+      autoCheckUpdates: loaded.autoCheckUpdates ?? true,
+      lastUpdateCheckEpochSec:
+        typeof loaded.lastUpdateCheckEpochSec === "number" &&
+        Number.isFinite(loaded.lastUpdateCheckEpochSec)
+          ? Math.max(0, Math.floor(loaded.lastUpdateCheckEpochSec))
+          : 0,
+      editorSourceFontSize: clampEditorFontSize(
+        "source",
+        loaded.editorSourceFontSize ?? EDITOR_SOURCE_FONT_DEFAULT,
+      ),
+      editorTranslatedFontSize: clampEditorFontSize(
+        "translated",
+        loaded.editorTranslatedFontSize ?? EDITOR_TRANSLATED_FONT_DEFAULT,
+      ),
+      autoProbeOnImport: loaded.autoProbeOnImport ?? true,
+      autoCheckpoints: loaded.autoCheckpoints ?? true,
+      followPlayhead: loaded.followPlayhead ?? true,
+      allowLocalEncryptedVault: loaded.allowLocalEncryptedVault ?? false,
+      glossaryProfiles,
+      activeGlossaryProfileId,
+      uiLanguage: normalizeUiLanguage(loaded.uiLanguage),
+    };
+  };
 
   const flushCheckpointAutosave = async (): Promise<void> => {
     if (autosaveTimer !== null) {
@@ -675,12 +801,45 @@ export function createAppStore(depsOverrides?: Partial<AppStoreDeps>) {
       const updateProjectMeta = (
         proj: SubtitleProject | null,
       ): SubtitleProject | null => {
-        if (!proj || proj.jobId !== evt.jobId) return proj;
-        const nextDuration =
-          proj.durationMs > 0 ? proj.durationMs : (evt.durationMs ?? 0);
-        const nextLang = proj.detectedLanguage ?? evt.detectedLanguage ?? null;
-        const nextTopic = topic ?? proj.topicContext ?? null;
+        if (!proj) return proj;
+        const matchesJob = proj.jobId === evt.jobId;
+        let nextClips = proj.timelineClips;
+        let clipsChanged = false;
         if (
+          proj.timelineClips &&
+          proj.timelineClips.length > 0 &&
+          typeof evt.durationMs === "number" &&
+          evt.durationMs > 0
+        ) {
+          const updatedClips = proj.timelineClips.map((clip) => {
+            if (clip.audioPath === evt.audioPath && clip.durationMs <= 0) {
+              clipsChanged = true;
+              return { ...clip, durationMs: evt.durationMs! };
+            }
+            return clip;
+          });
+          if (clipsChanged) {
+            nextClips = recomputeMagneticClips(updatedClips);
+          }
+        }
+        if (!matchesJob && !clipsChanged) return proj;
+        const clipsDuration =
+          nextClips && nextClips.length > 0
+            ? getTimelineClipsTotalDurationMs(nextClips)
+            : 0;
+        const nextDuration = clipsChanged
+          ? clipsDuration
+          : proj.durationMs > 0
+            ? proj.durationMs
+            : (evt.durationMs ?? 0);
+        const nextLang = matchesJob
+          ? (proj.detectedLanguage ?? evt.detectedLanguage ?? null)
+          : proj.detectedLanguage;
+        const nextTopic = matchesJob
+          ? (topic ?? proj.topicContext ?? null)
+          : (proj.topicContext ?? null);
+        if (
+          !clipsChanged &&
           nextDuration === proj.durationMs &&
           nextLang === proj.detectedLanguage &&
           nextTopic === (proj.topicContext ?? null)
@@ -692,6 +851,7 @@ export function createAppStore(depsOverrides?: Partial<AppStoreDeps>) {
           durationMs: nextDuration,
           detectedLanguage: nextLang,
           topicContext: nextTopic,
+          ...(clipsChanged ? { timelineClips: nextClips } : {}),
         };
       };
 
@@ -779,6 +939,62 @@ export function createAppStore(depsOverrides?: Partial<AppStoreDeps>) {
     return match ? match.id : null;
   };
 
+  const buildSequenceClipQueueProject = (
+    item: BatchQueueItem,
+    seqProject: SubtitleProject,
+  ): SubtitleProject => {
+    const timelineClips = seqProject.timelineClips ?? [];
+    const matchingClips = timelineClips.filter(
+      (c) => c.audioPath === item.audioPath,
+    );
+    const hasTimedClips =
+      timelineClips.length > 0 &&
+      matchingClips.length > 0 &&
+      timelineClips.every((c) => c.durationMs > 0);
+
+    let clipCues: SubtitleCue[];
+    if (hasTimedClips) {
+      const matchingIds = new Set(matchingClips.map((c) => c.clipId));
+      const matched: SubtitleCue[] = [];
+      for (const cue of seqProject.cues) {
+        const mid = (cue.startMs + cue.endMs) / 2;
+        const ownerClip =
+          timelineClips.find(
+            (c, idx) =>
+              mid >= c.timelineStartMs &&
+              (idx === timelineClips.length - 1
+                ? mid <= c.timelineStartMs + c.durationMs
+                : mid < c.timelineStartMs + c.durationMs),
+          ) ?? null;
+        if (ownerClip && matchingIds.has(ownerClip.clipId)) {
+          matched.push({
+            ...cue,
+            startMs: Math.max(0, cue.startMs - ownerClip.timelineStartMs),
+            endMs: Math.max(200, cue.endMs - ownerClip.timelineStartMs),
+          });
+        }
+      }
+      clipCues = matched.map((c, idx) => ({ ...c, id: idx + 1 }));
+    } else {
+      clipCues = seqProject.cues;
+    }
+
+    const durationMs =
+      matchingClips.length > 0 && matchingClips.every((c) => c.durationMs > 0)
+        ? matchingClips.reduce((sum, c) => sum + c.durationMs, 0)
+        : (item.project?.durationMs ?? seqProject.durationMs);
+
+    return {
+      ...seqProject,
+      jobId: item.jobId,
+      audioPath: item.audioPath,
+      audioFileName: item.audioFileName,
+      durationMs,
+      timelineClips: undefined,
+      cues: clipCues,
+    };
+  };
+
   const syncProjectIntoQueueAndState = (
     rawProject: SubtitleProject,
     options?: { forceActivate?: boolean },
@@ -788,6 +1004,17 @@ export function createAppStore(depsOverrides?: Partial<AppStoreDeps>) {
       const existsInQueue = state.batchQueue.some(
         (item) => item.jobId === project.jobId,
       );
+      const isSequenceProject = project.jobId.startsWith("seq-");
+      const seqClipPaths = new Set(
+        (project.timelineClips && project.timelineClips.length > 0
+          ? project.timelineClips.map((c) => c.audioPath)
+          : [project.audioPath]
+        ).filter(Boolean),
+      );
+      const hasMatchingSourceInQueue =
+        isSequenceProject &&
+        state.batchQueue.some((item) => seqClipPaths.has(item.audioPath));
+
       const updatedQueue = existsInQueue
         ? state.batchQueue.map((item) =>
             item.jobId === project.jobId
@@ -800,19 +1027,34 @@ export function createAppStore(depsOverrides?: Partial<AppStoreDeps>) {
                 }
               : item,
           )
-        : [
-            {
-              jobId: project.jobId,
-              audioPath: project.audioPath,
-              audioFileName: project.audioFileName,
-              phase: project.phase,
-              percent: project.phase === "completed" ? 100 : 0,
-              detail: project.phase,
-              project,
-              errorMessage: project.errorMessage,
-            },
-            ...state.batchQueue,
-          ];
+        : hasMatchingSourceInQueue
+          ? project.phase === "completed"
+            ? state.batchQueue.map((item) =>
+                seqClipPaths.has(item.audioPath)
+                  ? {
+                      ...item,
+                      phase: "completed" as const,
+                      percent: 100,
+                      detail: "completed",
+                      project: buildSequenceClipQueueProject(item, project),
+                      errorMessage: null,
+                    }
+                  : item,
+              )
+            : state.batchQueue
+          : [
+              {
+                jobId: project.jobId,
+                audioPath: project.audioPath,
+                audioFileName: project.audioFileName,
+                phase: project.phase,
+                percent: project.phase === "completed" ? 100 : 0,
+                detail: project.phase,
+                project,
+                errorMessage: project.errorMessage,
+              },
+              ...state.batchQueue,
+            ];
 
       const updatedCheckpoints = [
         project,
@@ -885,11 +1127,13 @@ export function createAppStore(depsOverrides?: Partial<AppStoreDeps>) {
     checkpoints: [],
 
     jobOptions: DEFAULT_JOB_OPTIONS,
+    workflowMode: "batch",
     batchQueue: [],
     activeJobId: null,
     activeProject: null,
     isRunningBatch: false,
     queueCancelRequested: false,
+    sequenceProgress: null,
     probeResults: {},
 
     downloadProgress: {},
@@ -968,6 +1212,15 @@ export function createAppStore(depsOverrides?: Partial<AppStoreDeps>) {
                       phase: evt.phase,
                     }
                   : state.activeProject,
+              sequenceProgress:
+                state.activeProject && state.activeProject.jobId === evt.jobId
+                  ? {
+                      jobId: evt.jobId,
+                      phase: evt.phase,
+                      percent: evt.percent,
+                      detail: evt.detail,
+                    }
+                  : state.sequenceProgress,
             };
           });
         });
@@ -1002,11 +1255,19 @@ export function createAppStore(depsOverrides?: Partial<AppStoreDeps>) {
 
         const config = normalizeLoadedConfig(loadedConfig);
         const checkpoints = rawCheckpoints.map(seedProjectTranslatedVariants);
+        const activeGlossaryProfile = config.activeGlossaryProfileId
+          ? (config.glossaryProfiles ?? []).find(
+              (p) => p.id === config.activeGlossaryProfileId,
+            ) ?? null
+          : null;
 
         const jobOptions: JobOptions = {
           ...DEFAULT_JOB_OPTIONS,
           script: config.defaultScript,
           segmentRules: config.defaultSegmentRules,
+          glossary: activeGlossaryProfile
+            ? { ...activeGlossaryProfile.terms }
+            : {},
           correctSourceAsr: isCloudTranslationProvider(
             config.translation.provider,
           ),
@@ -1107,23 +1368,33 @@ export function createAppStore(depsOverrides?: Partial<AppStoreDeps>) {
     },
 
     updateConfig: async (patch) => {
-      const prevProvider = get().config.translation.provider;
+      const prevConfig = get().config;
+      const effectivePatch = materializePrivacyConsentPatch(prevConfig, patch);
+      const prevProvider = prevConfig.translation.provider;
       const nextConfig: AppConfig = {
-        ...get().config,
-        ...patch,
-        defaultSegmentRules: normalizeSegmentRules(
-          patch.defaultSegmentRules ?? get().config.defaultSegmentRules,
+        ...prevConfig,
+        ...effectivePatch,
+        defaultSegmentRules: normalizeStoreSegmentRules(
+          effectivePatch.defaultSegmentRules ?? prevConfig.defaultSegmentRules,
         ),
+        export: {
+          ...prevConfig.export,
+          ...(effectivePatch.export ?? {}),
+          multiClipMode:
+            effectivePatch.export?.multiClipMode ??
+            prevConfig.export.multiClipMode ??
+            "unified",
+        },
         editorSourceFontSize: clampEditorFontSize(
           "source",
-          patch.editorSourceFontSize ??
-            get().config.editorSourceFontSize ??
+          effectivePatch.editorSourceFontSize ??
+            prevConfig.editorSourceFontSize ??
             EDITOR_SOURCE_FONT_DEFAULT,
         ),
         editorTranslatedFontSize: clampEditorFontSize(
           "translated",
-          patch.editorTranslatedFontSize ??
-            get().config.editorTranslatedFontSize ??
+          effectivePatch.editorTranslatedFontSize ??
+            prevConfig.editorTranslatedFontSize ??
             EDITOR_TRANSLATED_FONT_DEFAULT,
         ),
       };
@@ -1416,6 +1687,117 @@ export function createAppStore(depsOverrides?: Partial<AppStoreDeps>) {
       }));
     },
 
+    saveGlossaryProfile: async (name) => {
+      const trimmedName = name.trim();
+      if (!trimmedName) {
+        return;
+      }
+      const { config, jobOptions } = get();
+      const existingProfiles = normalizeGlossaryProfiles(
+        config.glossaryProfiles,
+      );
+      const terms = normalizeGlossaryTerms(jobOptions.glossary);
+      const nameKey = trimmedName.toLowerCase();
+      const activeIdx = config.activeGlossaryProfileId
+        ? existingProfiles.findIndex(
+            (p) => p.id === config.activeGlossaryProfileId,
+          )
+        : -1;
+
+      let nextProfiles: GlossaryProfile[];
+      let nextActiveId: string;
+
+      if (
+        activeIdx >= 0 &&
+        existingProfiles[activeIdx].name.trim().toLowerCase() === nameKey
+      ) {
+        nextActiveId = existingProfiles[activeIdx].id;
+        nextProfiles = existingProfiles.map((p, idx) =>
+          idx === activeIdx ? { ...p, name: trimmedName, terms } : p,
+        );
+      } else {
+        const sameNameIdx = existingProfiles.findIndex(
+          (p) => p.name.trim().toLowerCase() === nameKey,
+        );
+        if (sameNameIdx >= 0) {
+          nextActiveId = existingProfiles[sameNameIdx].id;
+          nextProfiles = existingProfiles.map((p, idx) =>
+            idx === sameNameIdx ? { ...p, name: trimmedName, terms } : p,
+          );
+        } else {
+          nextActiveId = `glossary-${Date.now()}-${Math.random()
+            .toString(36)
+            .slice(2, 7)}`;
+          nextProfiles = [
+            ...existingProfiles,
+            { id: nextActiveId, name: trimmedName, terms },
+          ];
+        }
+      }
+
+      set((state) => ({
+        jobOptions: {
+          ...state.jobOptions,
+          glossary: { ...terms },
+        },
+      }));
+
+      await get().updateConfig({
+        glossaryProfiles: nextProfiles,
+        activeGlossaryProfileId: nextActiveId,
+      });
+    },
+
+    applyGlossaryProfile: async (profileId) => {
+      const normalizedId = profileId?.trim() || null;
+      const profiles = normalizeGlossaryProfiles(get().config.glossaryProfiles);
+      const selected = normalizedId
+        ? profiles.find((p) => p.id === normalizedId) ?? null
+        : null;
+
+      set((state) => ({
+        jobOptions: {
+          ...state.jobOptions,
+          glossary: selected ? { ...selected.terms } : {},
+        },
+      }));
+
+      await get().updateConfig({
+        activeGlossaryProfileId: selected ? selected.id : null,
+      });
+    },
+
+    deleteGlossaryProfile: async (profileId) => {
+      const normalizedId = profileId.trim();
+      if (!normalizedId) {
+        return;
+      }
+      const { config } = get();
+      const existingProfiles = normalizeGlossaryProfiles(
+        config.glossaryProfiles,
+      );
+      const nextProfiles = existingProfiles.filter(
+        (p) => p.id !== normalizedId,
+      );
+      const wasActive = config.activeGlossaryProfileId === normalizedId;
+
+      if (wasActive) {
+        set((state) => ({
+          jobOptions: {
+            ...state.jobOptions,
+            glossary: {},
+          },
+        }));
+      }
+
+      await get().updateConfig({
+        glossaryProfiles: nextProfiles,
+        activeGlossaryProfileId: wasActive
+          ? null
+          : config.activeGlossaryProfileId ?? null,
+      });
+    },
+
     switchTranslationStyle: (style) => {
       const nextStyle = normalizeTranslationStyle(style);
       set((state) => ({
@@ -1499,10 +1881,11 @@ export function createAppStore(depsOverrides?: Partial<AppStoreDeps>) {
     },
 
     setSegmentPreset: (preset) => {
-      const rules = getPresetSegmentRules(
-        preset,
-        get().jobOptions.segmentRules,
-      );
+      const currentRules = get().jobOptions.segmentRules;
+      const rules: SegmentRules = {
+        ...getPresetSegmentRules(preset, currentRules),
+        dialogueDashes: currentRules.dialogueDashes ?? true,
+      };
       set((state) => ({
         jobOptions: {
           ...state.jobOptions,
@@ -1750,6 +2133,8 @@ export function createAppStore(depsOverrides?: Partial<AppStoreDeps>) {
       });
     },
 
+    setWorkflowMode: (workflowMode) => set({ workflowMode }),
+
     enqueueAudioFiles: (paths) => {
       const cleanedPaths = Array.from(
         new Set(paths.map((p) => p.trim()).filter((p) => p.length > 0)),
@@ -1759,7 +2144,6 @@ export function createAppStore(depsOverrides?: Partial<AppStoreDeps>) {
       }
 
       const newlyAddedItems: BatchQueueItem[] = [];
-      let existingToInspect: BatchQueueItem | null = null;
 
       set((state) => {
         const existingByPath = new Map(
@@ -1790,86 +2174,23 @@ export function createAppStore(depsOverrides?: Partial<AppStoreDeps>) {
         }
 
         newlyAddedItems.push(...newItems);
-
         if (newItems.length === 0) {
-          const firstExisting = existingByPath.get(cleanedPaths[0]);
-          if (!firstExisting) {
-            return state;
-          }
-          if (firstExisting.project === null) {
-            existingToInspect = firstExisting;
-          }
-          const targetProject: SubtitleProject =
-            firstExisting.project ?? {
-              jobId: firstExisting.jobId,
-              audioPath: firstExisting.audioPath,
-              audioFileName: firstExisting.audioFileName,
-              durationMs: 0,
-              detectedLanguage: null,
-              options: { ...state.jobOptions },
-              words: [],
-              cues: [],
-              phase: firstExisting.phase,
-              completedTranslationBatches: 0,
-              completedTranslationStyle: null,
-              topicContext: null,
-              errorMessage: firstExisting.errorMessage,
-              updatedAt: new Date().toISOString(),
-            };
-          return {
-            activeJobId: firstExisting.jobId,
-            activeProject: targetProject,
-            activeCueId: findCueIdAtPlayheadZero(targetProject.cues),
-          };
+          return state;
         }
 
-        const combined = [...state.batchQueue, ...newItems];
-        const shouldActivateFirst =
-          state.activeJobId === null || state.activeProject === null;
-        const firstAdded = newItems[0];
-        const nextActiveId = shouldActivateFirst
-          ? firstAdded.jobId
-          : state.activeJobId;
-        const nextActiveProject: SubtitleProject | null = shouldActivateFirst
-          ? {
-              jobId: firstAdded.jobId,
-              audioPath: firstAdded.audioPath,
-              audioFileName: firstAdded.audioFileName,
-              durationMs: 0,
-              detectedLanguage: null,
-              options: { ...state.jobOptions },
-              words: [],
-              cues: [],
-              phase: firstAdded.phase,
-              completedTranslationBatches: 0,
-              completedTranslationStyle: null,
-              topicContext: null,
-              errorMessage: null,
-              updatedAt: new Date().toISOString(),
-            }
-          : state.activeProject;
-
+        // Decoupled Media Bin: stage files into batchQueue without auto-loading onto an empty timeline
         return {
-          batchQueue: combined,
-          activeJobId: nextActiveId,
-          activeProject: nextActiveProject,
-          activeCueId: shouldActivateFirst ? null : state.activeCueId,
+          batchQueue: [...state.batchQueue, ...newItems],
         };
       });
 
-      const itemsToCheck =
-        newlyAddedItems.length > 0
-          ? newlyAddedItems
-          : existingToInspect
-            ? [existingToInspect]
-            : [];
-      if (itemsToCheck.length === 0) {
+      if (newlyAddedItems.length === 0) {
         return;
       }
 
       const optionsSnapshot = { ...get().jobOptions };
       const uiLang = get().config.uiLanguage;
-      for (const item of itemsToCheck) {
+      for (const item of newlyAddedItems) {
         void deps
           .tryLoadCompanionSubtitles(item.audioPath, optionsSnapshot)
           .then((companionProject) => {
@@ -1931,9 +2252,8 @@ export function createAppStore(depsOverrides?: Partial<AppStoreDeps>) {
           });
       }
 
-      // Workstream 5: Schedule sequential background media intake probes when idle
+      // Schedule sequential background media intake probes when idle
       if (
-        newlyAddedItems.length > 0 &&
         get().config.autoProbeOnImport !== false &&
         !get().isRunningBatch
       ) {
@@ -1947,6 +2267,280 @@ export function createAppStore(depsOverrides?: Partial<AppStoreDeps>) {
         }
         void drainProbeQueue();
       }
+    },
+
+    addMediaToTimeline: (jobIds) => {
+      const uniqueIds = Array.from(
+        new Set(jobIds.map((id) => id.trim()).filter(Boolean)),
+      );
+      if (uniqueIds.length === 0) {
+        return;
+      }
+      const state = get();
+      const matchedItems = uniqueIds
+        .map((id) => state.batchQueue.find((q) => q.jobId === id))
+        .filter((item): item is BatchQueueItem => Boolean(item));
+      if (matchedItems.length === 0) {
+        return;
+      }
+
+      const audioItems = matchedItems.filter(
+        (item) => !isSubtitleOnlyPath(item.audioPath),
+      );
+      if (audioItems.length === 0) {
+        if (matchedItems.length === 1 && matchedItems[0].project) {
+          get().selectQueueItem(matchedItems[0].jobId);
+        }
+        return;
+      }
+
+      const currentActive = state.activeProject;
+      if (
+        !currentActive &&
+        audioItems.length === 1 &&
+        audioItems[0].project &&
+        audioItems[0].project.cues.length > 0
+      ) {
+        const proj = audioItems[0].project;
+        const effectiveClips = getEffectiveTimelineClips(proj);
+        const withClips: SubtitleProject = {
+          ...proj,
+          timelineClips: effectiveClips.length > 0 ? effectiveClips : undefined,
+        };
+        void flushCheckpointAutosave();
+        resetUndoHistory();
+        set({
+          activeJobId: withClips.jobId,
+          activeProject: withClips,
+          activeCueId: findCueIdAtPlayheadZero(withClips.cues),
+          workflowMode: "sequence",
+        });
+        return;
+      }
+
+      const existingClips = currentActive
+        ? getEffectiveTimelineClips(currentActive)
+        : [];
+      const baseTs = Date.now();
+      const additions: TimelineAudioClip[] = audioItems.map((item, idx) => {
+        const probeDur = state.probeResults[item.jobId]?.durationMs ?? 0;
+        const projDur = item.project?.durationMs ?? 0;
+        const durationMs =
+          projDur > 0 ? projDur : probeDur > 0 ? probeDur : 0;
+        return {
+          clipId: `clip-${item.jobId}-${baseTs}-${idx}`,
+          audioPath: item.audioPath,
+          audioFileName: item.audioFileName,
+          timelineStartMs: 0,
+          durationMs,
+          gapBeforeMs: 0,
+        };
+      });
+
+      const mergedClips = recomputeMagneticClips([...existingClips, ...additions]);
+      const totalDurationMs = getTimelineClipsTotalDurationMs(mergedClips);
+
+      const topicParts = new Set<string>();
+      if (currentActive?.topicContext?.trim()) {
+        topicParts.add(currentActive.topicContext.trim());
+      }
+      for (const item of audioItems) {
+        const t =
+          state.probeResults[item.jobId]?.topic?.trim() ||
+          item.project?.topicContext?.trim();
+        if (t) topicParts.add(t);
+      }
+      const combinedTopic =
+        topicParts.size > 0 ? Array.from(topicParts).join(" • ") : null;
+
+      const firstClip = mergedClips[0];
+      const detectedLang =
+        currentActive?.detectedLanguage ??
+        audioItems
+          .map(
+            (it) =>
+              state.probeResults[it.jobId]?.detectedLanguage ??
+              it.project?.detectedLanguage ??
+              null,
+          )
+          .find((l) => Boolean(l)) ??
+        null;
+
+      const isSingleItemFresh =
+        !currentActive && mergedClips.length === 1 && audioItems.length === 1;
+      const nextJobId = isSingleItemFresh
+        ? audioItems[0].jobId
+        : currentActive && currentActive.jobId.startsWith("seq-")
+          ? currentActive.jobId
+          : mergedClips.length === 1
+            ? audioItems[0].jobId
+            : `seq-${baseTs}-${Math.random().toString(36).slice(2, 6)}`;
+
+      if (!currentActive) {
+        void flushCheckpointAutosave();
+        resetUndoHistory();
+      }
+
+      const nextProject: SubtitleProject = {
+        ...(currentActive ?? {
+          jobId: nextJobId,
+          audioPath: firstClip.audioPath,
+          audioFileName: firstClip.audioFileName,
+          durationMs: totalDurationMs,
+          detectedLanguage: detectedLang,
+          options: { ...state.jobOptions },
+          words: [],
+          cues: [],
+          phase: "queued" as const,
+          completedTranslationBatches: 0,
+          completedTranslationStyle: null,
+          topicContext: combinedTopic,
+          errorMessage: null,
+          updatedAt: new Date().toISOString(),
+        }),
+        jobId: nextJobId,
+        audioPath: firstClip.audioPath,
+        audioFileName: firstClip.audioFileName,
+        durationMs: totalDurationMs,
+        detectedLanguage: detectedLang,
+        topicContext: combinedTopic,
+        timelineClips: mergedClips,
+        updatedAt: new Date().toISOString(),
+      };
+
+      set({
+        activeJobId: nextJobId,
+        activeProject: nextProject,
+        activeCueId: currentActive ? state.activeCueId : null,
+        workflowMode: "sequence",
+      });
+    },
+
+    reorderTimelineClips: (fromIdx, toIdx) => {
+      const { activeProject } = get();
+      if (!activeProject) {
+        return;
+      }
+      const currentClips = getEffectiveTimelineClips(activeProject);
+      if (currentClips.length <= 1) {
+        return;
+      }
+      const nextClips = reorderMagneticClips(currentClips, fromIdx, toIdx);
+      const firstClip = nextClips[0];
+      const totalDurationMs = getTimelineClipsTotalDurationMs(nextClips);
+      const updatedProject: SubtitleProject = {
+        ...activeProject,
+        audioPath: firstClip?.audioPath ?? activeProject.audioPath,
+        audioFileName: firstClip?.audioFileName ?? activeProject.audioFileName,
+        durationMs: totalDurationMs > 0 ? totalDurationMs : activeProject.durationMs,
+        timelineClips: nextClips,
+        updatedAt: new Date().toISOString(),
+      };
+      set({ activeProject: updatedProject });
+      if (updatedProject.cues.length > 0) {
+        syncProjectIntoQueueAndState(updatedProject);
+        scheduleCheckpointAutosave(updatedProject);
+      }
+    },
+
+    removeTimelineClip: (clipId) => {
+      const { activeProject } = get();
+      if (!activeProject) {
+        return;
+      }
+      const currentClips = getEffectiveTimelineClips(activeProject);
+      const remaining = currentClips.filter((c) => c.clipId !== clipId);
+      if (remaining.length === currentClips.length) {
+        return;
+      }
+      if (remaining.length === 0) {
+        if (pendingAutosaveProject?.jobId === activeProject.jobId) {
+          if (autosaveTimer !== null) {
+            clearTimeout(autosaveTimer);
+            autosaveTimer = null;
+          }
+          pendingAutosaveProject = null;
+        }
+        resetUndoHistory();
+        set({
+          activeJobId: null,
+          activeProject: null,
+          activeCueId: null,
+          sequenceProgress: null,
+        });
+        return;
+      }
+      const nextClips = recomputeMagneticClips(remaining);
+      const firstClip = nextClips[0];
+      const totalDurationMs = getTimelineClipsTotalDurationMs(nextClips);
+      const updatedProject: SubtitleProject = {
+        ...activeProject,
+        audioPath: firstClip.audioPath,
+        audioFileName: firstClip.audioFileName,
+        durationMs: totalDurationMs > 0 ? totalDurationMs : activeProject.durationMs,
+        timelineClips: nextClips,
+        updatedAt: new Date().toISOString(),
+      };
+      set({ activeProject: updatedProject });
+      if (updatedProject.cues.length > 0) {
+        syncProjectIntoQueueAndState(updatedProject);
+        scheduleCheckpointAutosave(updatedProject);
+      }
+    },
+
+    setTimelineClipGap: (clipId, gapMs) => {
+      const { activeProject } = get();
+      if (!activeProject) {
+        return;
+      }
+      const safeGap = Math.max(
+        0,
+        Math.round(Number.isFinite(gapMs) ? gapMs : 0),
+      );
+      const currentClips = getEffectiveTimelineClips(activeProject);
+      const nextClips = recomputeMagneticClips(
+        currentClips.map((c) =>
+          c.clipId === clipId ? { ...c, gapBeforeMs: safeGap } : c,
+        ),
+      );
+      const totalDurationMs = getTimelineClipsTotalDurationMs(nextClips);
+      const updatedProject: SubtitleProject = {
+        ...activeProject,
+        durationMs: totalDurationMs > 0 ? totalDurationMs : activeProject.durationMs,
+        timelineClips: nextClips,
+        updatedAt: new Date().toISOString(),
+      };
+      set({ activeProject: updatedProject });
+      if (updatedProject.cues.length > 0) {
+        syncProjectIntoQueueAndState(updatedProject);
+        scheduleCheckpointAutosave(updatedProject);
+      }
+    },
+
+    updateTimelineClipDuration: (clipId, durationMs) => {
+      const { activeProject } = get();
+      if (!activeProject || !Number.isFinite(durationMs) || durationMs <= 0) {
+        return;
+      }
+      const rounded = Math.round(durationMs);
+      const currentClips = getEffectiveTimelineClips(activeProject);
+      const target = currentClips.find((c) => c.clipId === clipId);
+      if (!target || Math.abs(target.durationMs - rounded) < 50) {
+        return;
+      }
+      const nextClips = recomputeMagneticClips(
+        currentClips.map((c) =>
+          c.clipId === clipId ? { ...c, durationMs: rounded } : c,
+        ),
+      );
+      const totalDurationMs = getTimelineClipsTotalDurationMs(nextClips);
+      set({
+        activeProject: {
+          ...activeProject,
+          durationMs: totalDurationMs > 0 ? totalDurationMs : activeProject.durationMs,
+          timelineClips: nextClips,
+        },
+      });
     },
 
     removeQueueItem: (jobId) => {
@@ -1971,21 +2565,15 @@ export function createAppStore(depsOverrides?: Partial<AppStoreDeps>) {
           (item) => item.jobId !== jobId,
         );
         const isRemovingActive = state.activeJobId === jobId;
-        const fallbackItem = nextQueue[0] ?? null;
         const nextProbes = { ...state.probeResults };
         delete nextProbes[jobId];
         return {
           batchQueue: nextQueue,
           probeResults: nextProbes,
-          activeJobId: isRemovingActive
-            ? (fallbackItem?.jobId ?? null)
-            : state.activeJobId,
-          activeProject: isRemovingActive
-            ? (fallbackItem?.project ?? null)
-            : state.activeProject,
-          activeCueId: isRemovingActive
-            ? findCueIdAtPlayheadZero(fallbackItem?.project?.cues ?? [])
-            : state.activeCueId,
+          activeJobId: isRemovingActive ? null : state.activeJobId,
+          activeProject: isRemovingActive ? null : state.activeProject,
+          activeCueId: isRemovingActive ? null : state.activeCueId,
+          sequenceProgress: isRemovingActive ? null : state.sequenceProgress,
         };
       });
     },
@@ -2051,7 +2639,7 @@ export function createAppStore(depsOverrides?: Partial<AppStoreDeps>) {
           jobOptions: {
             ...DEFAULT_JOB_OPTIONS,
             ...project.options,
-            segmentRules: normalizeSegmentRules(project.options.segmentRules),
+            segmentRules: normalizeStoreSegmentRules(project.options.segmentRules),
             correctSourceAsr: Boolean(project.options.correctSourceAsr),
             translationStyle: normalizeTranslationStyle(
               project.options.translationStyle,
@@ -2223,6 +2811,32 @@ export function createAppStore(depsOverrides?: Partial<AppStoreDeps>) {
             const topic =
               project.topicContext ?? get().probeResults[jobId]?.topic ?? null;
             return topic ? { ...project, topicContext: topic } : project;
+          };
+
+          const resolveSuggestedAddressForJob = (
+            options: JobOptions,
+            jobId: string,
+            audioPath?: string,
+          ): AddressForm | null => {
+            if (normalizeAddressForm(options.addressForm) !== "auto") {
+              return null;
+            }
+            const probe = get().probeResults[jobId];
+            const direct = probe?.suggestedAddress;
+            if (direct === "politeVi" || direct === "informalTi") {
+              return direct;
+            }
+            if (audioPath) {
+              for (const q of get().batchQueue) {
+                if (q.audioPath === audioPath) {
+                  const addr = get().probeResults[q.jobId]?.suggestedAddress;
+                  if (addr === "politeVi" || addr === "informalTi") {
+                    return addr;
+                  }
+                }
+              }
+            }
+            return null;
           };
 
           const handleJobError = async (
@@ -2413,9 +3027,17 @@ export function createAppStore(depsOverrides?: Partial<AppStoreDeps>) {
                 syncProjectIntoQueueAndState(reuse.project);
                 const cloudTask = (async () => {
                   try {
+                    const suggestedAddress = resolveSuggestedAddressForJob(
+                      currentOptions,
+                      item.jobId,
+                      item.audioPath,
+                    );
                     const finished =
                       reuse.stagePhase === "translating"
-                        ? await deps.translateProject(reuse.project)
+                        ? await deps.translateProject(
+                            reuse.project,
+                            suggestedAddress,
+                          )
                         : await deps.polishProject(reuse.project);
                     if (get().queueCancelRequested) {
                       await handleJobError(
@@ -2452,6 +3074,11 @@ export function createAppStore(depsOverrides?: Partial<AppStoreDeps>) {
                 get().probeResults[item.jobId]?.topic?.trim() ||
                 item.project?.topicContext?.trim() ||
                 null;
+              const cloudSuggestedAddress = resolveSuggestedAddressForJob(
+                currentOptions,
+                item.jobId,
+                item.audioPath,
+              );
               try {
                 const transcribed = attachTopicContext(
                   await deps.transcribeAudio(
@@ -2459,6 +3086,8 @@ export function createAppStore(depsOverrides?: Partial<AppStoreDeps>) {
                     currentOptions,
                     item.jobId,
                     cloudTopic,
+                    null,
+                    cloudSuggestedAddress,
                   ),
                   item.jobId,
                 );
@@ -2499,7 +3128,10 @@ export function createAppStore(depsOverrides?: Partial<AppStoreDeps>) {
                     try {
                       const finished =
                         stagePhase === "translating"
-                          ? await deps.translateProject(projectForLlm)
+                          ? await deps.translateProject(
+                              projectForLlm,
+                              cloudSuggestedAddress,
+                            )
                           : await deps.polishProject(projectForLlm);
                       syncProjectIntoQueueAndState(finished);
                     } catch (err) {
@@ -2562,6 +3194,11 @@ export function createAppStore(depsOverrides?: Partial<AppStoreDeps>) {
                 get().probeResults[item.jobId]?.topic?.trim() ||
                 item.project?.topicContext?.trim() ||
                 null;
+              const cloudSuggestedAddress = resolveSuggestedAddressForJob(
+                currentOptions,
+                item.jobId,
+                item.audioPath,
+              );
               try {
                 const transcribed = attachTopicContext(
                   await deps.transcribeAudio(
@@ -2569,6 +3206,8 @@ export function createAppStore(depsOverrides?: Partial<AppStoreDeps>) {
                     currentOptions,
                     item.jobId,
                     cloudTopic,
+                    null,
+                    cloudSuggestedAddress,
                   ),
                   item.jobId,
                 );
@@ -2683,9 +3322,17 @@ export function createAppStore(depsOverrides?: Partial<AppStoreDeps>) {
                 }));
                 syncProjectIntoQueueAndState(reuse.project);
                 try {
+                  const suggestedAddress = resolveSuggestedAddressForJob(
+                    currentOptions,
+                    item.jobId,
+                    item.audioPath,
+                  );
                   const finished =
                     reuse.stagePhase === "translating"
-                      ? await deps.translateProject(reuse.project)
+                      ? await deps.translateProject(
+                          reuse.project,
+                          suggestedAddress,
+                        )
                       : await deps.polishProject(reuse.project);
                   if (get().queueCancelRequested) {
                     await handleJobError(
@@ -2723,6 +3370,11 @@ export function createAppStore(depsOverrides?: Partial<AppStoreDeps>) {
                 get().probeResults[item.jobId]?.topic?.trim() ||
                 item.project?.topicContext?.trim() ||
                 null;
+              const itemSuggestedAddress = resolveSuggestedAddressForJob(
+                currentOptions,
+                item.jobId,
+                item.audioPath,
+              );
 
               try {
                 if (mode === "full" && itemTopic) {
@@ -2735,6 +3387,8 @@ export function createAppStore(depsOverrides?: Partial<AppStoreDeps>) {
                       currentOptions,
                       item.jobId,
                       itemTopic,
+                      null,
+                      itemSuggestedAddress,
                     ),
                     item.jobId,
                   );
@@ -2779,7 +3433,10 @@ export function createAppStore(depsOverrides?: Partial<AppStoreDeps>) {
                     };
                     const finished =
                       stagePhase === "translating"
-                        ? await deps.translateProject(projectForLlm)
+                        ? await deps.translateProject(
+                            projectForLlm,
+                            itemSuggestedAddress,
+                          )
                         : await deps.polishProject(projectForLlm);
                     if (get().queueCancelRequested) {
                       await handleJobError(
@@ -2800,12 +3457,16 @@ export function createAppStore(depsOverrides?: Partial<AppStoreDeps>) {
                           currentOptions,
                           item.jobId,
                           itemTopic,
+                          null,
+                          itemSuggestedAddress,
                         )
                       : await deps.transcribeAudio(
                           item.audioPath,
                           currentOptions,
                           item.jobId,
                           itemTopic,
+                          null,
+                          itemSuggestedAddress,
                         ),
                     item.jobId,
                   );
@@ -2837,6 +3498,208 @@ export function createAppStore(depsOverrides?: Partial<AppStoreDeps>) {
             queueCancelRequested: false,
             checkpoints: rawCheckpoints.map(seedProjectTranslatedVariants),
           });
+        },
+      );
+    },
+
+    runTimelineSequence: (mode = "full") => {
+      const state = get();
+      const currentActive = state.activeProject;
+      const clips = currentActive ? getEffectiveTimelineClips(currentActive) : [];
+      if (!currentActive || clips.length === 0) {
+        set({
+          banner: {
+            type: "info",
+            message:
+              state.config.uiLanguage === "en"
+                ? "Add at least one audio clip to the timeline first."
+                : "Dodajte bar jedan audio klip na timeline pre pokretanja.",
+          },
+        });
+        return Promise.resolve();
+      }
+      if (state.isRunningBatch) {
+        return Promise.resolve();
+      }
+
+      const requiresLlm =
+        mode === "full" &&
+        (state.jobOptions.targetLanguage !== "none" ||
+          state.jobOptions.polishSerbian);
+
+      return withOnlineGuard(
+        requiresLlm,
+        mode === "full" ? "Run Timeline Sequence" : "Transcribe Timeline Sequence",
+        async () => {
+          await flushCheckpointAutosave();
+          await preemptActiveProbe();
+
+          const currentOptions = { ...get().jobOptions };
+          const latestProject = get().activeProject ?? currentActive;
+          const seqClips = getEffectiveTimelineClips(latestProject);
+          if (seqClips.length === 0) {
+            return;
+          }
+
+          const resolveSuggestedAddressForSeq = (): AddressForm | null => {
+            if (normalizeAddressForm(currentOptions.addressForm) !== "auto") {
+              return null;
+            }
+            const direct =
+              get().probeResults[latestProject.jobId]?.suggestedAddress;
+            if (direct === "politeVi" || direct === "informalTi") {
+              return direct;
+            }
+            const clipPaths = new Set(seqClips.map((c) => c.audioPath));
+            for (const q of get().batchQueue) {
+              if (clipPaths.has(q.audioPath)) {
+                const addr = get().probeResults[q.jobId]?.suggestedAddress;
+                if (addr === "politeVi" || addr === "informalTi") {
+                  return addr;
+                }
+              }
+            }
+            return null;
+          };
+
+          const suggestedAddress = resolveSuggestedAddressForSeq();
+          const topicParts = new Set<string>();
+          if (latestProject.topicContext?.trim()) {
+            topicParts.add(latestProject.topicContext.trim());
+          }
+          const clipPaths = new Set(seqClips.map((c) => c.audioPath));
+          for (const q of get().batchQueue) {
+            if (clipPaths.has(q.audioPath)) {
+              const t =
+                get().probeResults[q.jobId]?.topic?.trim() ||
+                q.project?.topicContext?.trim();
+              if (t) topicParts.add(t);
+            }
+          }
+          const topicContext =
+            topicParts.size > 0 ? Array.from(topicParts).join(" • ") : null;
+
+          const isInQueue = get().batchQueue.some(
+            (q) => q.jobId === latestProject.jobId,
+          );
+          const timelineClipsArg =
+            seqClips.length > 1 || latestProject.timelineClips?.length
+              ? seqClips
+              : null;
+
+          set((s) => ({
+            isRunningBatch: true,
+            queueCancelRequested: false,
+            sequenceProgress: {
+              jobId: latestProject.jobId,
+              phase: "convertingAudio",
+              percent: 5,
+              detail: "",
+            },
+            activeProject: {
+              ...latestProject,
+              phase: "convertingAudio",
+              errorMessage: null,
+            },
+            batchQueue: isInQueue
+              ? s.batchQueue.map((q) =>
+                  q.jobId === latestProject.jobId
+                    ? {
+                        ...q,
+                        phase: "convertingAudio",
+                        percent: 5,
+                        errorMessage: null,
+                      }
+                    : q,
+                )
+              : s.batchQueue,
+          }));
+
+          try {
+            const rawResult =
+              mode === "full"
+                ? await deps.runFullPipeline(
+                    seqClips[0].audioPath,
+                    currentOptions,
+                    latestProject.jobId,
+                    topicContext,
+                    timelineClipsArg,
+                    suggestedAddress,
+                  )
+                : await deps.transcribeAudio(
+                    seqClips[0].audioPath,
+                    currentOptions,
+                    latestProject.jobId,
+                    topicContext,
+                    timelineClipsArg,
+                    suggestedAddress,
+                  );
+
+            const completed = seedProjectTranslatedVariants({
+              ...rawResult,
+              topicContext: rawResult.topicContext ?? topicContext,
+              timelineClips:
+                rawResult.timelineClips && rawResult.timelineClips.length > 0
+                  ? rawResult.timelineClips
+                  : seqClips,
+            });
+
+            if (get().queueCancelRequested) {
+              set({
+                activeProject: {
+                  ...completed,
+                  phase: "cancelled",
+                  errorMessage: null,
+                },
+              });
+            } else {
+              syncProjectIntoQueueAndState(completed, { forceActivate: true });
+            }
+          } catch (err) {
+            const cancelled =
+              get().queueCancelRequested || isCancellationError(err);
+            const msg = err instanceof Error ? err.message : String(err);
+            const nextPhase: JobPhase = cancelled ? "cancelled" : "failed";
+            set((s) => ({
+              activeProject:
+                s.activeProject && s.activeProject.jobId === latestProject.jobId
+                  ? {
+                      ...s.activeProject,
+                      phase: nextPhase,
+                      errorMessage: cancelled ? null : msg,
+                    }
+                  : s.activeProject,
+              batchQueue: isInQueue
+                ? s.batchQueue.map((q) =>
+                    q.jobId === latestProject.jobId
+                      ? {
+                          ...q,
+                          phase: nextPhase,
+                          errorMessage: cancelled ? null : msg,
+                        }
+                      : q,
+                  )
+                : s.batchQueue,
+              ...(cancelled
+                ? {}
+                : {
+                    banner: {
+                      type: "error" as const,
+                      message: msg,
+                    },
+                  }),
+            }));
+          } finally {
+            const rawCheckpoints = await deps
+              .listCheckpoints()
+              .catch(() => get().checkpoints);
+            set({
+              isRunningBatch: false,
+              queueCancelRequested: false,
+              sequenceProgress: null,
+              checkpoints: rawCheckpoints.map(seedProjectTranslatedVariants),
+            });
+          }
         },
       );
     },
@@ -2904,8 +3767,29 @@ export function createAppStore(depsOverrides?: Partial<AppStoreDeps>) {
           };
           syncProjectIntoQueueAndState(projectWithUpdatedOptions);
           try {
+            const suggestedAddress =
+              normalizeAddressForm(projectWithUpdatedOptions.options.addressForm) ===
+              "auto"
+                ? (() => {
+                    const direct =
+                      get().probeResults[latestProject.jobId]?.suggestedAddress;
+                    if (direct === "politeVi" || direct === "informalTi") {
+                      return direct;
+                    }
+                    const matchQueue = get().batchQueue.find(
+                      (q) => q.audioPath === latestProject.audioPath,
+                    );
+                    const qAddr = matchQueue
+                      ? get().probeResults[matchQueue.jobId]?.suggestedAddress
+                      : null;
+                    return qAddr === "politeVi" || qAddr === "informalTi"
+                      ? qAddr
+                      : null;
+                  })()
+                : null;
             const translated = await deps.translateProject(
               projectWithUpdatedOptions,
+              suggestedAddress,
             );
             syncProjectIntoQueueAndState(translated);
             const rawCheckpoints = await deps

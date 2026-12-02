@@ -7,6 +7,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-02
+
+### Added
+- **ui:** default workflow mode to batch and auto-close Export modal after export (`82b12eb`)
+- **ui:** add saved glossary profiles, enable dialogue dashes by default, and sync EN/SR docs (`9c20e1e`)
+- **translator:** add stutter collapse, cross-batch entity memory, naj-fusion, and Serbian normative rules (`41b25af`)
+- **pipeline:** extract filename entity hints for Whisper and guard degree modifiers & input stutters (`d03b3ee`)
+- **ui:** redesign 6-tab Settings, borderless modals, TopBar Win11 drag, and responsive studio layout (`00a4058`)
+- **timeline:** add decoupled Media Bin, magnetic multi-clip timeline, and synthetic Space guard (`51d82da`)
+- **multiclip:** add TimelineAudioClip, FFmpeg concat pipeline, split export, and Win11 height clamp (`2a53e8b`)
+- **linguistics:** add micro-cue coalescence, echo dedupe, dialogue dashes, morphology rules, and cross-cue capitalization (`5ef9080`)
+
+### Fixed
+- **pipeline:** prevent mid-sentence dialogue dashes and clean long-pause dangling conjunctions (`6a00310`)
+- **pipeline:** strip colons & foreign hints from Whisper prompt, fix impersonal trebati, and shift dangling tails (`9153409`)
+- **ui:** harden updater IPC, fix Win11 double-click, timeline trim, privacy migration, and responsive layout (`0bd0b18`)
+- **sr_script:** strip lowercase conjunction commas and improve post-comma orphan shifting (`992f10c`)
+- **segmenter:** keep short paused clauses intact and avoid post-comma orphans (`9e14824`)
+
+### Security
+- **security:** pin whisper.cpp SHA, harden worker admin/HMAC, fix ws audit, and sync architecture docs (`4f25b98`)
+- **security:** harden IPC job_id, private playback temp cache, media server, and updater command (`b4afa9c`)
+
+### Performance
+- **playback:** add loopback Range media server, MP3 Xing remux, timeline virtualization, and editor scrollbar fix (`b1e863b`)
+
+### Documentation
+- **user:** document v0.5.1 UI redesign, multi-clip timeline, and linguistic upgrades (`f9fdcfe`)
+
 ## [0.5.0] - 2026-11-28
 
 ### Added
@@ -74,7 +103,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Automatic one-step setup for core AI runtime (FFmpeg, Whisper, llama.cpp) and Windows VC++ runtime DLLs (`49408f9`).
 - Dynamic runtime version display and GitHub signed in-app updater (`c3fa2f8`).
 
-[Unreleased]: https://github.com/Gruya13/EasySRT-Studio/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/Gruya13/EasySRT-Studio/compare/v0.5.1...HEAD
+[0.5.1]: https://github.com/Gruya13/EasySRT-Studio/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/Gruya13/EasySRT-Studio/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/Gruya13/EasySRT-Studio/compare/v0.3.2...v0.4.0
 [0.3.2]: https://github.com/Gruya13/EasySRT-Studio/releases/tag/v0.3.2

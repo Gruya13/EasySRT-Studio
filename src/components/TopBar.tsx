@@ -1,5 +1,5 @@
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { getDictionary, normalizeUiLanguage } from "../i18n";
 import { isTauriRuntime } from "../lib/subtitleUtils";
 import { setWindowMaximized } from "../lib/tauri";
@@ -19,9 +19,22 @@ export function TopBar() {
   const setSetupOpen = useAppStore((s) => s.setSetupOpen);
   const setExportOpen = useAppStore((s) => s.setExportOpen);
   const setUpdaterOpen = useAppStore((s) => s.setUpdaterOpen);
-  const setBugReportOpen = useAppStore((s) => s.setBugReportOpen);
 
   const [maximized, setMaximized] = useState(false);
+  const cleanupDragRef = useRef<(() => void) | null>(null);
+
+  const cleanupPendingDrag = useCallback(() => {
+    if (cleanupDragRef.current) {
+      cleanupDragRef.current();
+      cleanupDragRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      cleanupPendingDrag();
+    };
+  }, [cleanupPendingDrag]);
 
   const lang = normalizeUiLanguage(config.uiLanguage);
   const t = getDictionary(lang);
@@ -122,18 +135,57 @@ export function TopBar() {
   return (
     <header
       id="titlebar"
-      data-tauri-drag-region
-      onDoubleClick={(e) => {
+      onMouseDown={(e) => {
+        if (e.button !== 0) {
+          return;
+        }
         if (
           e.target instanceof Element &&
           e.target.closest("button, a, input, select, textarea, .tb-toast")
         ) {
           return;
         }
-        void handleToggleMaximize();
+        if (e.detail >= 2) {
+          e.preventDefault();
+          cleanupPendingDrag();
+          void handleToggleMaximize();
+          return;
+        }
+        if (e.detail === 1 && isTauriRuntime()) {
+          cleanupPendingDrag();
+          const startX = e.clientX;
+          const startY = e.clientY;
+
+          const cleanup = () => {
+            window.removeEventListener("mousemove", handleMouseMove);
+            window.removeEventListener("mouseup", handleMouseUpOrBlur);
+            window.removeEventListener("blur", handleMouseUpOrBlur);
+            if (cleanupDragRef.current === cleanup) {
+              cleanupDragRef.current = null;
+            }
+          };
+
+          const handleMouseMove = (ev: MouseEvent) => {
+            if (Math.hypot(ev.clientX - startX, ev.clientY - startY) >= 4) {
+              cleanup();
+              void getCurrentWindow()
+                .startDragging()
+                .catch(() => {});
+            }
+          };
+
+          const handleMouseUpOrBlur = () => {
+            cleanup();
+          };
+
+          cleanupDragRef.current = cleanup;
+          window.addEventListener("mousemove", handleMouseMove);
+          window.addEventListener("mouseup", handleMouseUpOrBlur);
+          window.addEventListener("blur", handleMouseUpOrBlur);
+        }
       }}
     >
-      <div className="titlebar-left" data-tauri-drag-region>
+      <div className="titlebar-left">
         <button
           type="button"
           className="tb-quick-btn"
@@ -154,15 +206,6 @@ export function TopBar() {
           title={t.topBar.export}
         >
           <span>{lang === "en" ? "Export" : "Izvoz"}</span>
-        </button>
-
-        <button
-          type="button"
-          className="tb-quick-btn"
-          onClick={() => setBugReportOpen(true)}
-          title={t.topBar.reportBug}
-        >
-          <span>{t.topBar.reportBug}</span>
         </button>
 
         {banner && (
@@ -187,10 +230,8 @@ export function TopBar() {
         )}
       </div>
 
-      <div className="titlebar-center" data-tauri-drag-region>
-        <span className="app-name" data-tauri-drag-region>
-          EasySRT Studio
-        </span>
+      <div className="titlebar-center">
+        <span className="app-name">EasySRT Studio</span>
         <button
           type="button"
           className="app-version"

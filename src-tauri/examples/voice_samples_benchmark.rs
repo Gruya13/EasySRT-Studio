@@ -305,6 +305,7 @@ async fn main() -> Result<()> {
             completed_translation_batches: 0,
             topic_context: None,
             completed_translation_style: None,
+            timeline_clips: Vec::new(),
             error_message: None,
             updated_at: chrono::Utc::now().to_rfc3339(),
         };
@@ -396,6 +397,7 @@ async fn main() -> Result<()> {
                     include_source_srt: true,
                     formats: vec![ExportFormat::Srt],
                     utf8_bom: false,
+                    ..ExportOptions::default()
                 },
             )?;
             let export_ms = exp_t0.elapsed().as_millis();

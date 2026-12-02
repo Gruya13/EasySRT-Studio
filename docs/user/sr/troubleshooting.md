@@ -37,14 +37,22 @@ Brza rešenja za GPU ubrzanje, memoriju lokalnih AI modela, bezbednost API klju�
 
 ---
 
-## 4. Reprodukcija zvuka, zvučni talas i oporavak sesije
+## 4. Reprodukcija zvuka, višeklipni tajmlajn i kontrole prozora
 
+- **Duži MP3 / audio snimci zastajkuju ili ne premotavaju tačno na Linux WebKitGTK sistemima:**
+  - Duži audio i video fajlovi se strimuju preko lokalnog `127.0.0.1` HTTP/1.1 byte-range (`206 Partial Content`) servera zaštićenog tokenom sesije i proverom `Origin` zaglavlja, bez `blob:` bafera ili kopiranja celih fajlova kroz IPC.
+  - MP3 fajlovi bez `Xing` / `Info` / `VBRI` tabele za premotavanje se bez gubitka kvaliteta remuksuju pomoću FFmpeg-a (`-c:a copy -write_xing 1`) kako bi GStreamer `playbin3` premotavao precizno i preko 25 minuta trajanja. Proverite da li je `ffmpeg` instaliran na Linux-u (ili pokrenite **Podešavanja → Modeli → Manager**).
 - **Zvučni talas ili reprodukcija ne kreću, ili se zvuk pokreće u pozadini kada je pauziran:**
   - Proverite da li je instaliran sistemski `ffmpeg`. EasySRT Studio montira `<audio>` element tek po potrebi, resetuje `navigator.mediaSession` dok je pauziran (`MPRIS` / Windows `SMTC` izolacija) i suspenduje Web `AudioContext` pri pauzi kako sistemski tasteri ili alati za diktiranje ne bi slučajno pokrenuli pauzirani snimak.
-- **Dupli naslovni bar (titlebar) na Windowsu:**
-  - Studio koristi jedinstveni frameless naslovni bar (`decorations: false`) maksimizovan u radnu površinu iznad Windows taskbara.
+- **Prelazi između klipova u sekvenci, promena redosleda ili izvoz Podeljeno po klipu:**
+  - Višedelni klipovi (`01.mp3`, `02.mp3`, …) na Kanalu 1 lepe se magnetno (`gapBeforeMs = 0`) i FFmpeg ih spaja u jedan `16 kHz` WAV tok pre transkripcije kako rečenice na spojevima ne bi bile presečene.
+  - Ako promenite redosled ili obrišete klip *nakon* što su titlovi već generisani, potvrdite dijalog (ili ponovo pokrenite **Pokreni sekvencu**) da bi tajming ostao usklađen sa Kanalom 1. Za odvojene titlove po svakom originalnom snimku od `00:00:00,000`, izaberite režim izvoza **`Podeljeno po klipu`**.
+  - Na veoma dugim projektima (`> 180` vidljivih titlova), tajmlajn automatski virtuelizuje prikaz na HiDPI canvas pregled — zumirajte točkićem miša ili klizačem na traci tajmlajna za pojedinačne ručice.
+- **Windows 11 prevlačenje prozora bez okvira, uklapanje uz taskbar i prečice za zum / `Space`:**
+  - Prevucite bilo koji prazan deo gornje trake (`38 px`) levim tasterom miša da biste pomerili prozor, ili kliknite dvaput na prazan deo zaglavlja za maksimizovanje/vraćanje. Vraćeni prozor ograničava podrazumevanu visinu (`720 px`) kako se na laptopovima (`1366×768` / `1280×800`) ne bi podvlačio ispod Windows 11 taskbara.
+  - Zumirajte tajmlajn od **100% do 2000%** pomoću **točkića miša** iznad tajmlajna ili dugmadi **`-` / `+` i klizača za zum** na traci tajmlajna. Taster `Space` / `Shift+Space` van polja za unos teksta (uključujući virtuelne/ekranske tastature) uvek upravlja reprodukcijom tajmlajna.
 - **Šta se dešava ako se program zatvori ili računar restartuje usred posla?**
-  - Svaka transkripcija i svaka prevedena grupa titlova automatski se čuvaju u lokalnom folderu `checkpoints/` (dok se ručne izmene u editoru čuvaju posle `600 ms`). Ponovo otvorite program i nastavite rad iz pregleda sačuvanih projekata bez ponavljanja već obrađenih delova.
+  - Svaka transkripcija i svaka prevedena grupa titlova automatski se čuvaju u lokalnom folderu `checkpoints/` (dok se ručne izmene u editoru čuvaju posle `600 ms`). Ponovo otvorite program i nastavite rad iz **Podešavanja → Opšte → Sačuvane sesije** bez ponavljanja već obrađenih delova.
 
 ---
 
@@ -63,8 +71,8 @@ Brza rešenja za GPU ubrzanje, memoriju lokalnih AI modela, bezbednost API klju�
   - Pokrenite EasySRT Studio sa promenljivom okruženja **`DO_NOT_TRACK=1`** ili **`EASYSRT_TELEMETRY_URL=off`** (prihvata i `""`, `none` ili `disabled`).
   - Oba prekidača trenutno blokiraju slanje izveštaja o padovima, metrika brzine, strukturnih brojača i parova za obuku, isključuju automatsku 24-časovnu proveru pri pokretanju i preusmeravaju ručnu proveru ažuriranja direktno na GitHub Releases (`github.com`) umesto na `easysrt-telemetry.ig-systems.rs`.
 - **Kako da isključim automatsku 24h proveru ažuriranja u aplikaciji?**
-  - Otvorite **Podešavanja → Opšte** i isključite opciju **Automatski proveravaj ažuriranja pri pokretanju (jednom u 24h)** (`autoCheckUpdates`). Ručna provera u prozoru za ažuriranja ostaje dostupna u svakom trenutku.
+  - Otvorite **Podešavanja → Privatnost** i isključite opciju **Automatski proveravaj ažuriranja pri pokretanju (jednom u 24h)** (`autoCheckUpdates`). Ručna provera iz **Podešavanja → Opšte → Ažuriranja** ili klikom na oznaku verzije u zaglavlju ostaje dostupna u svakom trenutku.
 - **Zašto je automatsko slanje izveštaja o padovima isključeno nakon nadogradnje sa `v0.4.0`?**
-  - Od verzije `v0.5.0`, svi nivoi telemetrije i izveštaji o padovima zahtevaju izričit pristanak (`privacyConsentVersion >= 1`). Otvorite **Podešavanja → Opšte**, pregledajte tačan primer JSON-a i uključite samo ono što želite da delite.
+  - Od verzije `v0.5.0`, svi nivoi telemetrije i izveštaji o padovima zahtevaju izričit pristanak (`privacyConsentVersion >= 1`). Otvorite **Podešavanja → Privatnost**, pregledajte tačan primer JSON-a i uključite samo ono što želite da delite.
 - **Šta ako je proksi za ažuriranja nedostupan na mojoj mreži?**
   - Pozadinski updater u Rust-u automatski prelazi sa `easysrt-telemetry.ig-systems.rs/v1/update/latest.json` na `https://github.com/Gruya13/EasySRT-Studio/releases/latest/download/latest.json` uz identičnu `minisign` proveru potpisa.

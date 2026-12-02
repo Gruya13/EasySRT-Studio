@@ -35,26 +35,31 @@ Switch modes anytime from the **Settings** panel (`Processing` / `Cloud API`):
 
 ---
 
-## 3. Importing Media, Smart Intake Probe & Segmentation Rules
+## 3. Media Bin, Multi-Clip Magnetic Timeline & 6-Tab Settings
 
 - **Supported Media Formats:** `.mp3`, `.wav`, `.m4a`, `.flac`, `.ogg`, `.aac`, `.opus`, `.mp4`, `.mkv`, `.webm`.
 - **Direct Subtitle Import:** Drag in existing `.srt` or `.vtt` files to translate, polish Serbian grammar, convert scripts, condense reading speed, or adjust timing on the timeline.
-- **Background Media Intake Probe:** As soon as you drop an audio or video file into the queue, EasySRT Studio quietly analyzes speaker count, spoken language, and topic context in the background (and pauses immediately the moment you click **Run** so it never slows down real jobs).
-- **Formatting & Segmentation Controls:**
-  - **Presets:** `Standard` (`2 × 42` chars for TV/Film/YouTube), `Reels / Shorts` (`1 × 20` punchy captions), or `Custom` (`1–4` balanced lines and custom character/CPS limits).
-  - **Speaker-Turn Split:** Automatically starts a new subtitle cue whenever the acoustic diarizer detects a change of speaker.
-  - **Clean Spoken Fillers & Comma Splitting:** Optionally strips hesitation fillers (*uh, um, ovaj, znači…*), keeps leading conjunctions attached to the clause that follows, and splits long sentences naturally at commas.
-  - **Source ASR Proofreading (`correctSourceAsr`):** Fixes obvious phonetic speech-to-text slips in the source column during translation without altering speaker wording (**enabled automatically when a Cloud API provider such as DeepSeek or Custom OpenAI is active**).
-  - **Glossary Hints & Pre-Translation Domain Mini-Glossary:** Add domain names, brands, or `Source => Target` pairs so both Whisper (prompted with detected topic context) and the translator respect exact terminology, complemented automatically by a pre-translation domain mini-glossary extracted right before batch 1.
+- **Media Bin Staging & `Sequence` vs. `Batch` Workflows:**
+  - Dropped media files enter the **Media Bin** (top-left panel) and run the preemptible background **Intake Probe** (estimating speaker count, language, topic, and suggested address register) **without auto-loading onto an empty timeline**.
+  - **`Sequence` Workflow (Multi-Clip Magnetic Timeline):** Multi-select files (`Click`, `Ctrl+Click`, `Shift+Click`) and drag them by their grip handle—or click **`+ Timeline`**—to place multi-part recordings (`01.mp3`, `02.mp3`, …) back-to-back on Track 1. Drag blocks on Track 1 to reorder magnetically (with zero-gap snapping by default and `Delete`/`×` to remove), then run **`Run Sequence`** so FFmpeg concatenates the clips into one seamless `16 kHz` stream and transcribes/translates across file cuts without losing sentence context.
+  - **`Batch` Workflow (Independent Files):** Switch the Media Bin header to **`Batch`** when processing unrelated recordings that should each produce their own independent project and subtitle file.
+- **Background Media Intake Probe:** Quietly analyzes speaker count, spoken language, topic context, and address register (`Vi` vs. `ti`) in the background and pauses immediately the moment you start a job.
+- **6-Tab Settings Panel (`Processing`, `Subtitles`, `Models`, `Export`, `General`, `Privacy`):**
+  - **`Processing`:** Clean 2-column layout for Source/Target languages, Serbian Script (`Latin` / `Ćirilica`), Translation Style (`Natural` / `Formal`), the 3-way **Address Form** (`Auto` | `Polite Vi` | `Informal ti` with an inline `Probe: Vi` / `Probe: ti` hint when `Auto` is active), a compact toggle grid (**LLM Polish**, **Split on speaker**, **Correct source ASR**, **Remove fillers**, and **Dialogue dashes (`- `)** which is **enabled by default** and toggleable anytime), plus a collapsible **Shared Glossary (Whisper + LLM)** drawer.
+  - **Shared Glossary, Saved Profiles & Filename Hints:** Enter or paste comma/newline-separated proper names, brands, or `Source => Target` pairs once so both Whisper's initial prompt (preventing phonetic name corruption) and the LLM translator follow the same terminology. Save reusable **Glossary Profiles** (select, save/update, or delete directly inside the Shared Glossary drawer) across recurring shows or clients. EasySRT Studio also automatically extracts proper nouns and uppercase acronyms from imported media filenames (`extract_filename_hints`) and passes them at lower priority behind your explicit glossary to both Whisper and the translator.
+  - **`Subtitles`:** `Standard` (`2 × 42`), `Reels / Shorts` (`1 × 20`), or `Custom` (`1–4` balanced lines), numeric character/line/CPS/duration limits, and `Fit CPS (N)`.
+  - **`Models` & `Export`:** Switch Offline vs. Cloud AI in **`Models`**, and choose `.SRT`/`.VTT`/`.TXT`, UTF-8 BOM, dual source `.srt`, and **`Unified Sequence` vs. `Split Per Clip`** export mode in **`Export`**.
+  - **`General` & `Privacy`:** UI language, default script, storage/checkpoints, saved sessions, update checks, and bug reporting live in **`General`**, while all GDPR/ZZPL opt-in telemetry toggles and the live JSON Payload Inspector live in the dedicated **`Privacy`** tab.
 
 ---
 
 ## 4. Cinema Dual-Pane Editor, Timeline & Keyboard Shortcuts
 
-The workspace combines a side-by-side **Source (`Original`)** and **Translation (`Prevod`)** editor with independent font-size controls, `600 ms` automatic checkpoint saving, and a 3-track streaming **Waveform Timeline**:
+The workspace combines a side-by-side **Source (`Original`)** and **Translation (`Prevod`)** editor (borderless dark-night cinema cards with zero stray scrollbars, independent font-size controls, and `600 ms` automatic checkpoint saving) with a 3-track streaming **Magnetic Waveform Timeline**:
 
+- **Magnetic Track 1 (`MP3 / Audio`) & Sample-Accurate Playback:** Drag clips from the Media Bin onto Track 1 to assemble multi-part recordings back-to-back, reorder them magnetically, or remove a clip (`Delete` / `×`). Playback transitions across clip seams seamlessly via Web Audio lookahead scheduling (short clips) or the local `127.0.0.1` HTTP/1.1 Range streaming server (long audio/video).
 - **Follow Playhead (`Prati plejhed`) & Gap-Hold Selection:** Enabled by default in the timeline toolbar, **Follow Playhead** keeps the viewport auto-scrolling when zoomed in (`100%–2000%`) and holds the nearest subtitle selected across inter-cue breathing pauses so editor boxes never flicker to *"No cue selected"*.
-- **Exclusive `Space` Transport:** Pressing `Space` / `Shift+Space` outside text inputs always controls timeline playback (even if a toolbar button was focused), while yielding cleanly whenever a modal dialog is open.
+- **Exclusive `Space` Transport:** Pressing `Space` / `Shift+Space` outside text inputs always controls timeline playback (even if a toolbar button was focused or via virtual/on-screen keyboards), while yielding cleanly whenever a modal dialog is open.
 
 | Shortcut / Action | Effect |
 | :--- | :--- |
@@ -75,11 +80,12 @@ The workspace combines a side-by-side **Source (`Original`)** and **Translation 
 
 ## 5. Serbian Studio Features & Exporting
 
-- **Decoupled Style & Address Register (`Auto` / `Polite Vi` / `Informal ti`):** Choose `Natural` vs. `Formal` linguistic tone independently from polite `Vi` vs. informal `ti` addressing (default `Auto` selects `Vi` for press/TV interviews and `ti` for casual peer podcasts), plus anti-calque rules and Serbian conjunction-comma cleanup (`I,`, `Tako da,`).
+- **Project-Locked Address Register (`Auto` / `Polite Vi` / `Informal ti`):** Choose `Natural` vs. `Formal` linguistic tone independently from polite `Vi` vs. informal `ti` addressing. When `Auto` is selected, the Intake Probe badge (`Probe: Vi` / `Probe: ti`) locks the chosen register across every translation batch so long interviews or podcasts never drift between `Vi` and `ti`.
+- **Micro-Cue Merging, Bound-Prefix Guard & Anti-Calque Polishing:** Automatically coalesces short same-speaker micro-fragments, keeps bound prefixes attached to stems, removes consecutive ASR echoes, fixes cross-cue sentence capitalization, and enforces natural Serbian verb transitivity, foreign vocatives, and punctuation (`I,`, `Tako da,`).
 - **Instant `Natural` ↔ `Formal` Style Switch (`0 ms`):** Compare or switch between living spoken Serbian (`Natural`) and broadcast/official phrasing (`Formal`). Cached dual-style variants swap instantaneously while keeping independent manual edits per style.
 - **Ekavian Standard & Deterministic `Latin ↔ Cyrillic`:** Built-in linguistic normalization enforces clean Ekavian forms and converts between Latin and Cyrillic with proper digraph casing (`Ljubav` ↔ `Љубав`, `LJUBAV` ↔ `ЉУБАВ`), prefix-boundary exceptions (`injekcija` → `инјекција`, `konjugacija` → `конјугација`, `Tanjug` → `Танјуг`), and untouched HTML/ASS tags and URLs.
 - **1-Click Auto-Fit CPS:** Tightens only cues flagged for excessive reading speed (`high_cps` / `line_too_long`) while leaving compliant subtitles untouched.
-- **Multi-Format Export:** Export **`.SRT`**, **`.VTT`**, or plain **`.TXT`** transcripts, with optional **UTF-8 BOM** (for legacy Windows NLE editors) and optional dual export (translated `.srt` + source `.srt` in one pass). If you opted into anonymized edit-pair sharing, the Export modal shows how many modified cues will be shared (`[NAME]`/`[NUM]`-masked) along with a 1-click **"Skip for this export"** pill.
+- **Multi-Format & Multi-Clip Export (`Unified Sequence` vs. `Split Per Clip`):** Export **`.SRT`**, **`.VTT`**, or plain **`.TXT`** transcripts with optional **UTF-8 BOM** and optional dual source + translated `.srt`. When a timeline sequence contains multiple clips, choose **Unified Sequence** (one continuous file starting at `00:00:00,000`) or **Split Per Clip** (automatic per-clip partitioning reset to `00:00:00,000` and renumbered `1..N`). If you opted into anonymized edit-pair sharing, the Export modal shows how many modified cues will be shared (`[NAME]`/`[NUM]`-masked) along with a 1-click **"Skip for this export"** pill.
 
 ---
 
@@ -87,7 +93,7 @@ The workspace combines a side-by-side **Source (`Original`)** and **Translation 
 
 EasySRT Studio keeps audio, video, full transcripts, and API keys strictly on your device (see [`PRIVACY.md`](../../../PRIVACY.md) for complete schemas and retention limits):
 
-- **Setup Wizard & `v0.4.0` Upgrade Consent:** All three optional telemetry toggles (**Crash Reports**, **Anonymous Usage & Quality Metrics**, and **Anonymized Translation Edit Pairs**) start **off by default**. Users upgrading from `v0.4.0` must explicitly confirm their preferences in **Settings → General** before any crash reports are sent.
-- **Settings (`General`) & Live JSON Payload Inspector:** Adjust the three telemetry toggles or the **24-hour automatic update check** toggle anytime in **Settings → General**. Click **"View Exact JSON Sample"** to inspect the exact sanitized JSON format sent for each tier (and verify whether `DO_NOT_TRACK=1` or `EASYSRT_TELEMETRY_URL=off` is active).
+- **Setup Wizard & `v0.4.0` Upgrade Consent:** All three optional telemetry toggles (**Crash Reports**, **Anonymous Usage & Quality Metrics**, and **Anonymized Translation Edit Pairs**) start **off by default**. Users upgrading from `v0.4.0` must explicitly confirm their preferences in **Settings → Privacy** before any crash reports are sent.
+- **Settings (`Privacy`) & Live JSON Payload Inspector:** Adjust the three telemetry toggles or the **24-hour automatic update check** toggle anytime in **Settings → Privacy**. Click **"View Exact JSON Sample"** to inspect the exact sanitized JSON format sent for each tier (and verify whether `DO_NOT_TRACK=1` or `EASYSRT_TELEMETRY_URL=off` is active).
 - **Per-Export Skip Pill:** Even if you opt into Level 3 anonymized edit-pair donation, you can click **"Skip for this export"** inside the **Export Modal** whenever working on NDA or confidential client files.
 - **24h Signed Auto-Updater:** Checks once every 24 hours from the Rust backend (`easysrt-telemetry.ig-systems.rs/v1/update/latest.json` with automatic GitHub Releases fallback) using `minisign` signature verification and zero IP storage.

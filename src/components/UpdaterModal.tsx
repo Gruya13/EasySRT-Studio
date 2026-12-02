@@ -1,5 +1,5 @@
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { relaunch } from "@tauri-apps/plugin-process";
-import { check, type Update } from "@tauri-apps/plugin-updater";
 import {
   CheckCircle2,
   Download,
@@ -17,6 +17,11 @@ import {
   formatBytes,
   isTauriRuntime,
 } from "../lib/subtitleUtils";
+import {
+  APP_UPDATE_PROGRESS_EVENT,
+  installAppUpdate,
+  type AppUpdateProgressEvent,
+} from "../lib/tauri";
 import { toSafeExternalHttpsUrl } from "../lib/urlSafety";
 import { useAppStore } from "../stores/appStore";
 import type { UpdateCheckResult } from "../types/models";
@@ -35,7 +40,6 @@ export function UpdaterModal() {
 
   const [checking, setChecking] = useState(false);
   const [checkedOnce, setCheckedOnce] = useState(false);
-  const [updateObj, setUpdateObj] = useState<Update | null>(null);
   const [ipcResult, setIpcResult] = useState<UpdateCheckResult | null>(null);
   const [downloading, setDownloading] = useState(false);
   const [downloadedBytes, setDownloadedBytes] = useState(0);
@@ -48,60 +52,8 @@ export function UpdaterModal() {
     setErrorMessage(null);
 
     try {
-      const ipcPromise = checkAppUpdate(true)
-        .then(
-          (
-            result,
-          ): {
-            result: UpdateCheckResult | null;
-            error: string | null;
-          } => ({
-            result,
-            error: null,
-          }),
-        )
-        .catch(
-          (
-            err,
-          ): {
-            result: UpdateCheckResult | null;
-            error: string | null;
-          } => ({
-            result: null,
-            error: err instanceof Error ? err.message : String(err),
-          }),
-        );
-
-      const tauriPromise = isTauriRuntime()
-        ? check()
-            .then(
-              (update): { update: Update | null; error: string | null } => ({
-                update,
-                error: null,
-              }),
-            )
-            .catch(
-              (err): { update: Update | null; error: string | null } => ({
-                update: null,
-                error: err instanceof Error ? err.message : String(err),
-              }),
-            )
-        : Promise.resolve<{ update: Update | null; error: string | null }>({
-            update: null,
-            error: null,
-          });
-
-      const [ipcCheck, tauriResult] = await Promise.all([
-        ipcPromise,
-        tauriPromise,
-      ]);
-      const latestIpc = ipcCheck.result;
-      const tauriUpdate = tauriResult.update;
-      const tauriCheckErr = tauriResult.error;
-      const ipcErr = ipcCheck.error;
-
+      const latestIpc = await checkAppUpdate(true);
       setIpcResult(latestIpc);
-      setUpdateObj(tauriUpdate);
       setCheckedOnce(true);
 
       const ipcVersion = latestIpc?.latestVersion?.replace(/^v/i, "") ?? null;
@@ -111,24 +63,16 @@ export function UpdaterModal() {
           compareSemver(ipcVersion, appVersion) > 0,
       );
 
-      if (tauriUpdate) {
-        setAvailableUpdateVersion(tauriUpdate.version.replace(/^v/i, ""));
-      } else if (ipcHasUpdate && ipcVersion) {
+      if (ipcHasUpdate && ipcVersion) {
         setAvailableUpdateVersion(ipcVersion);
       } else {
         setAvailableUpdateVersion(null);
-        if (tauriCheckErr && ipcErr) {
-          setErrorMessage(tauriCheckErr);
-        } else if (
-          tauriCheckErr &&
-          !tauriCheckErr.toLowerCase().includes("up to date") &&
-          !tauriCheckErr.toLowerCase().includes("valid release json")
-        ) {
-          setErrorMessage(tauriCheckErr);
-        } else if (ipcErr && !isTauriRuntime()) {
-          setErrorMessage(ipcErr);
-        }
       }
+    } catch (err) {
+      setIpcResult(null);
+      setCheckedOnce(true);
+      setAvailableUpdateVersion(null);
+      setErrorMessage(err instanceof Error ? err.message : String(err));
     } finally {
       setChecking(false);
     }
@@ -148,40 +92,64 @@ export function UpdaterModal() {
   const t = getDictionary(lang);
 
   const ipcLatestVersion = ipcResult?.latestVersion?.replace(/^v/i, "") ?? null;
-  const ipcHasNewer = Boolean(
-    !updateObj &&
-      ipcResult?.updateAvailable &&
+  const hasAvailableUpdate = Boolean(
+    ipcResult?.updateAvailable &&
       ipcLatestVersion &&
       compareSemver(ipcLatestVersion, appVersion) > 0,
   );
   const isUpToDate = Boolean(
-    !updateObj && !ipcHasNewer && checkedOnce && !errorMessage,
+    !hasAvailableUpdate && checkedOnce && !errorMessage,
   );
 
   const handleDownloadAndInstall = async () => {
-    if (!updateObj) {
+    if (!hasAvailableUpdate) {
       return;
     }
     setDownloading(true);
     setErrorMessage(null);
+    setDownloadedBytes(0);
+    setTotalBytes(0);
     let accumulated = 0;
+    let unlisten: UnlistenFn | null = null;
     try {
-      await updateObj.downloadAndInstall((event) => {
-        if (event.event === "Started") {
-          setTotalBytes(event.data.contentLength ?? 0);
-          accumulated = 0;
-          setDownloadedBytes(0);
-        } else if (event.event === "Progress") {
-          accumulated += event.data.chunkLength;
-          setDownloadedBytes(accumulated);
-        } else if (event.event === "Finished") {
-          setReadyToRestart(true);
+      if (isTauriRuntime()) {
+        unlisten = await listen<AppUpdateProgressEvent>(
+          APP_UPDATE_PROGRESS_EVENT,
+          (ev) => {
+            const payload = ev.payload;
+            if (payload.event === "started") {
+              setTotalBytes(payload.contentLength ?? 0);
+              accumulated = 0;
+              setDownloadedBytes(0);
+            } else if (payload.event === "progress") {
+              if (typeof payload.downloadedBytes === "number") {
+                accumulated = payload.downloadedBytes;
+              } else if (typeof payload.chunkLength === "number") {
+                accumulated += payload.chunkLength;
+              }
+              if (typeof payload.contentLength === "number") {
+                setTotalBytes(payload.contentLength);
+              }
+              setDownloadedBytes(accumulated);
+            } else if (payload.event === "finished") {
+              setReadyToRestart(true);
+            }
+          },
+        );
+      }
+      const installed = await installAppUpdate();
+      if (installed) {
+        setReadyToRestart(true);
+        if (isTauriRuntime()) {
+          await relaunch();
         }
-      });
-      setReadyToRestart(true);
+      }
     } catch (err) {
       setErrorMessage(err instanceof Error ? err.message : String(err));
     } finally {
+      if (unlisten) {
+        unlisten();
+      }
       setDownloading(false);
     }
   };
@@ -196,9 +164,8 @@ export function UpdaterModal() {
     totalBytes > 0
       ? Math.min(100, Math.round((downloadedBytes / totalBytes) * 100))
       : 0;
-  const displayLatestVersion =
-    updateObj?.version.replace(/^v/i, "") ?? ipcLatestVersion;
-  const releaseNotes = updateObj?.body || ipcResult?.releaseNotes || "";
+  const displayLatestVersion = ipcLatestVersion;
+  const releaseNotes = ipcResult?.releaseNotes || "";
   const safeTagReleaseUrl = displayLatestVersion
     ? toSafeExternalHttpsUrl(
         `${GITHUB_RELEASES_URL}/tag/v${encodeURIComponent(displayLatestVersion)}`,
@@ -213,41 +180,44 @@ export function UpdaterModal() {
       : t.updater.noReleaseYet;
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm">
-      <div className="w-full max-w-md overflow-hidden rounded-2xl border border-slate-800 bg-slate-950 shadow-2xl">
+    <div className="studio-modal-backdrop">
+      <div
+        role="dialog"
+        aria-modal="true"
+        className="studio-modal glow-emerald w-full max-w-md"
+      >
         {/* Header */}
-        <div className="flex items-start justify-between gap-3 border-b border-slate-800 bg-slate-900/60 px-5 py-4">
+        <div className="studio-modal-head">
           <div className="flex items-center gap-3">
-            <div className="flex h-9 w-9 items-center justify-center rounded-xl border border-emerald-500/30 bg-emerald-500/15 text-emerald-300">
+            <div className="studio-modal-icon emerald">
               <RefreshCw className="h-5 w-5" />
             </div>
             <div>
-              <h3 className="text-base font-bold text-slate-100">
-                {t.updater.title}
-              </h3>
-              <p className="text-xs text-slate-400">{t.updater.subtitle}</p>
+              <h3 className="studio-modal-title">{t.updater.title}</h3>
+              <p className="studio-modal-subtitle">{t.updater.subtitle}</p>
             </div>
           </div>
 
           <button
             type="button"
             onClick={() => setUpdaterOpen(false)}
-            className="rounded-lg p-1 text-slate-400 transition hover:bg-slate-800 hover:text-slate-200"
+            className="studio-modal-close"
+            aria-label={t.updater.close}
           >
             <X className="h-5 w-5" />
           </button>
         </div>
 
         {/* Body */}
-        <div className="space-y-3.5 p-5 text-xs">
-          <div className="flex items-center justify-between rounded-xl border border-slate-800 bg-slate-900/70 px-3.5 py-2.5">
+        <div className="studio-modal-body space-y-3.5 text-xs">
+          <div className="studio-modal-card flex items-center justify-between px-3.5 py-2.5">
             <span className="text-slate-400">{t.updater.currentVersion}</span>
             <span className="font-mono font-bold text-emerald-300">
               v{appVersion}
             </span>
           </div>
 
-          <div className="flex items-center justify-between rounded-xl border border-slate-800 bg-slate-900/40 px-3.5 py-2.5">
+          <div className="studio-modal-card flex items-center justify-between px-3.5 py-2.5">
             <span className="text-slate-400">{t.updater.latestRelease}</span>
             {safeLatestReleaseUrl ? (
               <a
@@ -267,20 +237,20 @@ export function UpdaterModal() {
           </div>
 
           {isUpToDate && (
-            <div className="flex items-center gap-2 rounded-xl border border-emerald-500/30 bg-emerald-950/20 p-3 text-emerald-300">
+            <div className="studio-modal-alert emerald flex items-center gap-2 p-3">
               <CheckCircle2 className="h-4 w-4 shrink-0" />
               <span className="font-medium">{t.updater.upToDate}</span>
             </div>
           )}
 
           {errorMessage && (
-            <div className="rounded-xl border border-amber-500/30 bg-amber-950/20 p-3 font-mono text-[11px] text-amber-200">
+            <div className="studio-modal-alert amber p-3 font-mono text-[11px]">
               {errorMessage}
             </div>
           )}
 
-          {(updateObj || ipcHasNewer) && (
-            <div className="space-y-3 rounded-xl border border-cyan-500/30 bg-cyan-950/20 p-3.5">
+          {hasAvailableUpdate && (
+            <div className="studio-modal-alert cyan space-y-3 p-3.5">
               <div className="flex items-center justify-between">
                 <span className="inline-flex items-center gap-1.5 font-bold text-cyan-300">
                   <Sparkles className="h-4 w-4" />
@@ -295,13 +265,13 @@ export function UpdaterModal() {
                   <div className="text-[11px] font-semibold text-slate-400">
                     {t.updater.releaseNotes}:
                   </div>
-                  <div className="max-h-32 overflow-y-auto whitespace-pre-wrap rounded-lg border border-slate-800 bg-slate-950 p-2.5 text-[11px] text-slate-300">
+                  <div className="studio-modal-card max-h-32 overflow-y-auto whitespace-pre-wrap p-2.5 text-[11px] text-slate-300">
                     {releaseNotes}
                   </div>
                 </div>
               )}
 
-              {updateObj ? (
+              {isTauriRuntime() ? (
                 <>
                   {downloading && (
                     <div className="space-y-1">
@@ -325,7 +295,7 @@ export function UpdaterModal() {
                     <button
                       type="button"
                       onClick={() => void handleRelaunch()}
-                      className="flex w-full items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-emerald-500 to-cyan-500 py-2.5 text-xs font-bold text-slate-950 shadow"
+                      className="studio-modal-btn-primary w-full justify-center py-2.5"
                     >
                       <RotateCcw className="h-4 w-4" />
                       <span>{t.updater.relaunchNow}</span>
@@ -335,7 +305,7 @@ export function UpdaterModal() {
                       type="button"
                       disabled={downloading}
                       onClick={() => void handleDownloadAndInstall()}
-                      className="flex w-full items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-emerald-500 to-cyan-500 py-2.5 text-xs font-bold text-slate-950 shadow disabled:opacity-50"
+                      className="studio-modal-btn-primary w-full justify-center py-2.5"
                     >
                       {downloading ? (
                         <Loader2 className="h-4 w-4 animate-spin" />
@@ -352,7 +322,7 @@ export function UpdaterModal() {
                     href={safeLatestReleaseUrl}
                     target="_blank"
                     rel="noopener noreferrer"
-                    className="flex w-full items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-emerald-500 to-cyan-500 py-2.5 text-xs font-bold text-slate-950 shadow"
+                    className="studio-modal-btn-primary w-full justify-center py-2.5"
                   >
                     <ExternalLink className="h-4 w-4" />
                     <span>{t.updater.openOnGitHub}</span>
@@ -364,11 +334,11 @@ export function UpdaterModal() {
         </div>
 
         {/* Footer */}
-        <div className="flex items-center justify-between border-t border-slate-800 bg-slate-900/70 px-5 py-3.5">
+        <div className="studio-modal-foot justify-between">
           <button
             type="button"
             onClick={() => setUpdaterOpen(false)}
-            className="rounded-xl border border-slate-700 bg-slate-800 px-3.5 py-2 text-xs font-semibold text-slate-200 hover:bg-slate-700"
+            className="studio-modal-btn-ghost"
           >
             {t.updater.close}
           </button>
@@ -377,7 +347,7 @@ export function UpdaterModal() {
             type="button"
             disabled={checking || downloading}
             onClick={() => void handleCheckUpdates()}
-            className="inline-flex items-center gap-2 rounded-xl border border-cyan-500/40 bg-cyan-500/15 px-4 py-2 text-xs font-semibold text-cyan-200 hover:bg-cyan-500/25 disabled:opacity-50"
+            className="studio-modal-btn-info"
           >
             {checking ? (
               <>

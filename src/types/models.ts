@@ -97,6 +97,7 @@ export interface SegmentRules {
   maxDurationMs: number;
   maxCps: number;
   splitOnSpeakerChange?: boolean;
+  dialogueDashes?: boolean;
 }
 
 export type SerbianScript = "latin" | "cyrillic";
@@ -129,15 +130,24 @@ export interface TranslationConfig {
 
 export type ExportFormat = "srt" | "vtt" | "txt";
 
+export type MultiClipExportMode = "unified" | "splitPerClip";
+
 export interface ExportOptions {
   outputDir: string | null;
   saveBesideAudio: boolean;
   includeSourceSrt: boolean;
   formats: ExportFormat[];
   utf8Bom: boolean;
+  multiClipMode?: MultiClipExportMode;
 }
 
 export const CURRENT_PRIVACY_CONSENT_VERSION = 1;
+
+export interface GlossaryProfile {
+  id: string;
+  name: string;
+  terms: Record<string, string>;
+}
 
 export interface AppConfig {
   uiLanguage: string;
@@ -164,6 +174,8 @@ export interface AppConfig {
   autoCheckpoints?: boolean;
   followPlayhead?: boolean;
   allowLocalEncryptedVault?: boolean;
+  glossaryProfiles?: GlossaryProfile[];
+  activeGlossaryProfileId?: string | null;
 }
 
 export interface UpdateCheckResult {
@@ -228,6 +240,15 @@ export type JobPhase =
   | "cancelled"
   | "failed";
 
+export interface TimelineAudioClip {
+  clipId: string;
+  audioPath: string;
+  audioFileName: string;
+  timelineStartMs: number;
+  durationMs: number;
+  gapBeforeMs: number;
+}
+
 export interface SubtitleProject {
   jobId: string;
   audioPath: string;
@@ -241,6 +262,7 @@ export interface SubtitleProject {
   completedTranslationBatches: number;
   completedTranslationStyle?: TranslationStyle | null;
   topicContext?: string | null;
+  timelineClips?: TimelineAudioClip[];
   errorMessage: string | null;
   updatedAt: string;
 }
@@ -266,6 +288,13 @@ export interface WaveformPreviewData {
   canonicalPath: string;
   durationMs: number;
   peaks: number[];
+}
+
+export interface PlaybackMediaSource {
+  streamUrl: string;
+  mimeType: string;
+  byteLength: number;
+  canUseWebAudio: boolean;
 }
 
 export type MediaProbeStage =

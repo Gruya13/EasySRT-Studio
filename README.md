@@ -8,11 +8,11 @@
 
 *Turn any audio or video into clean, broadcast-ready subtitles in a dual-pane cinema workspace — with 1-click setup, 100% offline AI privacy, or up to **28x real-time** hybrid speed.*
 
-[![Release v0.5.0](https://img.shields.io/badge/release-v0.5.0-38bdf8?style=for-the-badge&logo=github)](https://github.com/Gruya13/EasySRT-Studio/releases/latest)
+[![Release v0.5.1](https://img.shields.io/badge/release-v0.5.1-38bdf8?style=for-the-badge&logo=github)](https://github.com/Gruya13/EasySRT-Studio/releases/latest)
 [![License: Apache 2.0](https://img.shields.io/badge/license-Apache%202.0-10b981?style=for-the-badge)](LICENSE)
 [![Platforms](https://img.shields.io/badge/platform-Windows%2010%2F11%20%7C%20Linux-6366f1?style=for-the-badge)](https://github.com/Gruya13/EasySRT-Studio/releases/latest)
 
-### [Download EasySRT Studio v0.5.0](https://github.com/Gruya13/EasySRT-Studio/releases/latest)
+### [Download EasySRT Studio v0.5.1](https://github.com/Gruya13/EasySRT-Studio/releases/latest)
 
 [User Guide](docs/user/en/guide.md) · [Troubleshooting & FAQ](docs/user/en/troubleshooting.md) · [Privacy Policy](PRIVACY.md) · [Changelog](CHANGELOG.md)
 
@@ -23,10 +23,11 @@
 ## Why Creators Choose EasySRT Studio
 
 - **Zero Setup Hassle**: The Windows installer sets up FFmpeg, GPU acceleration, and speech recognition automatically in one step — launch the app, choose a free offline translator or plug in a Cloud API key, and start captioning.
-- **Cinema Dual-Pane Editor & 2000% Streaming Timeline**: Edit Source & Translation side-by-side with independent font sizing and automatic checkpoint saving, scrub instant streaming audio/video waveforms, drag cue edges, and zoom smoothly up to **2000%**.
-- **Studio-Grade Serbian (`Natural` & `Formal` in 0 ms)**: Switch instantly between natural spoken and formal Ekavian styles without re-translating, clean spoken fillers automatically, tighten reading speed with 1-click **Auto-Fit CPS**, and toggle **Latin ↔ Cyrillic** deterministically.
-- **Smart Speaker Splits & Linguistic Wrapping**: Pure-Rust acoustic speaker-turn detection starts fresh cues when speakers change, while linguistic rules split cleanly on commas and wrap **1–4 balanced lines** for TV/Film or Shorts/Reels.
-- **Smart Intake Probe & Accent-Resilient Auto-Detect**: Background media probing estimates speaker count and topic context on drop, while `Auto (EN / SR)` prevents non-native accents from drifting into unrelated languages (with manual selection for DE, ES, FR, IT, RU, EL, and more).
+- **Media Bin & Multi-Clip Magnetic Timeline**: Stage files in the Media Bin without cluttering the workspace, drag multi-part recordings (`01.mp3`, `02.mp3`, …) into one seamless magnetic sequence with zero-gap cross-boundary transcription/translation, or run independent **Batch** jobs and export either a **Unified Sequence** or **Split Per Clip** subtitles.
+- **Refreshed Studio UI & 2000% Streaming Timeline**: Edit Source & Translation side-by-side in an artifact-free borderless dark-night workspace with **6-tab Settings** (including a dedicated **Privacy** tab), unified borderless modals, automatic `600 ms` checkpoint saving, loopback HTTP/1.1 Range waveform playback, and smooth cursor-anchored zoom up to **2000%**.
+- **Studio-Grade Serbian (`Natural` & `Formal` in 0 ms, Project-Locked `Vi`/`ti`)**: Switch instantly between natural spoken and formal Ekavian styles without re-translating, lock `Auto` / `Polite Vi` / `Informal ti` address consistently across every batch, coalesce short micro-cues, enable optional **Dialogue dashes (`- `)**, share a single **Whisper + LLM Glossary**, tighten reading speed with 1-click **Auto-Fit CPS**, and toggle **Latin ↔ Cyrillic** deterministically.
+- **Smart Speaker Splits & Linguistic Wrapping**: Pure-Rust acoustic speaker-turn detection starts fresh cues when speakers change, while linguistic rules guard bound prefixes, strip consecutive ASR echoes, split cleanly on commas, and wrap **1–4 balanced lines** for TV/Film or Shorts/Reels.
+- **Smart Intake Probe & Accent-Resilient Auto-Detect**: Background media probing estimates speaker count, topic context, and address register on drop, while `Auto (EN / SR)` prevents non-native accents from drifting into unrelated languages (with manual selection for DE, ES, FR, IT, RU, EL, and more).
 
 ---
 

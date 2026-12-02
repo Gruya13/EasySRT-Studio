@@ -1,4 +1,8 @@
-import type { SubtitleCue, SubtitleProject } from "../types/models.ts";
+import type {
+  SubtitleCue,
+  SubtitleProject,
+  TimelineAudioClip,
+} from "../types/models.ts";
 
 export interface ModalFlagsSnapshot {
   isSettingsOpen: boolean;
@@ -82,13 +86,14 @@ export function isTextEntryElement(target: unknown): boolean {
  */
 export function shouldCaptureTimelineSpace(input: {
   code: string;
+  key?: string;
   ctrlKey: boolean;
   metaKey: boolean;
   altKey: boolean;
   target: unknown;
   modalState: ModalFlagsSnapshot;
 }): boolean {
-  if (input.code !== "Space") return false;
+  if (input.code !== "Space" && input.key !== " ") return false;
   if (input.ctrlKey || input.metaKey || input.altKey) return false;
   if (isAnyModalOpen(input.modalState)) return false;
   if (isTextEntryElement(input.target)) return false;
@@ -100,19 +105,133 @@ export function findCueForTime(
   ms: number,
   allowNearestPreceding: boolean,
 ): SubtitleCue | null {
-  if (cueList.length === 0) return null;
-  const activeHalfOpen = cueList.find((c) => ms >= c.startMs && ms < c.endMs);
-  if (activeHalfOpen) return activeHalfOpen;
-  const exact = cueList.find((c) => ms >= c.startMs && ms <= c.endMs);
-  if (exact) return exact;
-  if (!allowNearestPreceding) return null;
-  let best: SubtitleCue | null = null;
-  for (const cue of cueList) {
-    if (cue.startMs <= ms && (!best || cue.startMs >= best.startMs)) {
-      best = cue;
+  const n = cueList.length;
+  if (n === 0) return null;
+
+  // Binary search for last index whose startMs <= ms in sorted cueList
+  let lo = 0;
+  let hi = n - 1;
+  let upperIdx = -1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    if (cueList[mid].startMs <= ms) {
+      upperIdx = mid;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
     }
   }
-  return best ?? cueList[0];
+
+  if (upperIdx < 0) {
+    return allowNearestPreceding ? cueList[0] : null;
+  }
+
+  // Scan backward across any overlapping cues whose startMs <= ms to preserve exact match priority
+  let halfOpenMatch: SubtitleCue | null = null;
+  let closedMatch: SubtitleCue | null = null;
+  const scanStart = Math.max(0, upperIdx - 12);
+  for (let i = upperIdx; i >= scanStart; i -= 1) {
+    const cue = cueList[i];
+    if (ms >= cue.startMs && ms < cue.endMs) {
+      halfOpenMatch = cue;
+    } else if (ms >= cue.startMs && ms <= cue.endMs) {
+      closedMatch = cue;
+    }
+  }
+
+  if (halfOpenMatch) return halfOpenMatch;
+  if (closedMatch) return closedMatch;
+  return allowNearestPreceding ? cueList[upperIdx] : null;
+}
+
+export const DENSE_TIMELINE_DOM_CLIP_LIMIT = 180;
+
+export function computeVisibleTimeWindow(input: {
+  scrollLeft: number;
+  viewportWidthPx: number;
+  contentWidthPx: number;
+  totalMs: number;
+  overscanRatio?: number;
+  quantizeRatio?: number;
+}): { startMs: number; endMs: number } {
+  const {
+    scrollLeft,
+    viewportWidthPx,
+    contentWidthPx,
+    totalMs,
+    overscanRatio = 0.5,
+    quantizeRatio = 0.25,
+  } = input;
+
+  if (totalMs <= 0 || contentWidthPx <= 0 || viewportWidthPx <= 0) {
+    return { startMs: 0, endMs: Math.max(0, totalMs) };
+  }
+
+  const quantizeStepPx = Math.max(1, Math.round(viewportWidthPx * quantizeRatio));
+  const quantizedLeftPx =
+    Math.floor(Math.max(0, scrollLeft) / quantizeStepPx) * quantizeStepPx;
+  const overscanPx = viewportWidthPx * overscanRatio;
+
+  const leftPx = Math.max(0, quantizedLeftPx - overscanPx);
+  const rightPx = Math.min(
+    contentWidthPx,
+    quantizedLeftPx + quantizeStepPx + viewportWidthPx + overscanPx,
+  );
+
+  const startMs = Math.max(0, Math.floor((leftPx / contentWidthPx) * totalMs));
+  const endMs = Math.min(
+    totalMs,
+    Math.max(startMs, Math.ceil((rightPx / contentWidthPx) * totalMs)),
+  );
+  return { startMs, endMs };
+}
+
+export function getVisibleCueRange(
+  cueList: SubtitleCue[],
+  windowStartMs: number,
+  windowEndMs: number,
+): { startIndex: number; endIndex: number } {
+  const n = cueList.length;
+  if (n === 0 || windowEndMs < windowStartMs) {
+    return { startIndex: 0, endIndex: 0 };
+  }
+
+  // Binary search for first index where cue.endMs >= windowStartMs (assuming monotonic cues)
+  let lo = 0;
+  let hi = n - 1;
+  let first = n;
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    if (cueList[mid].endMs >= windowStartMs) {
+      first = mid;
+      hi = mid - 1;
+    } else {
+      lo = mid + 1;
+    }
+  }
+
+  // Safety scan back in case an earlier cue overlaps windowStartMs cleanly
+  let stepsBack = 0;
+  while (first > 0 && stepsBack < 8 && cueList[first - 1].endMs >= windowStartMs) {
+    first -= 1;
+    stepsBack += 1;
+  }
+
+  // Binary search for first index where cue.startMs > windowEndMs
+  lo = first;
+  hi = n - 1;
+  let end = n;
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    if (cueList[mid].startMs > windowEndMs) {
+      end = mid;
+      hi = mid - 1;
+    } else {
+      lo = mid + 1;
+    }
+  }
+
+  return { startIndex: first, endIndex: Math.max(first, end) };
 }
 
 /**
@@ -239,7 +358,7 @@ function extractFileName(path: string): string {
 export function resolveTimelineMediaState(input: {
   activeProject: Pick<
     SubtitleProject,
-    "audioPath" | "audioFileName" | "cues"
+    "audioPath" | "audioFileName" | "cues" | "timelineClips"
   > | null;
   selectedQueueItem: {
     audioPath: string;
@@ -259,13 +378,16 @@ export function resolveTimelineMediaState(input: {
     };
   }
 
+  const firstClip = activeProject?.timelineClips?.[0];
   const rawPath = (
     activeProject?.audioPath?.trim() ||
+    firstClip?.audioPath?.trim() ||
     selectedQueueItem?.audioPath?.trim() ||
     ""
   ).trim();
   const rawName = (
     activeProject?.audioFileName?.trim() ||
+    firstClip?.audioFileName?.trim() ||
     selectedQueueItem?.audioFileName?.trim() ||
     ""
   ).trim();
@@ -450,4 +572,184 @@ export function inferAudioMimeType(
     default:
       return "audio/mpeg";
   }
+}
+
+export const MAX_WEBAUDIO_DECODE_DURATION_MS = 15 * 60 * 1000;
+export const MAX_WEBAUDIO_DECODE_BYTES = 24 * 1024 * 1024;
+
+/**
+ * Returns true only when eager full-file `AudioContext.decodeAudioData()` stays within
+ * safe memory and startup latency bounds; longer or larger files stream directly from
+ * their `blob:` URL via `<audio>` to avoid multi-gigabyte Float32 PCM spikes.
+ */
+export function shouldDecodeIntoWebAudio(input: {
+  durationMs: number;
+  byteLength: number;
+}): boolean {
+  if (
+    !Number.isFinite(input.byteLength) ||
+    input.byteLength <= 0 ||
+    input.byteLength > MAX_WEBAUDIO_DECODE_BYTES
+  ) {
+    return false;
+  }
+  if (
+    Number.isFinite(input.durationMs) &&
+    input.durationMs > MAX_WEBAUDIO_DECODE_DURATION_MS
+  ) {
+    return false;
+  }
+  return true;
+}
+
+// ---------------------------------------------------------------------------
+// Multi-Clip Magnetic Timeline Layout Helpers
+// ---------------------------------------------------------------------------
+
+export const MEDIA_BIN_DRAG_MIME = "application/x-easysrt-clips";
+
+export function serializeMediaBinDragPayload(jobIds: string[]): string {
+  return JSON.stringify(jobIds.filter((id) => typeof id === "string" && id.trim().length > 0));
+}
+
+export function parseMediaBinDragPayload(raw: string | null | undefined): string[] {
+  if (!raw || !raw.trim()) return [];
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter((item): item is string => typeof item === "string" && item.trim().length > 0);
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Recomputes `timelineStartMs` deterministically across a clip list (`prevEndMs + gapBeforeMs`)
+ * so magnetic sequences stay free of accidental floating-point or manual drag gaps.
+ */
+export function recomputeMagneticClips(
+  clips: TimelineAudioClip[],
+): TimelineAudioClip[] {
+  let cursorMs = 0;
+  return clips.map((clip) => {
+    const gapBeforeMs =
+      Number.isFinite(clip.gapBeforeMs) && clip.gapBeforeMs > 0
+        ? Math.round(clip.gapBeforeMs)
+        : 0;
+    const durationMs =
+      Number.isFinite(clip.durationMs) && clip.durationMs > 0
+        ? Math.round(clip.durationMs)
+        : 0;
+    const timelineStartMs = cursorMs + gapBeforeMs;
+    cursorMs = timelineStartMs + durationMs;
+    return {
+      ...clip,
+      gapBeforeMs,
+      durationMs,
+      timelineStartMs,
+    };
+  });
+}
+
+/**
+ * Resolves the effective clip sequence for a `SubtitleProject`, transparently wrapping
+ * legacy single-file audio projects (`timelineClips` absent/empty) as a 1-clip sequence.
+ */
+export function getEffectiveTimelineClips(
+  project:
+    | Pick<
+        SubtitleProject,
+        "jobId" | "audioPath" | "audioFileName" | "durationMs" | "timelineClips"
+      >
+    | null
+    | undefined,
+): TimelineAudioClip[] {
+  if (!project) return [];
+  if (project.timelineClips && project.timelineClips.length > 0) {
+    return recomputeMagneticClips(project.timelineClips);
+  }
+  const rawPath = project.audioPath?.trim() ?? "";
+  if (!rawPath || isSubtitleOnlyPath(rawPath)) {
+    return [];
+  }
+  return [
+    {
+      clipId: `clip-${project.jobId || "primary"}`,
+      audioPath: rawPath,
+      audioFileName: project.audioFileName?.trim() || extractFileName(rawPath),
+      timelineStartMs: 0,
+      durationMs:
+        Number.isFinite(project.durationMs) && project.durationMs > 0
+          ? Math.round(project.durationMs)
+          : 0,
+      gapBeforeMs: 0,
+    },
+  ];
+}
+
+export function getTimelineClipsTotalDurationMs(
+  clips: TimelineAudioClip[],
+): number {
+  let maxEnd = 0;
+  for (const clip of clips) {
+    const end = Math.max(0, clip.timelineStartMs) + Math.max(0, clip.durationMs);
+    if (end > maxEnd) maxEnd = end;
+  }
+  return maxEnd;
+}
+
+export interface ClipTimeMatch {
+  clip: TimelineAudioClip;
+  index: number;
+  localMs: number;
+}
+
+/**
+ * Locates the active `TimelineAudioClip`, its array index, and clip-local offset (`localMs`)
+ * for a sequence-global timestamp `ms`. Returns `null` when `ms` falls inside an explicit silence gap.
+ */
+export function findClipForTime(
+  clips: TimelineAudioClip[],
+  ms: number,
+): ClipTimeMatch | null {
+  if (clips.length === 0 || !Number.isFinite(ms)) return null;
+  const safeMs = Math.max(0, ms);
+  for (let i = 0; i < clips.length; i += 1) {
+    const clip = clips[i];
+    const start = Math.max(0, clip.timelineStartMs);
+    const dur = Math.max(0, clip.durationMs);
+    const end = start + dur;
+    const isLast = i === clips.length - 1;
+    if (safeMs >= start && (safeMs < end || (isLast && safeMs <= end))) {
+      return {
+        clip,
+        index: i,
+        localMs: Math.max(0, Math.min(dur, safeMs - start)),
+      };
+    }
+  }
+  return null;
+}
+
+/** Moves clip at `fromIdx` to `toIdx` and recomputes magnetic timeline offsets. */
+export function reorderMagneticClips(
+  clips: TimelineAudioClip[],
+  fromIdx: number,
+  toIdx: number,
+): TimelineAudioClip[] {
+  if (
+    clips.length <= 1 ||
+    fromIdx === toIdx ||
+    fromIdx < 0 ||
+    fromIdx >= clips.length ||
+    toIdx < 0 ||
+    toIdx >= clips.length
+  ) {
+    return recomputeMagneticClips(clips);
+  }
+  const next = [...clips];
+  const [moved] = next.splice(fromIdx, 1);
+  next.splice(toIdx, 0, moved);
+  return recomputeMagneticClips(next);
 }

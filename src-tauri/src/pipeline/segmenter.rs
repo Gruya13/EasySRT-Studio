@@ -1,6 +1,10 @@
 //! Word-to-cue subtitle segmentation, balanced line wrapping, and CPS/warning metrics.
 
-use crate::models::{SegmentPreset, SegmentRules, SubtitleCue, TimedWord};
+use crate::models::{
+    JobOptions, JobPhase, SegmentPreset, SegmentRules, SubtitleCue, SubtitleProject, TimedWord,
+};
+use anyhow::Result;
+use std::path::Path;
 
 /// Minimum breathing gap between consecutive subtitle cues (2 frames @ 25 fps).
 pub const MIN_INTER_CUE_GAP_MS: u64 = 80;
@@ -21,6 +25,15 @@ const CLAUSE_PUNCT_SPLIT_BONUS: isize = 24;
 const LEADING_CONJ_HESITATION_WINDOW_MS: u64 = 2_200;
 const LEADING_CONJ_TIGHTEN_GAP_MS: u64 = 600;
 const LEADING_CONJ_MAX_PRE_HOLD_MS: u64 = 350;
+const ECHO_DEDUPE_MAX_GAP_MS: u64 = 600;
+const MICRO_CUE_COALESCE_MAX_GAP_MS: u64 = 700;
+const UNFINISHED_CONTINUATION_COALESCE_MAX_GAP_MS: u64 = 900;
+const GENUINE_LONG_PAUSE_MS: u64 = 950;
+const MICRO_CUE_MAX_DURATION_MS: u64 = 900;
+const STANDALONE_REPLY_MIN_PAUSE_MS: u64 = 250;
+const DIALOGUE_DASH_MAX_GAP_MS: u64 = 1_500;
+const RAPID_DIALOGUE_PAIR_MAX_GAP_MS: u64 = 500;
+const RAPID_DIALOGUE_TURN_MAX_DURATION_MS: u64 = 2_500;
 
 /// Returns preset rules for `Standard` (2x42) or `Reels` (1x20), or preserves custom values.
 pub fn normalize_rules(rules: &SegmentRules) -> SegmentRules {
@@ -53,6 +66,7 @@ pub fn normalize_rules(rules: &SegmentRules) -> SegmentRules {
                 rules.max_cps
             },
             split_on_speaker_change: rules.split_on_speaker_change,
+            dialogue_dashes: rules.dialogue_dashes,
         },
         SegmentPreset::Reels => SegmentRules {
             preset: SegmentPreset::Reels,
@@ -82,6 +96,7 @@ pub fn normalize_rules(rules: &SegmentRules) -> SegmentRules {
                 rules.max_cps
             },
             split_on_speaker_change: rules.split_on_speaker_change,
+            dialogue_dashes: rules.dialogue_dashes,
         },
         SegmentPreset::Custom => SegmentRules {
             preset: SegmentPreset::Custom,
@@ -95,6 +110,7 @@ pub fn normalize_rules(rules: &SegmentRules) -> SegmentRules {
                 rules.max_cps
             },
             split_on_speaker_change: rules.split_on_speaker_change,
+            dialogue_dashes: rules.dialogue_dashes,
         },
     }
 }
@@ -209,6 +225,255 @@ pub fn strip_vocal_hesitations(words: &[TimedWord]) -> Vec<TimedWord> {
     out
 }
 
+fn normalize_stutter_token(raw: &str) -> String {
+    raw.trim()
+        .trim_matches(|c: char| !c.is_alphanumeric() && c != '\'' && c != '’')
+        .replace('’', "'")
+        .to_lowercase()
+}
+
+fn is_short_function_stutter_word(norm: &str) -> bool {
+    matches!(
+        norm,
+        // English short function words (articles, prepositions, pronouns, auxiliaries, contractions)
+        "the"
+            | "a"
+            | "an"
+            | "to"
+            | "of"
+            | "in"
+            | "on"
+            | "at"
+            | "by"
+            | "for"
+            | "with"
+            | "from"
+            | "and"
+            | "or"
+            | "but"
+            | "if"
+            | "that"
+            | "this"
+            | "it"
+            | "is"
+            | "are"
+            | "was"
+            | "were"
+            | "be"
+            | "i"
+            | "you"
+            | "we"
+            | "they"
+            | "he"
+            | "she"
+            | "my"
+            | "your"
+            | "our"
+            | "his"
+            | "her"
+            | "its"
+            | "their"
+            | "i've"
+            | "i'm"
+            | "it's"
+            | "we're"
+            | "you're"
+            | "they're"
+            | "he's"
+            | "she's"
+            | "that's"
+            // Serbian Latin short function words (intentionally excluding "da", "ne", "no", "yes")
+            | "u"
+            | "na"
+            | "za"
+            | "od"
+            | "do"
+            | "sa"
+            | "s"
+            | "iz"
+            | "o"
+            | "po"
+            | "pri"
+            | "ka"
+            | "k"
+            | "kroz"
+            | "ali"
+            | "ili"
+            | "je"
+            | "su"
+            | "sam"
+            | "smo"
+            | "ste"
+            | "ću"
+            | "će"
+            | "bi"
+            | "se"
+            | "si"
+            | "mi"
+            | "ti"
+            | "mu"
+            | "ga"
+            | "joj"
+            | "im"
+            | "ih"
+            | "nego"
+            | "pa"
+            | "te"
+            | "jer"
+            | "ako"
+            | "dok"
+            | "kad"
+            | "kada"
+            | "koji"
+            | "koja"
+            | "koje"
+            | "što"
+            | "šta"
+            // Serbian Cyrillic short function words (intentionally excluding "да", "не")
+            | "и"
+            | "а"
+            | "у"
+            | "на"
+            | "за"
+            | "од"
+            | "до"
+            | "са"
+            | "с"
+            | "из"
+            | "о"
+            | "по"
+            | "при"
+            | "ка"
+            | "к"
+            | "кроз"
+            | "али"
+            | "или"
+            | "је"
+            | "су"
+            | "сам"
+            | "смо"
+            | "сте"
+            | "ћу"
+            | "ће"
+            | "би"
+            | "се"
+            | "си"
+            | "ми"
+            | "ти"
+            | "му"
+            | "га"
+            | "јој"
+            | "им"
+            | "их"
+            | "него"
+            | "па"
+            | "те"
+            | "јер"
+            | "ако"
+            | "док"
+            | "кад"
+            | "када"
+            | "који"
+            | "која"
+            | "које"
+            | "што"
+            | "шта"
+    )
+}
+
+fn preserve_leading_capitalization(source: &str, target: &str) -> String {
+    let first_src_alpha = source.trim().chars().find(|c| c.is_alphabetic());
+    if !first_src_alpha.is_some_and(char::is_uppercase) {
+        return target.to_string();
+    }
+    let mut out = String::with_capacity(target.len());
+    let mut uppercased = false;
+    for ch in target.chars() {
+        if !uppercased && ch.is_alphabetic() {
+            if ch.is_lowercase() {
+                for up in ch.to_uppercase() {
+                    out.push(up);
+                }
+            } else {
+                out.push(ch);
+            }
+            uppercased = true;
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Collapses consecutive spoken ASR stutters (`3+` identical normalized words in a row like
+/// `"I've, I've, I've"` -> single word preserving the widest `start_ms..end_ms` span, and `2`
+/// consecutive identical short function words like `"the the"`, `"to to"`, `"nego nego"`, `"te te"`),
+/// while preserving intentional 2-word emphases (`"no, no"`, `"yes, yes"`, `"da, da"`, `"ne, ne"`)
+/// and never collapsing across `speaker_change` boundaries.
+pub fn collapse_spoken_stutters(words: &[TimedWord]) -> Vec<TimedWord> {
+    if words.len() < 2 {
+        return words.to_vec();
+    }
+
+    let mut out: Vec<TimedWord> = Vec::with_capacity(words.len());
+    let mut i = 0usize;
+
+    while i < words.len() {
+        let norm = normalize_stutter_token(&words[i].text);
+        if norm.is_empty() || !norm.chars().any(|c| c.is_alphabetic()) {
+            out.push(words[i].clone());
+            i += 1;
+            continue;
+        }
+
+        let mut j = i + 1;
+        while j < words.len() {
+            if words[j].speaker_change {
+                break;
+            }
+            let gap = words[j].start_ms.saturating_sub(words[j - 1].end_ms);
+            if ends_with_sentence_punct(&words[j - 1].text) && gap >= GENUINE_LONG_PAUSE_MS {
+                break;
+            }
+            if normalize_stutter_token(&words[j].text) != norm {
+                break;
+            }
+            j += 1;
+        }
+
+        let run_len = j - i;
+        let should_collapse =
+            run_len >= 3 || (run_len == 2 && is_short_function_stutter_word(&norm));
+
+        if should_collapse {
+            let mut merged = words[j - 1].clone();
+            merged.start_ms = words[i..j]
+                .iter()
+                .map(|w| w.start_ms)
+                .min()
+                .unwrap_or(merged.start_ms);
+            merged.end_ms = words[i..j]
+                .iter()
+                .map(|w| w.end_ms)
+                .max()
+                .unwrap_or(merged.end_ms);
+            merged.probability = words[i..j]
+                .iter()
+                .map(|w| w.probability)
+                .fold(0.0_f64, f64::max);
+            merged.speaker_change = words[i].speaker_change;
+            merged.text = preserve_leading_capitalization(&words[i].text, &words[j - 1].text);
+            out.push(merged);
+            i = j;
+        } else {
+            out.push(words[i].clone());
+            i += 1;
+        }
+    }
+
+    out
+}
+
 fn is_dangling_function_word(word: &str) -> bool {
     let clean = word
         .trim_matches(|c: char| !c.is_alphanumeric())
@@ -218,6 +483,12 @@ fn is_dangling_function_word(word: &str) -> bool {
         "the"
             | "a"
             | "an"
+            | "most"
+            | "more"
+            | "less"
+            | "least"
+            | "very"
+            | "too"
             | "to"
             | "of"
             | "in"
@@ -433,6 +704,40 @@ fn is_dangling_function_word(word: &str) -> bool {
             | "ova"
             | "ovo"
     )
+}
+
+/// Returns `true` when Whisper emitted a separated bound prefix token (`naj`, `ne`, `pre`,
+/// `pod`, `nad`, `anti`, `ultra` or Cyrillic equivalents) without terminal punctuation so
+/// cue splitting and line wrapping never separate it from the following stem.
+pub fn is_bound_prefix_token(word: &str) -> bool {
+    let trimmed = word.trim();
+    if trimmed.is_empty() || ends_with_sentence_punct(trimmed) || ends_with_clause_punct(trimmed) {
+        return false;
+    }
+    let clean = trimmed
+        .trim_matches(|c: char| !c.is_alphanumeric())
+        .to_lowercase();
+    matches!(
+        clean.as_str(),
+        "naj"
+            | "ne"
+            | "pre"
+            | "pod"
+            | "nad"
+            | "anti"
+            | "ultra"
+            | "нај"
+            | "не"
+            | "пре"
+            | "под"
+            | "над"
+            | "анти"
+            | "ултра"
+    )
+}
+
+fn is_dangling_or_bound_prefix(word: &str) -> bool {
+    is_dangling_function_word(word) || is_bound_prefix_token(word)
 }
 
 fn slice_char_len(words: &[TimedWord]) -> usize {
@@ -654,6 +959,50 @@ fn distance_to_next_sentence_end(words: &[TimedWord], from_idx: usize, cap: usiz
     len
 }
 
+/// Scans from `current_idx + 1` to the first word with `ends_with_sentence_punct`
+/// (stopping if an internal gap reaches `GENUINE_LONG_PAUSE_MS` >= 950 ms, or turn ends)
+/// and returns `true` when the full sentence from `start_idx` through that sentence end
+/// fits within `max_total_chars` and `max_duration_ms`.
+fn remaining_sentence_fits_in_cue(
+    turn_words: &[TimedWord],
+    current_idx: usize,
+    current_char_len: usize,
+    cue_start_ms: u64,
+    max_total_chars: usize,
+    max_duration_ms: u64,
+) -> bool {
+    if current_idx + 1 >= turn_words.len() {
+        return true;
+    }
+    if turn_words[current_idx + 1]
+        .start_ms
+        .saturating_sub(turn_words[current_idx].end_ms)
+        >= GENUINE_LONG_PAUSE_MS
+    {
+        return false;
+    }
+    let mut total_chars = current_char_len;
+    for j in (current_idx + 1)..turn_words.len() {
+        if j > current_idx + 1
+            && turn_words[j]
+                .start_ms
+                .saturating_sub(turn_words[j - 1].end_ms)
+                >= GENUINE_LONG_PAUSE_MS
+        {
+            return true;
+        }
+        total_chars += 1 + turn_words[j].text.chars().count();
+        let total_dur = turn_words[j].end_ms.saturating_sub(cue_start_ms);
+        if total_chars > max_total_chars || total_dur > max_duration_ms {
+            return false;
+        }
+        if ends_with_sentence_punct(&turn_words[j].text) {
+            return true;
+        }
+    }
+    true
+}
+
 fn distance_to_next_natural_break(words: &[TimedWord], from_idx: usize, max_chars: usize) -> usize {
     let mut len = 0usize;
     for idx in from_idx..words.len() {
@@ -683,6 +1032,7 @@ struct CueWithMeta {
     cue: SubtitleCue,
     speech_end_ms: u64,
     starts_new_speaker: bool,
+    rolled_back_at_clause_boundary: bool,
 }
 
 fn try_merge_leading_conjunction_cue(
@@ -741,11 +1091,11 @@ fn try_merge_leading_conjunction_cue(
 /// Post-pass safety net: merges any remaining isolated single-word leading conjunction cue
 /// into the immediately following same-speaker cue when within the hesitation window and
 /// character/duration limits.
-fn merge_isolated_leading_conjunction_cues(
+fn merge_isolated_leading_conjunction_cues_meta(
     items: Vec<CueWithMeta>,
     rules: &SegmentRules,
     max_total_chars: usize,
-) -> Vec<SubtitleCue> {
+) -> Vec<CueWithMeta> {
     let mut merged_rev: Vec<CueWithMeta> = Vec::with_capacity(items.len());
     for item in items.into_iter().rev() {
         let merged = if let Some(next) = merged_rev.last_mut() {
@@ -758,12 +1108,631 @@ fn merge_isolated_leading_conjunction_cues(
         }
     }
     merged_rev.reverse();
+    merged_rev
+}
 
-    let mut cues: Vec<SubtitleCue> = merged_rev.into_iter().map(|m| m.cue).collect();
+#[cfg(test)]
+fn merge_isolated_leading_conjunction_cues(
+    items: Vec<CueWithMeta>,
+    rules: &SegmentRules,
+    max_total_chars: usize,
+) -> Vec<SubtitleCue> {
+    let merged = merge_isolated_leading_conjunction_cues_meta(items, rules, max_total_chars);
+    let mut cues: Vec<SubtitleCue> = merged.into_iter().map(|m| m.cue).collect();
     for (idx, cue) in cues.iter_mut().enumerate() {
         cue.id = (idx + 1) as u32;
     }
     cues
+}
+
+fn cue_single_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn strip_leading_dialogue_dash(text: &str) -> &str {
+    let trimmed = text.trim_start();
+    for prefix in ["- ", "– ", "— "] {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            return rest.trim_start();
+        }
+    }
+    trimmed
+}
+
+fn starts_with_dialogue_dash_prefix(text: &str) -> bool {
+    let trimmed = text.trim_start();
+    trimmed.starts_with("- ")
+        || trimmed.starts_with("– ")
+        || trimmed.starts_with("— ")
+        || trimmed == "-"
+        || trimmed == "–"
+        || trimmed == "—"
+}
+
+fn has_speaker_change_between_cues(
+    prev_cue: &SubtitleCue,
+    curr_cue: &SubtitleCue,
+    speaker_change_boundaries_ms: &[u64],
+) -> bool {
+    if starts_with_dialogue_dash_prefix(&curr_cue.source_text) {
+        return true;
+    }
+    speaker_change_boundaries_ms.iter().any(|&b_ms| {
+        b_ms > prev_cue.start_ms && b_ms <= curr_cue.start_ms.saturating_add(40)
+    })
+}
+
+fn has_long_silence_between(
+    start_ms: u64,
+    end_ms: u64,
+    silence_windows: &[(u64, u64)],
+    min_silence_ms: u64,
+) -> bool {
+    if end_ms <= start_ms {
+        return false;
+    }
+    silence_windows.iter().any(|&(s, e)| {
+        let overlap_s = s.max(start_ms);
+        let overlap_e = e.min(end_ms);
+        overlap_e.saturating_sub(overlap_s) >= min_silence_ms
+    })
+}
+
+fn normalize_echo_comparison_text(text: &str) -> String {
+    strip_leading_dialogue_dash(text)
+        .split_whitespace()
+        .map(|w| {
+            w.trim_matches(|c: char| !c.is_alphanumeric())
+                .to_lowercase()
+        })
+        .filter(|w| !w.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn is_echo_eligible_normalized(norm: &str) -> bool {
+    !norm.is_empty() && (norm.split_whitespace().count() >= 3 || norm.chars().count() >= 12)
+}
+
+fn deduplicate_consecutive_asr_echoes_meta(
+    items: Vec<CueWithMeta>,
+    rules: &SegmentRules,
+    silence_windows: &[(u64, u64)],
+) -> Vec<CueWithMeta> {
+    if items.len() < 2 {
+        return items;
+    }
+
+    let mut out: Vec<CueWithMeta> = Vec::with_capacity(items.len());
+    for item in items {
+        let should_merge = if let Some(prev) = out.last() {
+            if item.starts_new_speaker {
+                false
+            } else {
+                let speech_gap_ms = item.cue.start_ms.saturating_sub(prev.speech_end_ms);
+                let cue_gap_ms = item.cue.start_ms.saturating_sub(prev.cue.end_ms);
+                if cue_gap_ms < ECHO_DEDUPE_MAX_GAP_MS
+                    && speech_gap_ms < ECHO_DEDUPE_MAX_GAP_MS
+                    && !has_long_silence_between(
+                        prev.speech_end_ms,
+                        item.cue.start_ms,
+                        silence_windows,
+                        ECHO_DEDUPE_MAX_GAP_MS,
+                    )
+                {
+                    let norm_prev = normalize_echo_comparison_text(&prev.cue.source_text);
+                    let norm_curr = normalize_echo_comparison_text(&item.cue.source_text);
+                    is_echo_eligible_normalized(&norm_prev) && norm_prev == norm_curr
+                } else {
+                    false
+                }
+            }
+        } else {
+            false
+        };
+
+        if should_merge {
+            if let Some(prev) = out.last_mut() {
+                let max_end = prev.cue.start_ms.saturating_add(rules.max_duration_ms);
+                prev.cue.end_ms = item.cue.end_ms.min(max_end).max(prev.cue.end_ms);
+                prev.speech_end_ms = item.speech_end_ms.min(max_end).max(prev.speech_end_ms);
+                compute_cue_metrics(&mut prev.cue, rules);
+            }
+        } else {
+            out.push(item);
+        }
+    }
+
+    out
+}
+
+/// Deduplicates consecutive same-speaker Whisper ASR echo cues having identical normalized
+/// text (case/punctuation-insensitive, `>= 3` words or `>= 12` chars) separated by `< 600 ms`,
+/// merging the duplicate span (clamped to `rules.max_duration_ms`) and dropping the echo.
+pub fn deduplicate_consecutive_asr_echoes(
+    cues: &mut Vec<SubtitleCue>,
+    speaker_change_boundaries_ms: &[u64],
+    rules: &SegmentRules,
+) {
+    if cues.len() < 2 {
+        return;
+    }
+    let norm_rules = normalize_rules(rules);
+    let mut out: Vec<SubtitleCue> = Vec::with_capacity(cues.len());
+    for cue in cues.drain(..) {
+        let should_merge = if let Some(prev) = out.last() {
+            let speaker_change =
+                has_speaker_change_between_cues(prev, &cue, speaker_change_boundaries_ms);
+            let gap_ms = cue.start_ms.saturating_sub(prev.end_ms);
+            if !speaker_change && gap_ms < ECHO_DEDUPE_MAX_GAP_MS {
+                let norm_prev = normalize_echo_comparison_text(&prev.source_text);
+                let norm_curr = normalize_echo_comparison_text(&cue.source_text);
+                is_echo_eligible_normalized(&norm_prev) && norm_prev == norm_curr
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
+        if should_merge {
+            if let Some(prev) = out.last_mut() {
+                let max_end = prev.start_ms.saturating_add(norm_rules.max_duration_ms);
+                prev.end_ms = cue.end_ms.min(max_end).max(prev.end_ms);
+                compute_cue_metrics(prev, &norm_rules);
+            }
+        } else {
+            out.push(cue);
+        }
+    }
+    for (idx, cue) in out.iter_mut().enumerate() {
+        cue.id = (idx + 1) as u32;
+    }
+    *cues = out;
+}
+
+fn is_standalone_short_reply_cue(
+    cue: &SubtitleCue,
+    prev_gap_ms: Option<u64>,
+    next_gap_ms: Option<u64>,
+) -> bool {
+    let body = strip_leading_dialogue_dash(&cue.source_text);
+    let flat = cue_single_line(body);
+    let mut words = flat.split_whitespace();
+    let Some(only_word) = words.next() else {
+        return false;
+    };
+    if words.next().is_some() {
+        return false;
+    }
+    let without_quotes = only_word.trim_end_matches(['"', '\'', '”', '’', '»', ')', ']']);
+    let has_terminal_punct = without_quotes.ends_with('.')
+        || without_quotes.ends_with('!')
+        || without_quotes.ends_with('?')
+        || without_quotes.ends_with('…');
+    if !has_terminal_punct {
+        return false;
+    }
+    let core = without_quotes
+        .trim_matches(|c: char| !c.is_alphanumeric())
+        .to_lowercase();
+    let matches_reply = matches!(
+        core.as_str(),
+        "da" | "ne"
+            | "vau"
+            | "yes"
+            | "no"
+            | "wow"
+            | "ok"
+            | "okay"
+            | "dobro"
+            | "važi"
+            | "vazi"
+            | "hvala"
+            | "ćao"
+            | "cao"
+            | "zdravo"
+            | "hej"
+            | "jeste"
+            | "nije"
+            | "tačno"
+            | "tacno"
+            | "naravno"
+            | "aha"
+            | "mhm"
+            | "да"
+            | "не"
+            | "вау"
+            | "добро"
+            | "важи"
+            | "хвала"
+            | "ћао"
+            | "здраво"
+            | "хеј"
+            | "јесте"
+            | "није"
+            | "тачно"
+            | "наравно"
+    );
+    if !matches_reply {
+        return false;
+    }
+    if without_quotes.ends_with('!') || without_quotes.ends_with('?') {
+        return true;
+    }
+    prev_gap_ms.is_none_or(|g| g >= STANDALONE_REPLY_MIN_PAUSE_MS)
+        && next_gap_ms.is_none_or(|g| g >= STANDALONE_REPLY_MIN_PAUSE_MS)
+}
+
+fn cue_word_count_and_terminal(cue: &SubtitleCue) -> (usize, bool) {
+    let body = strip_leading_dialogue_dash(&cue.source_text);
+    let flat = cue_single_line(body);
+    let words: Vec<&str> = flat.split_whitespace().collect();
+    let terminal = words
+        .last()
+        .is_some_and(|w| ends_with_sentence_punct(w));
+    (words.len(), terminal)
+}
+
+fn is_under_length_fragment(cue: &SubtitleCue) -> bool {
+    let (word_count, terminal) = cue_word_count_and_terminal(cue);
+    if word_count == 0 {
+        return false;
+    }
+    let dur_ms = cue.end_ms.saturating_sub(cue.start_ms);
+    dur_ms < MICRO_CUE_MAX_DURATION_MS || word_count <= 1 || (word_count <= 2 && !terminal)
+}
+
+fn try_merge_two_cues_text(
+    curr: &SubtitleCue,
+    next: &SubtitleCue,
+    rules: &SegmentRules,
+    max_total_chars: usize,
+) -> Option<String> {
+    let curr_has_dash = starts_with_dialogue_dash_prefix(&curr.source_text);
+    let curr_body = cue_single_line(strip_leading_dialogue_dash(&curr.source_text));
+    let next_body = cue_single_line(strip_leading_dialogue_dash(&next.source_text));
+    if curr_body.is_empty() || next_body.is_empty() {
+        return None;
+    }
+    let merged_body = format!("{curr_body} {next_body}");
+    let total_chars = merged_body.chars().count() + if curr_has_dash { 2 } else { 0 };
+    if total_chars > max_total_chars {
+        return None;
+    }
+    if curr_has_dash {
+        Some(wrap_balanced_lines_with_prefix(
+            "- ",
+            &merged_body,
+            rules.max_chars_per_line,
+            rules.max_lines,
+        ))
+    } else {
+        Some(wrap_balanced_lines(
+            &merged_body,
+            rules.max_chars_per_line,
+            rules.max_lines,
+        ))
+    }
+}
+
+fn coalesce_same_speaker_micro_cues_meta(
+    items: Vec<CueWithMeta>,
+    rules: &SegmentRules,
+    silence_windows: &[(u64, u64)],
+) -> Vec<CueWithMeta> {
+    if items.len() < 2 {
+        return items;
+    }
+    let max_total_chars = (rules.max_chars_per_line.max(1) * rules.max_lines.max(1)) as usize;
+    let mut out: Vec<CueWithMeta> = Vec::with_capacity(items.len());
+    let total = items.len();
+
+    for (idx, item) in items.iter().enumerate() {
+        let next_speech_gap = items
+            .get(idx + 1)
+            .map(|n| n.cue.start_ms.saturating_sub(item.speech_end_ms));
+
+        let merged_text = if let Some(prev) = out.last() {
+            if item.starts_new_speaker {
+                None
+            } else {
+                let speech_gap_ms = item.cue.start_ms.saturating_sub(prev.speech_end_ms);
+                let cue_gap_ms = item.cue.start_ms.saturating_sub(prev.cue.end_ms);
+                let combined_dur = item.cue.end_ms.saturating_sub(prev.cue.start_ms);
+
+                let prev_prev_gap = if out.len() >= 2 {
+                    Some(
+                        prev.cue
+                            .start_ms
+                            .saturating_sub(out[out.len() - 2].speech_end_ms),
+                    )
+                } else {
+                    None
+                };
+
+                let (prev_words, prev_terminal) = cue_word_count_and_terminal(&prev.cue);
+                let (curr_words, _) = cue_word_count_and_terminal(&item.cue);
+                let prev_dur = prev.cue.end_ms.saturating_sub(prev.cue.start_ms);
+                let curr_dur = item.cue.end_ms.saturating_sub(item.cue.start_ms);
+
+                let is_unfinished_continuation = !prev_terminal
+                    && starts_with_lowercase_alpha(strip_leading_dialogue_dash(
+                        &item.cue.source_text,
+                    ));
+                let max_coalesce_gap_ms = if is_unfinished_continuation {
+                    UNFINISHED_CONTINUATION_COALESCE_MAX_GAP_MS
+                } else {
+                    MICRO_CUE_COALESCE_MAX_GAP_MS
+                };
+
+                let rollback_guard = prev.rolled_back_at_clause_boundary && prev_words >= 2;
+                let intentional_hard_pause_phrases = !is_unfinished_continuation
+                    && speech_gap_ms >= HARD_PAUSE_MS
+                    && prev_dur >= MICRO_CUE_MAX_DURATION_MS
+                    && curr_dur >= MICRO_CUE_MAX_DURATION_MS
+                    && prev_words >= 2
+                    && curr_words >= 2;
+                let silence_blocks = has_long_silence_between(
+                    prev.speech_end_ms,
+                    item.cue.start_ms,
+                    silence_windows,
+                    max_coalesce_gap_ms + 1,
+                );
+
+                if !starts_with_dialogue_dash_prefix(&item.cue.source_text)
+                    && !rollback_guard
+                    && !intentional_hard_pause_phrases
+                    && !silence_blocks
+                    && speech_gap_ms <= max_coalesce_gap_ms
+                    && cue_gap_ms <= max_coalesce_gap_ms
+                    && combined_dur <= rules.max_duration_ms
+                    && (is_unfinished_continuation
+                        || is_under_length_fragment(&prev.cue)
+                        || is_under_length_fragment(&item.cue))
+                    && !is_standalone_short_reply_cue(&prev.cue, prev_prev_gap, Some(speech_gap_ms))
+                    && !is_standalone_short_reply_cue(&item.cue, Some(speech_gap_ms), next_speech_gap)
+                {
+                    try_merge_two_cues_text(&prev.cue, &item.cue, rules, max_total_chars)
+                } else {
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        if let Some(wrapped) = merged_text {
+            if let Some(prev) = out.last_mut() {
+                prev.cue.end_ms = item.cue.end_ms.max(prev.cue.end_ms);
+                prev.speech_end_ms = item.speech_end_ms.max(prev.speech_end_ms);
+                prev.cue.source_text = wrapped;
+                prev.rolled_back_at_clause_boundary = item.rolled_back_at_clause_boundary;
+                compute_cue_metrics(&mut prev.cue, rules);
+            }
+        } else {
+            out.push(item.clone());
+        }
+    }
+
+    let _ = total;
+    out
+}
+
+/// Merges consecutive same-speaker under-length fragments (`<= 2` non-terminal words, `<= 1`
+/// word, or duration `< 900 ms`, excluding true standalone short replies such as `"Da."`, `"Ne."`,
+/// `"Vau."`, `"Yes."`, `"No."` bounded by clear pauses) when `gap <= 700 ms` and combined
+/// duration/layout budgets permit, preserving `>= 80 ms` surrounding gaps.
+pub fn coalesce_same_speaker_micro_cues(
+    cues: &mut Vec<SubtitleCue>,
+    speaker_change_boundaries_ms: &[u64],
+    rules: &SegmentRules,
+) {
+    if cues.len() < 2 {
+        return;
+    }
+
+    let norm_rules = normalize_rules(rules);
+    let max_total_chars = (norm_rules.max_chars_per_line.max(1) * norm_rules.max_lines.max(1)) as usize;
+    let source_cues = std::mem::take(cues);
+    let mut out: Vec<SubtitleCue> = Vec::with_capacity(source_cues.len());
+
+    for (idx, cue) in source_cues.iter().enumerate() {
+        let next_gap = source_cues
+            .get(idx + 1)
+            .map(|n| n.start_ms.saturating_sub(cue.end_ms));
+
+        let merged_text = if let Some(prev) = out.last() {
+            let speaker_change =
+                has_speaker_change_between_cues(prev, cue, speaker_change_boundaries_ms);
+            let gap_ms = cue.start_ms.saturating_sub(prev.end_ms);
+            let combined_dur = cue.end_ms.saturating_sub(prev.start_ms);
+            let prev_prev_gap = if out.len() >= 2 {
+                Some(prev.start_ms.saturating_sub(out[out.len() - 2].end_ms))
+            } else {
+                None
+            };
+
+            let (_, prev_terminal) = cue_word_count_and_terminal(prev);
+            let is_unfinished_continuation = !prev_terminal
+                && starts_with_lowercase_alpha(strip_leading_dialogue_dash(&cue.source_text));
+            let max_coalesce_gap_ms = if is_unfinished_continuation {
+                UNFINISHED_CONTINUATION_COALESCE_MAX_GAP_MS
+            } else {
+                MICRO_CUE_COALESCE_MAX_GAP_MS
+            };
+
+            if !speaker_change
+                && gap_ms <= max_coalesce_gap_ms
+                && combined_dur <= norm_rules.max_duration_ms
+                && (is_unfinished_continuation
+                    || is_under_length_fragment(prev)
+                    || is_under_length_fragment(cue))
+                && !is_standalone_short_reply_cue(prev, prev_prev_gap, Some(gap_ms))
+                && !is_standalone_short_reply_cue(cue, Some(gap_ms), next_gap)
+            {
+                try_merge_two_cues_text(prev, cue, &norm_rules, max_total_chars)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        if let Some(wrapped) = merged_text {
+            if let Some(prev) = out.last_mut() {
+                prev.end_ms = cue.end_ms.max(prev.end_ms);
+                prev.source_text = wrapped;
+                compute_cue_metrics(prev, &norm_rules);
+            }
+        } else {
+            out.push(cue.clone());
+        }
+    }
+
+    enforce_min_inter_cue_gap(&mut out, &norm_rules);
+    for (idx, cue) in out.iter_mut().enumerate() {
+        cue.id = (idx + 1) as u32;
+    }
+    *cues = out;
+}
+
+fn is_valid_dialogue_turn_boundary(prev_text: &str, next_text: &str) -> bool {
+    let prev_body = cue_single_line(strip_leading_dialogue_dash(prev_text));
+    let next_body = cue_single_line(strip_leading_dialogue_dash(next_text));
+    if prev_body.is_empty() || next_body.is_empty() {
+        return false;
+    }
+    if starts_with_lowercase_alpha(&next_body) {
+        return false;
+    }
+    let prev_trimmed = prev_body
+        .trim_end()
+        .trim_end_matches(['"', '\'', '”', '“', '’', '‘', '»', ')', ']']);
+    prev_body
+        .split_whitespace()
+        .last()
+        .is_some_and(ends_with_sentence_punct)
+        || prev_trimmed.ends_with(['.', '!', '?', '…', '—', '–'])
+        || prev_trimmed.ends_with("--")
+}
+
+fn apply_dialogue_dashes_with_flags(
+    cues: &mut Vec<SubtitleCue>,
+    speaker_change_flags: &[bool],
+    rules: &SegmentRules,
+    dialogue_dashes: bool,
+) {
+    if !dialogue_dashes || cues.len() < 2 {
+        return;
+    }
+
+    let norm_rules = normalize_rules(rules);
+    let max_chars = norm_rules.max_chars_per_line.max(1) as usize;
+    let source_cues = std::mem::take(cues);
+    let mut out: Vec<SubtitleCue> = Vec::with_capacity(source_cues.len());
+    let mut last_is_combined_pair = false;
+
+    for (idx, mut cue) in source_cues.into_iter().enumerate() {
+        let starts_new_speaker = speaker_change_flags.get(idx).copied().unwrap_or(false);
+        let valid_turn_boundary = out
+            .last()
+            .is_some_and(|prev| is_valid_dialogue_turn_boundary(&prev.source_text, &cue.source_text));
+        if idx > 0 && starts_new_speaker && valid_turn_boundary {
+            let prev_end = out.last().map_or(cue.start_ms, |p| p.end_ms);
+            let gap_ms = cue.start_ms.saturating_sub(prev_end);
+
+            let can_combine_rapid_pair = if let Some(prev) = out.last() {
+                if !last_is_combined_pair
+                    && norm_rules.max_lines >= 2
+                    && gap_ms <= RAPID_DIALOGUE_PAIR_MAX_GAP_MS
+                {
+                    let prev_dur = prev.end_ms.saturating_sub(prev.start_ms);
+                    let curr_dur = cue.end_ms.saturating_sub(cue.start_ms);
+                    let combined_dur = cue.end_ms.saturating_sub(prev.start_ms);
+                    let prev_body = cue_single_line(strip_leading_dialogue_dash(&prev.source_text));
+                    let curr_body = cue_single_line(strip_leading_dialogue_dash(&cue.source_text));
+                    let prev_len = 2 + prev_body.chars().count();
+                    let curr_len = 2 + curr_body.chars().count();
+                    let combined_cps = if combined_dur > 0 {
+                        ((prev_len + curr_len) as f64) / (combined_dur as f64 / 1000.0)
+                    } else {
+                        999.0
+                    };
+                    !prev_body.is_empty()
+                        && !curr_body.is_empty()
+                        && prev_dur <= RAPID_DIALOGUE_TURN_MAX_DURATION_MS
+                        && curr_dur <= RAPID_DIALOGUE_TURN_MAX_DURATION_MS
+                        && combined_dur <= norm_rules.max_duration_ms
+                        && prev_len <= max_chars
+                        && curr_len <= max_chars
+                        && combined_cps <= norm_rules.max_cps
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+
+            if can_combine_rapid_pair {
+                if let Some(prev) = out.last_mut() {
+                    let prev_body = cue_single_line(strip_leading_dialogue_dash(&prev.source_text));
+                    let curr_body = cue_single_line(strip_leading_dialogue_dash(&cue.source_text));
+                    prev.end_ms = cue.end_ms.max(prev.end_ms);
+                    prev.source_text = format!("- {prev_body}\n- {curr_body}");
+                    compute_cue_metrics(prev, &norm_rules);
+                    last_is_combined_pair = true;
+                    continue;
+                }
+            }
+
+            if gap_ms <= DIALOGUE_DASH_MAX_GAP_MS {
+                let body = cue_single_line(strip_leading_dialogue_dash(&cue.source_text));
+                if !body.is_empty() {
+                    cue.source_text = wrap_balanced_lines_with_prefix(
+                        "- ",
+                        &body,
+                        norm_rules.max_chars_per_line,
+                        norm_rules.max_lines,
+                    );
+                    compute_cue_metrics(&mut cue, &norm_rules);
+                }
+            }
+        }
+
+        last_is_combined_pair = false;
+        out.push(cue);
+    }
+
+    for (idx, cue) in out.iter_mut().enumerate() {
+        cue.id = (idx + 1) as u32;
+    }
+    *cues = out;
+}
+
+/// Applies Serbian/broadcast `"- "` dialogue dashes when `dialogue_dashes == true` and a
+/// speaker-change boundary (`speaker_change_boundaries_ms`) separates adjacent turns
+/// (`gap <= 1_500 ms`), formatting rapid short back-and-forth turns as `"- Line A\n- Line B"`
+/// when both fit within layout/CPS budgets, and accounting for the 2-char `"- "` prefix
+/// during `max_chars_per_line` wrapping.
+pub fn apply_dialogue_dashes(
+    cues: &mut Vec<SubtitleCue>,
+    speaker_change_boundaries_ms: &[u64],
+    rules: &SegmentRules,
+    dialogue_dashes: bool,
+) {
+    if !dialogue_dashes || cues.len() < 2 {
+        return;
+    }
+    let mut flags = vec![false; cues.len()];
+    for i in 1..cues.len() {
+        flags[i] = has_speaker_change_between_cues(
+            &cues[i - 1],
+            &cues[i],
+            speaker_change_boundaries_ms,
+        );
+    }
+    apply_dialogue_dashes_with_flags(cues, &flags, rules, dialogue_dashes);
 }
 
 /// Enforces at least `MIN_INTER_CUE_GAP_MS` (80 ms / 2 frames @ 25 fps) between
@@ -878,6 +1847,111 @@ pub fn segment_words_with_options(
     split_on_speaker_change: bool,
     remove_fillers: bool,
 ) -> Vec<SubtitleCue> {
+    segment_words_core(
+        words,
+        rules,
+        speaker_change_indices,
+        split_on_speaker_change,
+        remove_fillers,
+        &[],
+        false,
+    )
+}
+
+fn map_speaker_boundaries_to_word_indices(
+    words: &[TimedWord],
+    speaker_change_boundaries_ms: &[u64],
+) -> Vec<usize> {
+    let mut indices: Vec<usize> = words
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, word)| (idx > 0 && word.speaker_change).then_some(idx))
+        .collect();
+
+    for &b_ms in speaker_change_boundaries_ms {
+        if let Some((idx, _)) = words.iter().enumerate().skip(1).find(|&(idx, w)| {
+            w.start_ms >= b_ms
+                || (w.start_ms.saturating_add(40) >= b_ms && words[idx - 1].end_ms <= b_ms)
+        }) {
+            if !indices.contains(&idx) {
+                indices.push(idx);
+            }
+        }
+    }
+    indices.sort_unstable();
+    indices
+}
+
+/// Segments `words` into `SubtitleCue`s and builds a `SubtitleProject`, honoring
+/// `silence_windows`, `speaker_change_boundaries_ms`, and `dialogue_dashes`.
+#[allow(clippy::too_many_arguments)]
+pub fn segment_words_with_dialogue_dashes(
+    job_id: &str,
+    audio_path: &str,
+    words: &[TimedWord],
+    target_language: &str,
+    rules: &SegmentRules,
+    silence_windows: &[(u64, u64)],
+    speaker_change_boundaries_ms: &[u64],
+    dialogue_dashes: bool,
+) -> Result<SubtitleProject> {
+    let normalized_rules = normalize_rules(rules);
+    let speaker_change_indices =
+        map_speaker_boundaries_to_word_indices(words, speaker_change_boundaries_ms);
+    let cues = segment_words_core(
+        words,
+        &normalized_rules,
+        &speaker_change_indices,
+        normalized_rules.split_on_speaker_change || dialogue_dashes,
+        false,
+        silence_windows,
+        dialogue_dashes,
+    );
+
+    let audio_file_name = Path::new(audio_path)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("audio.wav")
+        .to_string();
+    let duration_ms = words
+        .iter()
+        .map(|w| w.end_ms)
+        .max()
+        .unwrap_or(0)
+        .max(cues.iter().map(|c| c.end_ms).max().unwrap_or(0));
+
+    Ok(SubtitleProject {
+        job_id: job_id.to_string(),
+        audio_path: audio_path.to_string(),
+        audio_file_name,
+        duration_ms,
+        detected_language: None,
+        options: JobOptions {
+            target_language: target_language.to_string(),
+            segment_rules: normalized_rules,
+            ..JobOptions::default()
+        },
+        words: words.to_vec(),
+        cues,
+        phase: JobPhase::Completed,
+        completed_translation_batches: 0,
+        topic_context: None,
+        completed_translation_style: None,
+        timeline_clips: Vec::new(),
+        error_message: None,
+        updated_at: chrono::Utc::now().to_rfc3339(),
+    })
+}
+
+fn segment_words_core(
+    words: &[TimedWord],
+    rules: &SegmentRules,
+    speaker_change_indices: &[usize],
+    split_on_speaker_change: bool,
+    remove_fillers: bool,
+    silence_windows: &[(u64, u64)],
+    dialogue_dashes: bool,
+) -> Vec<SubtitleCue> {
     let rules = normalize_rules(rules);
 
     let (working_words, raw_speaker_changes): (Vec<TimedWord>, Vec<bool>) = if remove_fillers {
@@ -893,7 +1967,7 @@ pub fn segment_words_with_options(
                 w.speaker_change = false;
             }
         }
-        let stripped = strip_vocal_hesitations(&tagged);
+        let stripped = collapse_spoken_stutters(&strip_vocal_hesitations(&tagged));
         let breaks = if split_on_speaker_change {
             stripped.iter().map(|w| w.speaker_change).collect()
         } else {
@@ -956,6 +2030,7 @@ pub fn segment_words_with_options(
         let mut char_len = turn_words[start_idx].text.chars().count();
         let mut hit_hard_limit = false;
         let mut attached_leading_conj: Option<String> = None;
+        let mut rolled_back_at_clause_boundary = false;
 
         for i in start_idx..turn_end {
             if i > start_idx {
@@ -1018,7 +2093,7 @@ pub fn segment_words_with_options(
                 let candidate_duration = turn_words[i].end_ms.saturating_sub(cue_start_ms);
 
                 if ends_with_clause_punct(&turn_words[i].text)
-                    && !is_dangling_function_word(&turn_words[i].text)
+                    && !is_dangling_or_bound_prefix(&turn_words[i].text)
                 {
                     let rem_sentence = distance_to_next_sentence_end(
                         turn_words,
@@ -1028,12 +2103,22 @@ pub fn segment_words_with_options(
                     let long_sentence_comma_split = char_len + 1 + rem_sentence > max_total_chars
                         && char_len >= COMMA_EARLY_SPLIT_MIN_PREFIX_CHARS
                         && rem_sentence >= COMMA_EARLY_SPLIT_MIN_REM_CHARS;
+                    let sentence_fits_short_pause = gap < UNFINISHED_CONTINUATION_COALESCE_MAX_GAP_MS
+                        && remaining_sentence_fits_in_cue(
+                            turn_words,
+                            i,
+                            char_len,
+                            cue_start_ms,
+                            max_total_chars,
+                            rules.max_duration_ms,
+                        );
 
                     if long_sentence_comma_split
-                        || (char_len >= 14
-                            && candidate_duration >= 900
-                            && gap >= INTER_SEGMENT_PAUSE_MS)
-                        || gap >= 380
+                        || (!sentence_fits_short_pause
+                            && ((char_len >= 14
+                                && candidate_duration >= 900
+                                && gap >= INTER_SEGMENT_PAUSE_MS)
+                                || gap >= 380))
                     {
                         last_fit_idx = i;
                         hit_hard_limit = false;
@@ -1056,10 +2141,11 @@ pub fn segment_words_with_options(
                 {
                     last_fit_idx = i - 1;
                     hit_hard_limit = false;
+                    rolled_back_at_clause_boundary = true;
                     break;
                 }
 
-                if !is_dangling_function_word(&turn_words[i].text)
+                if !is_dangling_or_bound_prefix(&turn_words[i].text)
                     && gap >= INTER_SEGMENT_PAUSE_MS
                 {
                     let next_is_closing_word = (ends_with_clause_punct(&next_word.text)
@@ -1075,9 +2161,20 @@ pub fn segment_words_with_options(
                         let words_in_cue = i - start_idx + 1;
                         let single_short = words_in_cue == 1 && char_len < 8;
                         let next_is_cont = is_continuation_starter(&next_word.text);
+                        let sentence_fits_short_pause = gap
+                            < UNFINISHED_CONTINUATION_COALESCE_MAX_GAP_MS
+                            && remaining_sentence_fits_in_cue(
+                                turn_words,
+                                i,
+                                char_len,
+                                cue_start_ms,
+                                max_total_chars,
+                                rules.max_duration_ms,
+                            );
 
                         if would_overflow_next
-                            || (!single_short
+                            || (!sentence_fits_short_pause
+                                && !single_short
                                 && !(next_is_cont && gap < 1100)
                                 && ((char_len >= 26 && candidate_duration >= 1200)
                                     || gap >= HARD_PAUSE_MS))
@@ -1110,7 +2207,7 @@ pub fn segment_words_with_options(
                     last_fit_idx - 1
                 };
                 for idx in start_idx..=search_end {
-                    if is_dangling_function_word(&turn_words[idx].text) {
+                    if is_dangling_or_bound_prefix(&turn_words[idx].text) {
                         continue;
                     }
                     let prefix_len = slice_char_len(&turn_words[start_idx..=idx]);
@@ -1152,6 +2249,11 @@ pub fn segment_words_with_options(
             if let Some(mid_idx) = balanced_mid_split {
                 end_idx = mid_idx;
             } else {
+                let min_clause_prefix_chars = if max_total_chars >= 36 {
+                    (max_total_chars / 4).max(18)
+                } else {
+                    (max_total_chars / 3).max(1)
+                };
                 let min_prefix_chars = if max_total_chars >= 36 {
                     (max_total_chars / 3).max(18)
                 } else {
@@ -1160,8 +2262,8 @@ pub fn segment_words_with_options(
 
                 if let Some(clause_idx) = (start_idx..=last_fit_idx).rev().find(|&idx| {
                     ends_with_clause_punct(&turn_words[idx].text)
-                        && !is_dangling_function_word(&turn_words[idx].text)
-                        && slice_char_len(&turn_words[start_idx..=idx]) >= min_prefix_chars
+                        && !is_dangling_or_bound_prefix(&turn_words[idx].text)
+                        && slice_char_len(&turn_words[start_idx..=idx]) >= min_clause_prefix_chars
                 }) {
                     end_idx = clause_idx;
                 } else if let Some(pause_idx) = (start_idx..last_fit_idx).rev().find(|&idx| {
@@ -1169,15 +2271,15 @@ pub fn segment_words_with_options(
                         .start_ms
                         .saturating_sub(turn_words[idx].end_ms)
                         >= SOFT_PAUSE_THRESHOLD_MS
-                        && !is_dangling_function_word(&turn_words[idx].text)
+                        && !is_dangling_or_bound_prefix(&turn_words[idx].text)
                         && slice_char_len(&turn_words[start_idx..=idx]) >= min_prefix_chars
                 }) {
                     end_idx = pause_idx;
-                } else if is_dangling_function_word(&turn_words[last_fit_idx].text) {
+                } else if is_dangling_or_bound_prefix(&turn_words[last_fit_idx].text) {
                     if let Some(non_dangling) = (start_idx..last_fit_idx)
                         .rev()
                         .take(4)
-                        .find(|&idx| !is_dangling_function_word(&turn_words[idx].text))
+                        .find(|&idx| !is_dangling_or_bound_prefix(&turn_words[idx].text))
                     {
                         end_idx = non_dangling;
                     }
@@ -1185,8 +2287,9 @@ pub fn segment_words_with_options(
             }
         }
 
-        // General Structural Rollback Rule: never strand a single unpunctuated word after
-        // sentence/clause punctuation at the tail of a cue when speech continues in the same turn.
+        // General Structural Rollback Rule: never strand a single unpunctuated word (or a
+        // 2-word `<clause-punct> <starter/conjunction> <word>` tail) at the end of a cue
+        // when speech continues in the same turn.
         // Complete closing vocatives (e.g. "Hvala ti, brate.") remain intact because the trailing
         // word carries terminal punctuation.
         if end_idx > start_idx
@@ -1197,6 +2300,29 @@ pub fn segment_words_with_options(
             && !ends_with_sentence_punct(&cleaned_words[end_idx].text)
             && !ends_with_clause_punct(&cleaned_words[end_idx].text)
             && slice_char_len(&cleaned_words[start_idx..=(end_idx - 1)]) >= 4
+        {
+            end_idx -= 1;
+            rolled_back_at_clause_boundary = true;
+        } else if end_idx >= start_idx + 2
+            && end_idx + 1 < turn_end
+            && !(end_idx == start_idx + 2 && attached_leading_conj.is_some())
+            && ends_with_clause_punct(&cleaned_words[end_idx - 2].text)
+            && is_dangling_function_word(&cleaned_words[end_idx - 1].text)
+            && !ends_with_sentence_punct(&cleaned_words[end_idx - 1].text)
+            && !ends_with_clause_punct(&cleaned_words[end_idx - 1].text)
+            && !ends_with_sentence_punct(&cleaned_words[end_idx].text)
+            && !ends_with_clause_punct(&cleaned_words[end_idx].text)
+            && slice_char_len(&cleaned_words[start_idx..=(end_idx - 2)]) >= 8
+        {
+            end_idx -= 2;
+            rolled_back_at_clause_boundary = true;
+        }
+
+        // Bound-prefix safety net: never end a cue on a separated bound prefix token when
+        // the stem immediately follows in the same speaker turn.
+        if end_idx > start_idx
+            && end_idx + 1 < turn_end
+            && is_bound_prefix_token(&cleaned_words[end_idx].text)
         {
             end_idx -= 1;
         }
@@ -1279,14 +2405,23 @@ pub fn segment_words_with_options(
             cue,
             speech_end_ms,
             starts_new_speaker: effective_speaker_breaks[start_idx],
+            rolled_back_at_clause_boundary,
         });
 
         start_idx = end_idx + 1;
     }
 
-    let mut cues =
-        merge_isolated_leading_conjunction_cues(cues_with_meta, &rules, max_total_chars);
+    let meta =
+        merge_isolated_leading_conjunction_cues_meta(cues_with_meta, &rules, max_total_chars);
+    let meta = deduplicate_consecutive_asr_echoes_meta(meta, &rules, silence_windows);
+    let meta = coalesce_same_speaker_micro_cues_meta(meta, &rules, silence_windows);
+    let speaker_flags: Vec<bool> = meta.iter().map(|m| m.starts_new_speaker).collect();
+    let mut cues: Vec<SubtitleCue> = meta.into_iter().map(|m| m.cue).collect();
+    apply_dialogue_dashes_with_flags(&mut cues, &speaker_flags, &rules, dialogue_dashes);
     enforce_min_inter_cue_gap(&mut cues, &rules);
+    for (idx, cue) in cues.iter_mut().enumerate() {
+        cue.id = (idx + 1) as u32;
+    }
     cues
 }
 
@@ -1940,11 +3075,20 @@ fn linguistic_split_penalty(words: &[&str], k: usize) -> i64 {
         return 0;
     }
     let prev = words[k - 1];
+    if prev == "-" || prev == "–" || prev == "—" {
+        return 100;
+    }
     if ends_with_sentence_punct(prev) || ends_with_clause_punct(prev) {
         return 0;
     }
     let clean = normalize_wrap_token(prev);
     let mut penalty: i64 = 0;
+    if k >= 2 && ends_with_clause_punct(words[k - 2]) {
+        penalty = penalty.max(32);
+    }
+    if is_bound_prefix_token(prev) {
+        penalty = penalty.max(2_500);
+    }
     if is_wrap_negation(&clean) {
         penalty = penalty.max(42);
     }
@@ -1982,14 +3126,21 @@ fn solve_exact_line_count_dp(
     total_single_line_chars: usize,
     max_chars: usize,
     line_count: usize,
+    first_line_overhead: usize,
 ) -> (i64, Vec<usize>) {
     let n = prefix_chars.len() - 1;
     let l = line_count as i64;
-    let total_lines_chars = (total_single_line_chars - (line_count - 1)) as i64;
+    let total_lines_chars =
+        (total_single_line_chars + first_line_overhead - (line_count - 1)) as i64;
     let max_chars_i64 = max_chars as i64;
 
     let line_len = |a: usize, b: usize| -> i64 {
         ((prefix_chars[b] - prefix_chars[a]) + (b - a - 1)) as i64
+            + if a == 0 {
+                first_line_overhead as i64
+            } else {
+                0
+            }
     };
 
     let inf_ov = i64::MAX / 4;
@@ -2026,8 +3177,9 @@ fn solve_exact_line_count_dp(
                 }
                 let len = line_len(i, k);
                 let ov = (len - max_chars_i64).max(0);
+                let prefix_break_ov = if boundary_costs[k] >= 2_500 { 10 } else { 0 };
                 let balance = (l * len - total_lines_chars).abs();
-                let cand_ov = ov + tail_ov;
+                let cand_ov = ov + prefix_break_ov + tail_ov;
                 let cand_sc = ov * 1000 * l + balance + boundary_costs[k] * l + dp_sc[r - 1][k];
 
                 if cand_ov < best_ov || (cand_ov == best_ov && cand_sc < best_sc) {
@@ -2054,23 +3206,30 @@ fn solve_exact_line_count_dp(
     (dp_ov[line_count][0], splits)
 }
 
-/// Balances text into at most `max_lines` (`1..=4`) linguistically-clean lines using
-/// exact dynamic programming (minimizing overflow first, then smallest feasible line count,
-/// then length balance + linguistic split penalties - punctuation break bonuses).
-/// Behaviorally 1:1 identical to TypeScript `wrapBalancedLines`.
-pub fn wrap_balanced_lines(text: &str, max_chars_per_line: u32, max_lines: u32) -> String {
+/// Balances text with an optional first-line prefix (such as `"- "` dialogue dashes),
+/// accounting for the prefix character count during `max_chars_per_line` DP wrapping.
+pub fn wrap_balanced_lines_with_prefix(
+    prefix: &str,
+    text: &str,
+    max_chars_per_line: u32,
+    max_lines: u32,
+) -> String {
     let words: Vec<&str> = text.split_whitespace().collect();
     if words.is_empty() {
         return String::new();
     }
 
+    let prefix_chars_len = prefix.chars().count();
     let single_line = words.join(" ");
     let single_line_chars = single_line.chars().count();
     let max_chars = max_chars_per_line.max(1) as usize;
     let clamped_max_lines = max_lines.clamp(1, 4) as usize;
 
-    if clamped_max_lines <= 1 || single_line_chars <= max_chars || words.len() == 1 {
-        return single_line;
+    if clamped_max_lines <= 1
+        || single_line_chars + prefix_chars_len <= max_chars
+        || words.len() == 1
+    {
+        return format!("{prefix}{single_line}");
     }
 
     let n = words.len();
@@ -2098,6 +3257,7 @@ pub fn wrap_balanced_lines(text: &str, max_chars_per_line: u32, max_lines: u32) 
             single_line_chars,
             max_chars,
             line_count,
+            prefix_chars_len,
         );
         if ov < best_overflow {
             best_overflow = ov;
@@ -2110,12 +3270,28 @@ pub fn wrap_balanced_lines(text: &str, max_chars_per_line: u32, max_lines: u32) 
 
     let mut lines = Vec::with_capacity(best_splits.len() + 1);
     let mut start = 0usize;
-    for end in best_splits {
-        lines.push(words[start..end].join(" "));
+    for (idx, end) in best_splits.into_iter().enumerate() {
+        if idx == 0 && !prefix.is_empty() {
+            lines.push(format!("{prefix}{}", words[start..end].join(" ")));
+        } else {
+            lines.push(words[start..end].join(" "));
+        }
         start = end;
     }
-    lines.push(words[start..].join(" "));
+    if lines.is_empty() && !prefix.is_empty() {
+        lines.push(format!("{prefix}{}", words[start..].join(" ")));
+    } else {
+        lines.push(words[start..].join(" "));
+    }
     lines.join("\n")
+}
+
+/// Balances text into at most `max_lines` (`1..=4`) linguistically-clean lines using
+/// exact dynamic programming (minimizing overflow first, then smallest feasible line count,
+/// then length balance + linguistic split penalties - punctuation break bonuses).
+/// Behaviorally 1:1 identical to TypeScript `wrapBalancedLines`.
+pub fn wrap_balanced_lines(text: &str, max_chars_per_line: u32, max_lines: u32) -> String {
+    wrap_balanced_lines_with_prefix("", text, max_chars_per_line, max_lines)
 }
 
 /// Computes `cue.cps` (rounded to 1 decimal place) and populates `cue.warnings` using
@@ -2216,12 +3392,12 @@ mod tests {
 
     #[test]
     fn splits_on_speech_pause_and_clause_punctuation() {
-        // Pause >= 350ms between "ovde" (end 800) and "idemo" (start 1300)
+        // Genuine pause >= 950ms between "ovde" (end 800) and "idemo" (start 1800)
         let words = vec![
             word(0, 400, "Čekaj"),
             word(400, 800, "ovde"),
-            word(1300, 1700, "idemo"),
-            word(1700, 2100, "dalje."),
+            word(1800, 2200, "idemo"),
+            word(2200, 2600, "dalje."),
         ];
         let rules = SegmentRules::default();
         let cues = segment_words(&words, &rules);
@@ -2250,6 +3426,7 @@ mod tests {
             max_duration_ms: 3000,
             max_cps: 18.0,
             split_on_speaker_change: true,
+            dialogue_dashes: false,
         };
         let cues = segment_words(&words, &rules);
         assert!(cues.len() >= 2);
@@ -2631,6 +3808,7 @@ mod tests {
                 cue,
                 speech_end_ms,
                 starts_new_speaker: sb,
+                rolled_back_at_clause_boundary: false,
             }
         };
 
@@ -2858,6 +4036,7 @@ mod tests {
                 cue,
                 speech_end_ms,
                 starts_new_speaker: false,
+                rolled_back_at_clause_boundary: false,
             }
         };
 
@@ -3115,8 +4294,8 @@ mod tests {
             word(400, 650, "smo"),
             word(650, 900, "to,"),
             word(900, 1200, "danas"),
-            word(1720, 2100, "krećemo"),
-            word(2100, 2600, "ispočetka."),
+            word(2200, 2580, "krećemo"),
+            word(2580, 3080, "ispočetka."),
         ];
         let rollback_cues = segment_words(&rollback_words, &rules);
         assert_eq!(rollback_cues.len(), 2, "expected structural rollback: {:?}", rollback_cues);
@@ -3547,5 +4726,618 @@ mod tests {
         let sr_cues = segment_words(&sr_words, &rules);
         assert_eq!(sr_cues.len(), 1, "isolated 'Znači,' should stay attached: {sr_cues:?}");
         assert!(sr_cues[0].source_text.starts_with("Znači, krećemo"));
+    }
+
+    #[test]
+    fn coalesces_same_speaker_micro_cues_and_keeps_standalone_replies_intact() {
+        let rules = SegmentRules::default();
+        let mk_cue = |id: u32, start_ms: u64, end_ms: u64, text: &str| -> SubtitleCue {
+            let mut cue = SubtitleCue {
+                id,
+                start_ms,
+                end_ms,
+                source_text: text.to_string(),
+                translated_text: String::new(),
+                translated_variants: std::collections::BTreeMap::new(),
+                cps: 0.0,
+                warnings: Vec::new(),
+            };
+            compute_cue_metrics(&mut cue, &rules);
+            cue
+        };
+
+        // 1. Short same-speaker fragments (< 900 ms / 1-2 words, gap <= 700 ms) coalesce and keep >= 80 ms gap
+        let mut cues = vec![
+            mk_cue(1, 0, 500, "Prosto"),
+            mk_cue(2, 700, 1400, "nisam siguran"),
+            mk_cue(3, 1600, 2200, "u to."),
+            // Gap > 700ms -> stays separate
+            mk_cue(4, 3100, 4200, "Idemo dalje."),
+        ];
+        coalesce_same_speaker_micro_cues(&mut cues, &[], &rules);
+        assert_eq!(cues.len(), 2, "expected coalescence into 2 cues: {cues:?}");
+        assert_eq!(cues[0].source_text, "Prosto nisam siguran u to.");
+        assert_eq!(cues[0].start_ms, 0);
+        assert_eq!(cues[0].end_ms, 2200);
+        assert_eq!(cues[1].source_text, "Idemo dalje.");
+        assert!(cues[1].start_ms.saturating_sub(cues[0].end_ms) >= MIN_INTER_CUE_GAP_MS);
+
+        // 2. Standalone short replies ("Da.", "Ne.", "Vau.", "Yes.", "No.") bounded by clear pauses stay separate
+        for reply in ["Da.", "Ne.", "Vau.", "Yes.", "No."] {
+            let mut reply_cues = vec![
+                mk_cue(1, 0, 1500, "Razumeš li šta kažem?"),
+                mk_cue(2, 1900, 2300, reply),
+                mk_cue(3, 2700, 4200, "Nastavljamo sa radom sutra."),
+            ];
+            coalesce_same_speaker_micro_cues(&mut reply_cues, &[], &rules);
+            assert_eq!(
+                reply_cues.len(),
+                3,
+                "standalone reply '{reply}' bounded by pauses must stay separate: {reply_cues:?}"
+            );
+            assert_eq!(reply_cues[1].source_text, reply);
+        }
+
+        // 3. Speaker change boundary blocks coalescence even when fragment is < 900 ms
+        let mut speaker_blocked = vec![
+            mk_cue(1, 0, 500, "Sigurno"),
+            mk_cue(2, 650, 1800, "dolazimo sutra."),
+        ];
+        coalesce_same_speaker_micro_cues(&mut speaker_blocked, &[650], &rules);
+        assert_eq!(speaker_blocked.len(), 2);
+
+        // 4. Respects max_duration_ms and max_chars_per_line * max_lines budgets
+        let tight_rules = SegmentRules {
+            max_chars_per_line: 20,
+            max_lines: 1,
+            max_duration_ms: 2000,
+            ..SegmentRules::default()
+        };
+        let mut budget_blocked = vec![
+            mk_cue(1, 0, 500, "Prvi kratak"),
+            mk_cue(2, 650, 2200, "nastavak rečenice."),
+        ];
+        coalesce_same_speaker_micro_cues(&mut budget_blocked, &[], &tight_rules);
+        assert_eq!(budget_blocked.len(), 2);
+
+        // 5. End-to-end via segment_words: single-word non-reply fragment merges cleanly
+        let words = vec![
+            word(0, 300, "Bio"),
+            word(320, 600, "sam"),
+            word(900, 1250, "siguran."),
+        ];
+        let seg_cues = segment_words(&words, &rules);
+        assert_eq!(seg_cues.len(), 1);
+        assert_eq!(seg_cues[0].source_text, "Bio sam siguran.");
+    }
+
+    #[test]
+    fn bound_prefix_tokens_never_split_across_cues_or_wrapped_lines() {
+        for tok in [
+            "naj", "ne", "pre", "pod", "nad", "anti", "ultra", "нај", "пре", "под",
+        ] {
+            assert!(
+                is_bound_prefix_token(tok),
+                "expected '{tok}' to be recognized as a bound prefix token"
+            );
+        }
+        assert!(!is_bound_prefix_token("Ne."));
+        assert!(!is_bound_prefix_token("Ne,"));
+
+        // Hard character limit landing right on separated Whisper token "naj" must roll back
+        // so "naj" stays with "turističkijim" in the next cue.
+        let rules = SegmentRules {
+            preset: SegmentPreset::Custom,
+            max_chars_per_line: 20,
+            max_lines: 1,
+            min_duration_ms: 600,
+            max_duration_ms: 5000,
+            max_cps: 18.0,
+            split_on_speaker_change: true,
+            dialogue_dashes: false,
+        };
+        let words = vec![
+            word(0, 350, "Bio"),
+            word(350, 650, "sam"),
+            word(650, 800, "u"),
+            word(800, 1100, "onim"),
+            word(1100, 1300, "naj"),
+            word(1300, 2100, "turističkijim"),
+            word(2100, 2700, "gradovima."),
+        ];
+        let cues = segment_words(&words, &rules);
+        assert!(cues.len() >= 2);
+        assert!(
+            !cues[0].source_text.ends_with("naj"),
+            "cue 0 must not end on separated bound prefix 'naj': {:?}",
+            cues
+        );
+        assert!(
+            cues.iter().any(|c| c.source_text.contains("naj turističkijim")),
+            "bound prefix 'naj' must remain paired with stem 'turističkijim': {:?}",
+            cues
+        );
+
+        // Line wrapping also keeps "naj" + "turističkijim" on the same line (both within budget and under tight limit)
+        for limit in [32, 26] {
+            let wrapped =
+                wrap_balanced_lines("Bio sam u onim naj turističkijim gradovima.", limit, 2);
+            assert!(
+                !wrapped.lines().next().unwrap_or("").ends_with("naj"),
+                "line 1 (limit={limit}) must not end on bound prefix 'naj': {wrapped:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn deduplicates_consecutive_asr_echoes_without_speaker_change() {
+        let rules = SegmentRules::default();
+        let mk_cue = |id: u32, start_ms: u64, end_ms: u64, text: &str| -> SubtitleCue {
+            let mut cue = SubtitleCue {
+                id,
+                start_ms,
+                end_ms,
+                source_text: text.to_string(),
+                translated_text: String::new(),
+                translated_variants: std::collections::BTreeMap::new(),
+                cps: 0.0,
+                warnings: Vec::new(),
+            };
+            compute_cue_metrics(&mut cue, &rules);
+            cue
+        };
+
+        // 1. Consecutive echo (< 600ms, case/punct-insensitive, >= 3 words) merges span cleanly
+        let mut cues = vec![
+            mk_cue(1, 0, 1500, "Imamo prave igrače u napadu."),
+            mk_cue(2, 1800, 3200, "imamo prave igrače u napadu!"),
+            // Echo separated by >= 600ms is NOT dropped
+            mk_cue(3, 3900, 5200, "Imamo prave igrače u napadu."),
+            // Echo across speaker change is NOT dropped
+            mk_cue(4, 5400, 6600, "Imamo prave igrače u napadu."),
+        ];
+        deduplicate_consecutive_asr_echoes(&mut cues, &[5400], &rules);
+        assert_eq!(cues.len(), 3, "expected echo #2 dropped: {cues:?}");
+        assert_eq!(cues[0].start_ms, 0);
+        assert_eq!(cues[0].end_ms, 3200);
+        assert_eq!(cues[1].start_ms, 3900);
+        assert_eq!(cues[2].start_ms, 5400);
+
+        // 2. Short < 3 words & < 12 chars (e.g. "Da, da.") is NOT treated as an echo
+        let mut short_cues = vec![
+            mk_cue(1, 0, 500, "Da, da."),
+            mk_cue(2, 700, 1200, "Da, da."),
+        ];
+        deduplicate_consecutive_asr_echoes(&mut short_cues, &[], &rules);
+        assert_eq!(short_cues.len(), 2);
+
+        // 3. Integrated into segment_words pipeline
+        let words = vec![
+            word(0, 400, "Imamo"),
+            word(400, 800, "prave"),
+            word(800, 1200, "igrače"),
+            word(1200, 1600, "danas."),
+            word(1900, 2300, "Imamo"),
+            word(2300, 2700, "prave"),
+            word(2700, 3100, "igrače"),
+            word(3100, 3500, "danas."),
+        ];
+        let seg_cues = segment_words(&words, &rules);
+        assert_eq!(seg_cues.len(), 1, "expected ASR echo deduplicated: {seg_cues:?}");
+        assert_eq!(seg_cues[0].source_text, "Imamo prave igrače danas.");
+    }
+
+    #[test]
+    fn applies_dialogue_dashes_and_accounts_for_prefix_width_in_wrapping() {
+        let rules = SegmentRules::default(); // 42 chars x 2 lines
+
+        // 1. Rapid short back-and-forth exchange formats as "- Line A\n- Line B"
+        let rapid_words = vec![
+            word(0, 350, "Kako"),
+            word(350, 700, "si?"),
+            word(880, 1250, "Odlično,"),
+            word(1250, 1650, "hvala."),
+        ];
+        let rapid_proj = segment_words_with_dialogue_dashes(
+            "job-rapid",
+            "/tmp/test.wav",
+            &rapid_words,
+            "sr",
+            &rules,
+            &[],
+            &[880],
+            true,
+        )
+        .unwrap();
+        assert_eq!(rapid_proj.cues.len(), 1);
+        assert_eq!(rapid_proj.cues[0].source_text, "- Kako si?\n- Odlično, hvala.");
+        assert!(rapid_proj.cues[0].warnings.is_empty());
+
+        // 2. Separate speaker-change turn (gap <= 1500ms) gets "- " prefix and wraps accounting for 2 chars
+        let turn_text = "Mislim da možemo da završimo sve na vreme."; // exactly 42 chars
+        assert_eq!(turn_text.chars().count(), 42);
+        let mut words = vec![
+            word(0, 500, "Šta"),
+            word(500, 1000, "misliš"),
+            word(1000, 1600, "o"),
+            word(1600, 2200, "ovom"),
+            word(2200, 2800, "velikom"),
+            word(2800, 3400, "zajedničkom"),
+            word(3400, 4000, "planu?"),
+        ];
+        let mut turn2 = continuous_words(turn_text, 4700, 250); // 700ms gap (> 500ms rapid pair, <= 1500ms)
+        let boundary_ms = turn2[0].start_ms;
+        words.append(&mut turn2);
+
+        let proj_dashed = segment_words_with_dialogue_dashes(
+            "job-dash",
+            "/tmp/test.wav",
+            &words,
+            "sr",
+            &rules,
+            &[],
+            &[boundary_ms],
+            true,
+        )
+        .unwrap();
+        assert_eq!(proj_dashed.cues.len(), 2);
+        assert!(proj_dashed.cues[1].source_text.starts_with("- "));
+        assert!(
+            proj_dashed.cues[1].source_text.contains('\n'),
+            "42-char turn + 2-char '- ' prefix (=44 > 42) must wrap onto 2 lines: {:?}",
+            proj_dashed.cues[1].source_text
+        );
+        for line in proj_dashed.cues[1].source_text.lines() {
+            assert!(
+                line.chars().count() <= 42,
+                "line exceeds 42 chars: {line:?}"
+            );
+        }
+        assert!(!proj_dashed.cues[1]
+            .warnings
+            .contains(&"line_too_long".to_string()));
+
+        // 3. When dialogue_dashes == false, no dashes are added
+        let proj_plain = segment_words_with_dialogue_dashes(
+            "job-plain",
+            "/tmp/test.wav",
+            &words,
+            "sr",
+            &rules,
+            &[],
+            &[boundary_ms],
+            false,
+        )
+        .unwrap();
+        assert_eq!(proj_plain.cues.len(), 2);
+        assert!(!proj_plain.cues[1].source_text.starts_with("- "));
+    }
+
+    #[test]
+    fn keeps_short_unfinished_sentences_and_paused_clauses_intact_across_brief_pauses() {
+        let rules = SegmentRules::default();
+
+        // Short paused clause ("Igrate agresivno," + 450ms + "brzim tempom." = 31 chars) -> 1 cue
+        let paused_clause = vec![
+            word(0, 400, "Igrate"),
+            word(400, 850, "agresivno,"),
+            word(1300, 1650, "brzim"),
+            word(1650, 2100, "tempom."),
+        ];
+        let cues_clause = segment_words(&paused_clause, &rules);
+        assert_eq!(cues_clause.len(), 1, "short paused clause should stay 1 cue: {cues_clause:?}");
+        assert_eq!(cues_clause[0].source_text, "Igrate agresivno, brzim tempom.");
+
+        // Non-clause 620ms mid-sentence pause in a short sentence -> 1 cue
+        let paused_mid = vec![
+            word(0, 400, "Igrate"),
+            word(400, 850, "agresivno"),
+            word(1470, 1820, "brzim"),
+            word(1820, 2250, "tempom."),
+        ];
+        let cues_mid = segment_words(&paused_mid, &rules);
+        assert_eq!(cues_mid.len(), 1, "short mid-sentence pause should stay 1 cue: {cues_mid:?}");
+        assert_eq!(cues_mid[0].source_text, "Igrate agresivno brzim tempom.");
+
+        // Coalesce post-pass merges unfinished lowercase continuation up to 900ms,
+        // even when neither half is < 900ms, while respecting >= 950ms pauses and terminal punct.
+        let mk_cue = |id: u32, start_ms: u64, end_ms: u64, text: &str| -> SubtitleCue {
+            let mut cue = SubtitleCue {
+                id,
+                start_ms,
+                end_ms,
+                source_text: text.to_string(),
+                translated_text: String::new(),
+                translated_variants: std::collections::BTreeMap::new(),
+                cps: 0.0,
+                warnings: Vec::new(),
+            };
+            compute_cue_metrics(&mut cue, &rules);
+            cue
+        };
+        let mut cont_cues = vec![
+            mk_cue(1, 0, 1000, "Igrate agresivno,"),
+            mk_cue(2, 1850, 2850, "brzim tempom."),
+        ];
+        coalesce_same_speaker_micro_cues(&mut cont_cues, &[], &rules);
+        assert_eq!(cont_cues.len(), 1, "unfinished lowercase continuation <= 900ms should merge: {cont_cues:?}");
+        assert_eq!(cont_cues[0].source_text, "Igrate agresivno, brzim tempom.");
+
+        let mut long_gap_cues = vec![
+            mk_cue(1, 0, 1000, "Igrate agresivno,"),
+            mk_cue(2, 1950, 2950, "brzim tempom."),
+        ];
+        coalesce_same_speaker_micro_cues(&mut long_gap_cues, &[], &rules);
+        assert_eq!(long_gap_cues.len(), 2, "pause >= 950ms must stay split: {long_gap_cues:?}");
+    }
+
+    #[test]
+    fn keeps_genuine_long_pauses_speaker_changes_and_standalone_replies_split() {
+        let rules = SegmentRules::default();
+
+        // 1. Long pause (>= 1100 ms) still splits cleanly
+        let long_pause = vec![
+            word(0, 400, "Igrate"),
+            word(400, 850, "agresivno,"),
+            word(2000, 2350, "brzim"),
+            word(2350, 2750, "tempom."),
+        ];
+        let long_cues = segment_words(&long_pause, &rules);
+        assert_eq!(long_cues.len(), 2, "pause >= 1100ms must split: {long_cues:?}");
+        assert_eq!(long_cues[0].source_text, "Igrate agresivno,");
+        assert_eq!(long_cues[1].source_text, "brzim tempom.");
+
+        // 2. Speaker change still forces split on short clause
+        let mut speaker_words = vec![
+            word(0, 400, "Igrate"),
+            word(400, 850, "agresivno,"),
+            word(1050, 1400, "brzim"),
+            word(1400, 1800, "tempom."),
+        ];
+        speaker_words[2].speaker_change = true;
+        let speaker_cues = segment_words(&speaker_words, &rules);
+        assert_eq!(speaker_cues.len(), 2, "speaker change must split: {speaker_cues:?}");
+
+        // 3. Standalone replies ("Da.", "Ne!") stay separate
+        let replies = vec![
+            word(0, 300, "Da."),
+            word(800, 1200, "Idemo"),
+            word(1200, 1600, "dalje."),
+            word(2200, 2500, "Ne!"),
+            word(3000, 3400, "Čekaj"),
+            word(3400, 3800, "ovde."),
+        ];
+        let reply_cues = segment_words(&replies, &rules);
+        assert_eq!(reply_cues.len(), 4, "standalone replies must stay split: {reply_cues:?}");
+        assert_eq!(reply_cues[0].source_text, "Da.");
+        assert_eq!(reply_cues[2].source_text, "Ne!");
+    }
+
+    #[test]
+    fn long_block_splits_cleanly_at_comma_and_rolls_back_two_word_post_comma_starters() {
+        // 1. Standard 84-char budget with a 21-char comma prefix (21 >= 84/4 = 21, < 84/3 = 28)
+        //    and >= 24 remaining chars after last_fit_idx so hit_hard_limit breaks right at comma.
+        let std_rules = SegmentRules::default();
+        let long_sentence = "Sutra ujutru stižemo, a onda ćemo zajedno obići sve nove velike radionice i laboratorije, pa ćemo razgovarati sa celim timom iz Beograda.";
+        let words = continuous_words(long_sentence, 0, 150);
+        let cues = segment_words(&words, &std_rules);
+        assert!(cues.len() >= 2, "expected multi-cue split: {cues:?}");
+        assert_eq!(
+            cues[0].source_text.replace('\n', " "),
+            "Sutra ujutru stižemo,",
+            "hard-limit lookback should split right at 21-char comma: {cues:?}"
+        );
+
+        // 2. 2-word post-comma clause-starter rollback: when hard limit lands on ", <conj> <word>",
+        //    roll back to the comma so "<conj> <word>" starts block 2.
+        let slow_words = vec![
+            word(0, 1500, "Stigli"),
+            word(1500, 3000, "smo"),
+            word(3000, 4500, "brzo,"), // 16 chars (< 21 min_clause_prefix_chars)
+            word(4500, 5500, "ali"),
+            word(5500, 6800, "Marko"), // cue_dur = 6800 <= 7000
+            word(6800, 8200, "odmah"), // > 7000 -> hit_hard_limit!
+            word(8200, 9000, "nastavlja"),
+            word(9000, 9800, "svoj"),
+            word(9800, 10600, "veliki"),
+            word(10600, 11400, "posao."),
+        ];
+        let slow_cues = segment_words(&slow_words, &std_rules);
+        assert!(slow_cues.len() >= 2, "expected split on duration limit: {slow_cues:?}");
+        assert_eq!(
+            slow_cues[0].source_text.replace('\n', " "),
+            "Stigli smo brzo,",
+            "2-word post-comma starter rollback should move 'ali Marko' to cue 2: {slow_cues:?}"
+        );
+        assert!(
+            slow_cues[1].source_text.replace('\n', " ").starts_with("ali Marko"),
+            "cue 2 should start with 'ali Marko': {slow_cues:?}"
+        );
+    }
+
+    #[test]
+    fn wrap_balanced_lines_avoids_one_word_post_comma_orphan_on_line_one() {
+        let text = "Oni znaju, prijatelju svi dolaze večeras.";
+        let wrapped = wrap_balanced_lines(text, 30, 2);
+        assert_eq!(
+            wrapped,
+            "Oni znaju,\nprijatelju svi dolaze večeras."
+        );
+    }
+
+    #[test]
+    fn keeps_english_degree_modifiers_with_following_head_across_cue_boundaries() {
+        for mod_word in ["most", "more", "less", "least", "very", "too"] {
+            assert!(
+                is_dangling_function_word(mod_word),
+                "expected degree modifier '{mod_word}' to be guarded from dangling"
+            );
+        }
+
+        // Tight char limit near "the most" must push "the most" onto cue 2 with "important"
+        let rules = SegmentRules {
+            preset: SegmentPreset::Custom,
+            max_chars_per_line: 22,
+            max_lines: 1,
+            min_duration_ms: 600,
+            max_duration_ms: 5000,
+            max_cps: 18.0,
+            split_on_speaker_change: true,
+            dialogue_dashes: false,
+        };
+        let words = vec![
+            word(0, 350, "This"),
+            word(350, 550, "is"),
+            word(550, 800, "really"),
+            word(800, 1000, "the"),
+            word(1000, 1250, "most"),
+            word(1250, 1800, "important"),
+            word(1800, 2300, "decision."),
+        ];
+        let cues = segment_words(&words, &rules);
+        assert!(cues.len() >= 2, "expected multiple cues: {cues:?}");
+        assert!(
+            !cues[0].source_text.ends_with("most"),
+            "cue 0 must not end on degree modifier 'most': {cues:?}"
+        );
+        assert!(
+            cues.iter().any(|c| c.source_text.contains("most important")),
+            "'most important' must stay paired in the same cue: {cues:?}"
+        );
+    }
+
+    #[test]
+    fn collapses_spoken_stutters_while_preserving_intentional_emphases_and_speaker_turns() {
+        // 1. 3+ consecutive identical words collapse to 1 preserving widest start..end timing span
+        //    and leading capitalization while dropping intermediate stutter commas.
+        let words = vec![
+            word(100, 300, "I've,"),
+            word(320, 520, "I've,"),
+            word(550, 780, "I've"),
+            word(800, 1050, "seen"),
+            word(1050, 1250, "the"),
+            word(1260, 1450, "the"),
+            word(1470, 1700, "game"),
+            word(1700, 1900, "to"),
+            word(1920, 2100, "to"),
+            word(2120, 2400, "win."),
+        ];
+        let collapsed = collapse_spoken_stutters(&words);
+        let texts: Vec<&str> = collapsed.iter().map(|w| w.text.as_str()).collect();
+        assert_eq!(texts, vec!["I've", "seen", "the", "game", "to", "win."]);
+        assert_eq!(collapsed[0].start_ms, 100);
+        assert_eq!(collapsed[0].end_ms, 780);
+        assert_eq!(collapsed[2].start_ms, 1050);
+        assert_eq!(collapsed[2].end_ms, 1450);
+
+        // 2. Serbian short function word stutters collapse, while intentional emphases stay intact
+        let sr_words = vec![
+            word(0, 200, "Nego,"),
+            word(220, 420, "nego"),
+            word(450, 700, "te"),
+            word(710, 900, "te"),
+            word(920, 1200, "stvari,"),
+            word(1300, 1500, "Da,"),
+            word(1520, 1750, "da,"),
+            word(1800, 2000, "ne,"),
+            word(2020, 2250, "ne."),
+        ];
+        let sr_collapsed = collapse_spoken_stutters(&sr_words);
+        let sr_texts: Vec<&str> = sr_collapsed.iter().map(|w| w.text.as_str()).collect();
+        assert_eq!(
+            sr_texts,
+            vec!["Nego", "te", "stvari,", "Da,", "da,", "ne,", "ne."]
+        );
+
+        let en_emph = vec![
+            word(0, 200, "No,"),
+            word(220, 420, "no,"),
+            word(500, 700, "yes,"),
+            word(720, 950, "yes."),
+        ];
+        let en_collapsed = collapse_spoken_stutters(&en_emph);
+        let en_texts: Vec<&str> = en_collapsed.iter().map(|w| w.text.as_str()).collect();
+        assert_eq!(en_texts, vec!["No,", "no,", "yes,", "yes."]);
+
+        // 3. Never collapse across speaker_change boundaries
+        let mut cross_speaker = vec![word(0, 200, "the"), word(300, 500, "the")];
+        cross_speaker[1].speaker_change = true;
+        assert_eq!(collapse_spoken_stutters(&cross_speaker).len(), 2);
+
+        // 4. Wired into segment_words_with_options when remove_fillers == true, bypassed when false
+        let rules = SegmentRules::default();
+        let clean_cues = segment_words_with_options(&words, &rules, &[], false, true);
+        assert_eq!(clean_cues.len(), 1);
+        assert_eq!(clean_cues[0].source_text, "I've seen the game to win.");
+
+        let verbatim_cues = segment_words_with_options(&words, &rules, &[], false, false);
+        assert_eq!(verbatim_cues.len(), 1);
+        assert_eq!(
+            verbatim_cues[0].source_text.replace('\n', " "),
+            "I've, I've, I've seen the the game to to win."
+        );
+    }
+
+    #[test]
+    fn does_not_apply_dialogue_dashes_mid_sentence_or_before_lowercase() {
+        let rules = SegmentRules {
+            dialogue_dashes: true,
+            ..SegmentRules::default()
+        };
+
+        // 1. Mid-sentence speaker change where previous cue has no terminal punctuation
+        //    and next starts lowercase must NEVER get "- "
+        let mut cues = vec![
+            SubtitleCue {
+                id: 1,
+                start_ms: 0,
+                end_ms: 1400,
+                source_text: "To je nešto što".to_string(),
+                translated_text: String::new(),
+                translated_variants: std::collections::BTreeMap::new(),
+                cps: 10.0,
+                warnings: vec![],
+            },
+            SubtitleCue {
+                id: 2,
+                start_ms: 1600,
+                end_ms: 3000,
+                source_text: "verujem da možemo.".to_string(),
+                translated_text: String::new(),
+                translated_variants: std::collections::BTreeMap::new(),
+                cps: 10.0,
+                warnings: vec![],
+            },
+            // 2. Genuine sentence-terminal boundary + uppercase next cue gets "- "
+            SubtitleCue {
+                id: 3,
+                start_ms: 3400,
+                end_ms: 4800,
+                source_text: "Da li se slažeš?".to_string(),
+                translated_text: String::new(),
+                translated_variants: std::collections::BTreeMap::new(),
+                cps: 10.0,
+                warnings: vec![],
+            },
+            SubtitleCue {
+                id: 4,
+                start_ms: 5100,
+                end_ms: 6500,
+                source_text: "Naravno, potpuno se slažem.".to_string(),
+                translated_text: String::new(),
+                translated_variants: std::collections::BTreeMap::new(),
+                cps: 10.0,
+                warnings: vec![],
+            },
+        ];
+
+        apply_dialogue_dashes_with_flags(&mut cues, &[false, true, false, true], &rules, true);
+        assert_eq!(cues.len(), 3, "rapid genuine dialogue pair merges cues 3+4");
+        assert!(!cues[1].source_text.starts_with("- "));
+        assert_eq!(cues[1].source_text, "verujem da možemo.");
+        assert_eq!(
+            cues[2].source_text,
+            "- Da li se slažeš?\n- Naravno, potpuno se slažem."
+        );
     }
 }

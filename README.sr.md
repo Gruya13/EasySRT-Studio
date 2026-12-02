@@ -8,11 +8,11 @@
 
 *Pretvorite bilo koji audio ili video snimak u čiste, televizijski spremne titlove u dvostrukom Cinema editoru — uz instalaciju u jednom koraku, 100% oflajn privatnost ili hibridnu brzinu do **28x brže od realnog vremena**.*
 
-[![Izdanje v0.5.0](https://img.shields.io/badge/izdanje-v0.5.0-38bdf8?style=for-the-badge&logo=github)](https://github.com/Gruya13/EasySRT-Studio/releases/latest)
+[![Izdanje v0.5.1](https://img.shields.io/badge/izdanje-v0.5.1-38bdf8?style=for-the-badge&logo=github)](https://github.com/Gruya13/EasySRT-Studio/releases/latest)
 [![Licenca: Apache 2.0](https://img.shields.io/badge/license-Apache%202.0-10b981?style=for-the-badge)](LICENSE)
 [![Platforme](https://img.shields.io/badge/platform-Windows%2010%2F11%20%7C%20Linux-6366f1?style=for-the-badge)](https://github.com/Gruya13/EasySRT-Studio/releases/latest)
 
-### [Preuzmi EasySRT Studio v0.5.0](https://github.com/Gruya13/EasySRT-Studio/releases/latest)
+### [Preuzmi EasySRT Studio v0.5.1](https://github.com/Gruya13/EasySRT-Studio/releases/latest)
 
 [Korisnički vodič](docs/user/sr/guide.md) · [Rešavanje problema i FAQ](docs/user/sr/troubleshooting.md) · [Politika privatnosti](PRIVACY.md) · [Istorija izdanja](CHANGELOG.md)
 
@@ -23,10 +23,11 @@
 ## Zašto kreatori biraju EasySRT Studio
 
 - **Spremno za rad bez ručnog podešavanja**: Windows instaler automatski postavlja FFmpeg, GPU ubrzanje i prepoznavanje govora u jednom koraku — pokrenite program, izaberite besplatan lokalni AI prevodilac ili unesite Cloud API ključ i odmah krenite sa radom.
-- **Cinema dvostruki editor i 2000% striming tajmlajn**: Uređujte izvor i prevod paralelno uz nezavisnu veličinu slova i automatsko čuvanje napretka, preslušavajte audio talas bez čekanja, pomerajte ivice titlova i zumirajte točkićem miša do **2000%**.
-- **Prirodan srpski jezik (`Prirodni` i `Formalni` stil za 0 ms)**: Trenutno prebacujte između živog govornog i formalnog ekavskog stila bez ponovnog prevođenja, automatski uklonite poštapalice, skratite prebrze titlove jednim klikom (**Auto-Fit CPS**) i prebacujte **Latinica ↔ Ćirilica** bez grešaka u digrafima.
-- **Detekcija promene govornika i pametno prelamanje**: Akustička detekcija automatski otvara nov titl kada progovori drugi sagovornik, dok lingvistička pravila prirodno seku duge rečenice na zapeti i balansirano prelamaju **1–4 reda** za TV/film ili Shorts/Reels.
-- **Pametna analiza snimka i otporan EN/SR Auto-Detect**: Pozadinska analiza pri uvozu prepoznaje broj govornika i temu razgovora, dok `Auto (EN / SR)` sprečava da strani akcenti zalutaju u pogrešan jezik (uz ručni izbor za DE, ES, FR, IT, RU, EL i druge jezike).
+- **Media Bin i magnetni tajmlajn za više klipova**: Pripremite snimke u Media Bin listi bez automatskog zatrpavanja tajmlajna, prevucite višedelne snimke (`01.mp3`, `02.mp3`, …) u jednu neprekidnu magnetnu sekvencu za jedinstvenu transkripciju i prevod preko prelaza, ili pokrenite nezavisan **Batch** niz i izvezite **Jedinstvenu sekvencu** ili **Podeljeno po klipu**.
+- **Osveženi Cinema interfejs i 2000% striming tajmlajn**: Uređujte izvor i prevod paralelno u tamnom okruženju bez okvira sa **6 preglednih kartica Podešavanja** (uključujući posebnu karticu **Privatnost**), ujednačenim dijalozima bez okvira, automatskim čuvanjem na `600 ms`, striming reprodukcijom preko lokalnog HTTP/1.1 Range servera i glatkim zumiranjem do **2000%**.
+- **Prirodan srpski jezik (`Prirodni` i `Formalni` za 0 ms, zaključano `Vi`/`ti`)**: Trenutno prebacujte između živog govornog i formalnog ekavskog stila bez ponovnog prevođenja, zaključajte obraćanje (`Auto` / `Vi` / `ti`) konzistentno kroz ceo projekat, spajajte kratke mikro-titlove, uključite opcione **crtice za dijalog (`- `)**, koristite zajednički **Whisper + LLM rečnik termina**, skratite prebrze titlove jednim klikom (**Auto-Fit CPS**) i prebacujte **Latinica ↔ Ćirilica** bez grešaka u digrafima.
+- **Detekcija promene govornika i pametno prelamanje**: Akustička detekcija automatski otvara nov titl kada progovori drugi sagovornik, dok lingvistička pravila čuvaju prefikse, uklanjaju ponovljene ASR eho linije, prirodno seku duge rečenice na zapeti i balansirano prelamaju **1–4 reda** za TV/film ili Shorts/Reels.
+- **Pametna analiza snimka i otporan EN/SR Auto-Detect**: Pozadinska analiza pri uvozu prepoznaje broj govornika, temu razgovora i predloženo obraćanje, dok `Auto (EN / SR)` sprečava da strani akcenti zalutaju u pogrešan jezik (uz ručni izbor za DE, ES, FR, IT, RU, EL i druge jezike).
 
 ---
 

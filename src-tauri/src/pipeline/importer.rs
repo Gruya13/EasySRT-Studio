@@ -11,6 +11,9 @@ use anyhow::{anyhow, Context, Result};
 use std::fs;
 use std::path::Path;
 
+/// Maximum permitted subtitle file size for `.srt` / `.vtt` imports (`32 MiB`).
+pub const MAX_SUBTITLE_IMPORT_BYTES: u64 = 32 * 1024 * 1024;
+
 /// Parses a timestamp string (`HH:MM:SS,mmm`, `HH:MM:SS.mmm`, `MM:SS.mmm`, or `MM:SS,mmm`)
 /// into milliseconds.
 pub fn parse_timestamp_ms(raw: &str) -> Result<u64> {
@@ -274,18 +277,46 @@ pub fn import_subtitle_path(path: &Path, options: &JobOptions) -> Result<Subtitl
         ));
     }
 
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .ok_or_else(|| {
+            anyhow!(
+                "Unsupported subtitle file extension (expected .srt or .vtt): {}",
+                path.to_string_lossy()
+            )
+        })?;
+    let is_vtt_ext = if ext.eq_ignore_ascii_case("vtt") {
+        true
+    } else if ext.eq_ignore_ascii_case("srt") {
+        false
+    } else {
+        return Err(anyhow!(
+            "Unsupported subtitle file extension '.{ext}' (expected .srt or .vtt): {}",
+            path.to_string_lossy()
+        ));
+    };
+
+    let meta = fs::metadata(path).with_context(|| {
+        format!(
+            "Failed to inspect subtitle file metadata at {}",
+            path.to_string_lossy()
+        )
+    })?;
+    if meta.len() > MAX_SUBTITLE_IMPORT_BYTES {
+        return Err(anyhow!(
+            "Subtitle file exceeds maximum allowed size ({} MiB): {} bytes",
+            MAX_SUBTITLE_IMPORT_BYTES / (1024 * 1024),
+            meta.len()
+        ));
+    }
+
     let raw = fs::read_to_string(path).with_context(|| {
         format!(
             "Failed to read subtitle file at {}",
             path.to_string_lossy()
         )
     })?;
-
-    let is_vtt_ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|e| e.eq_ignore_ascii_case("vtt"))
-        .unwrap_or(false);
 
     let normalized_rules = segmenter::normalize_rules(&options.segment_rules);
     let mut cues = parse_subtitle_content_internal(&raw, &normalized_rules, is_vtt_ext)?;
@@ -329,6 +360,7 @@ pub fn import_subtitle_path(path: &Path, options: &JobOptions) -> Result<Subtitl
         completed_translation_batches: 0,
         topic_context: None,
         completed_translation_style: None,
+        timeline_clips: Vec::new(),
         error_message: None,
         updated_at: chrono::Utc::now().to_rfc3339(),
     })
@@ -608,6 +640,7 @@ pub fn try_load_companion_subtitles(
         completed_translation_batches: 0,
         topic_context: None,
         completed_translation_style: has_translations.then_some(options.translation_style),
+        timeline_clips: Vec::new(),
         error_message: None,
         updated_at: chrono::Utc::now().to_rfc3339(),
     }))
@@ -831,6 +864,47 @@ mod tests {
 
         let loaded = try_load_companion_subtitles(&audio_path, &JobOptions::default()).unwrap();
         assert!(loaded.is_none());
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn import_subtitle_path_enforces_extension_and_max_size() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "easysrt_import_limits_{}",
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir_all(&temp_dir).unwrap();
+        let opts = JobOptions::default();
+
+        // Reject unsupported extensions before reading
+        let json_path = temp_dir.join("notes.json");
+        fs::write(&json_path, b"{\"secret\":true}").unwrap();
+        assert!(import_subtitle_path(&json_path, &opts).is_err());
+
+        let txt_path = temp_dir.join("notes.txt");
+        fs::write(&txt_path, b"1\n00:00:00,000 --> 00:00:01,000\nHi\n").unwrap();
+        assert!(import_subtitle_path(&txt_path, &opts).is_err());
+
+        let no_ext_path = temp_dir.join("subtitles");
+        fs::write(&no_ext_path, b"1\n00:00:00,000 --> 00:00:01,000\nHi\n").unwrap();
+        assert!(import_subtitle_path(&no_ext_path, &opts).is_err());
+
+        // Accept uppercase .VTT extension
+        let upper_vtt = temp_dir.join("SUBS.VTT");
+        fs::write(&upper_vtt, b"WEBVTT\n\n00:00:00.500 --> 00:00:02.000\nZdravo!\n").unwrap();
+        let imported_vtt = import_subtitle_path(&upper_vtt, &opts).unwrap();
+        assert_eq!(imported_vtt.cues.len(), 1);
+
+        // Reject .srt exceeding MAX_SUBTITLE_IMPORT_BYTES (32 MiB)
+        let huge_srt = temp_dir.join("huge.srt");
+        let file = fs::File::create(&huge_srt).unwrap();
+        file.set_len(MAX_SUBTITLE_IMPORT_BYTES + 1).unwrap();
+        let err = import_subtitle_path(&huge_srt, &opts).unwrap_err();
+        assert!(
+            err.to_string().contains("maximum allowed size"),
+            "unexpected error: {err:#}"
+        );
 
         let _ = fs::remove_dir_all(&temp_dir);
     }

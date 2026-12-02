@@ -1,21 +1,28 @@
 //! Tauri IPC command surface matching `src/lib/tauri.ts`.
 
+use crate::media_server::MediaServerState;
 use crate::models::{
-    ApiKeyStatus, AppConfig, BugReportRequest, CatalogItemKind, CatalogManifest,
+    AddressForm, ApiKeyStatus, AppConfig, BugReportRequest, CatalogItemKind, CatalogManifest,
     CrashReportRequest, CustomModelEntry, DiagnosticsPreview, ExportOptions, ExportResult,
-    InstalledComponentStatus, JobOptions, MediaProbeResult, ReportSubmitResult, SegmentRules,
-    SerbianScript, SetupStatus, SubtitleCue, SubtitleProject, TelemetrySamplePayloads,
-    TranslationProviderKind, UpdateCheckResult, WaveformPreviewData,
+    InstalledComponentStatus, JobOptions, MediaProbeResult, PlaybackMediaSource,
+    ReportSubmitResult, SegmentRules, SerbianScript, SetupStatus, SubtitleCue, SubtitleProject,
+    TelemetrySamplePayloads, TimelineAudioClip, TranslationProviderKind, UpdateCheckResult,
+    WaveformPreviewData,
 };
 use crate::pipeline::{self, PipelineState};
 use crate::{diagnostics, setup_manager, storage};
 use std::path::{Path, PathBuf};
-use std::sync::{atomic::AtomicBool, Arc};
-use tauri::{AppHandle, Manager, State};
+use std::sync::{
+    atomic::{AtomicBool, AtomicU64, Ordering},
+    Arc,
+};
+use std::time::UNIX_EPOCH;
+use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_updater::UpdaterExt;
 
 const DEFAULT_WAVEFORM_BUCKETS: u32 = 2_000;
 const MAX_WAVEFORM_BUCKETS: u32 = 16_384;
+const MAX_WEBAUDIO_DECODE_BYTES: u64 = 24 * 1024 * 1024;
 
 fn map_err(err: anyhow::Error) -> String {
     err.to_string()
@@ -179,6 +186,7 @@ pub async fn try_load_companion_subtitles(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn transcribe_audio(
     app: AppHandle,
     state: State<'_, PipelineState>,
@@ -186,10 +194,21 @@ pub async fn transcribe_audio(
     options: JobOptions,
     job_id: Option<String>,
     topic_context: Option<String>,
+    timeline_clips: Option<Vec<TimelineAudioClip>>,
+    suggested_address: Option<AddressForm>,
 ) -> Result<SubtitleProject, String> {
-    pipeline::transcribe_audio(&app, state.inner(), audio_path, options, job_id, topic_context)
-        .await
-        .map_err(map_err)
+    let _ = suggested_address;
+    pipeline::transcribe_audio(
+        &app,
+        state.inner(),
+        audio_path,
+        options,
+        job_id,
+        topic_context,
+        timeline_clips,
+    )
+    .await
+    .map_err(map_err)
 }
 
 #[tauri::command]
@@ -205,8 +224,9 @@ pub async fn translate_project(
     app: AppHandle,
     state: State<'_, PipelineState>,
     project: SubtitleProject,
+    suggested_address: Option<AddressForm>,
 ) -> Result<SubtitleProject, String> {
-    pipeline::translate_project(&app, state.inner(), project)
+    pipeline::translate_project(&app, state.inner(), project, suggested_address)
         .await
         .map_err(map_err)
 }
@@ -234,6 +254,7 @@ pub async fn condense_project_cps(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn run_full_pipeline(
     app: AppHandle,
     state: State<'_, PipelineState>,
@@ -241,10 +262,21 @@ pub async fn run_full_pipeline(
     options: JobOptions,
     job_id: Option<String>,
     topic_context: Option<String>,
+    timeline_clips: Option<Vec<TimelineAudioClip>>,
+    suggested_address: Option<AddressForm>,
 ) -> Result<SubtitleProject, String> {
-    pipeline::run_full_pipeline(&app, state.inner(), audio_path, options, job_id, topic_context)
-        .await
-        .map_err(map_err)
+    pipeline::run_full_pipeline(
+        &app,
+        state.inner(),
+        audio_path,
+        options,
+        job_id,
+        topic_context,
+        timeline_clips,
+        suggested_address,
+    )
+    .await
+    .map_err(map_err)
 }
 
 #[tauri::command]
@@ -321,7 +353,7 @@ pub async fn export_subtitles(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlaybackBytesStrategy {
     DirectRawBytes,
-    TranscodeCompactWav,
+    TranscodeCompactAudio,
 }
 
 pub fn select_audio_playback_strategy(path: &Path, file_size: u64) -> PlaybackBytesStrategy {
@@ -331,21 +363,38 @@ pub fn select_audio_playback_strategy(path: &Path, file_size: u64) -> PlaybackBy
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_default();
 
-    let direct_audio_ext = matches!(
-        ext.as_str(),
-        "mp3" | "wav" | "ogg" | "flac" | "m4a" | "aac" | "opus"
-    );
+    let compressed_audio_ext = matches!(ext.as_str(), "mp3" | "ogg" | "m4a" | "aac" | "opus");
+    if compressed_audio_ext {
+        return if file_size <= pipeline::ffmpeg::MAX_DIRECT_COMPRESSED_AUDIO_BYTES {
+            PlaybackBytesStrategy::DirectRawBytes
+        } else {
+            PlaybackBytesStrategy::TranscodeCompactAudio
+        };
+    }
 
-    if direct_audio_ext && file_size <= pipeline::ffmpeg::MAX_DIRECT_PLAYBACK_AUDIO_BYTES {
+    let lossless_audio_ext = matches!(ext.as_str(), "wav" | "flac");
+    if lossless_audio_ext && file_size <= pipeline::ffmpeg::MAX_DIRECT_PLAYBACK_AUDIO_BYTES {
         PlaybackBytesStrategy::DirectRawBytes
     } else {
-        PlaybackBytesStrategy::TranscodeCompactWav
+        PlaybackBytesStrategy::TranscodeCompactAudio
     }
+}
+
+async fn resolve_ffmpeg_and_playback_temp_dir(app: &AppHandle) -> Result<(PathBuf, PathBuf), String> {
+    let app_for_resolve = app.clone();
+    run_blocking(move || {
+        let ffmpeg = setup_manager::resolve_binary_path(&app_for_resolve, CatalogItemKind::Ffmpeg)?;
+        let paths = storage::resolve_storage_paths(&app_for_resolve, None)?;
+        let temp_dir = storage::ensure_private_playback_temp_dir(Path::new(&paths.data_dir))?;
+        Ok((ffmpeg, temp_dir))
+    })
+    .await
 }
 
 /// Validates that `audio_path` resolves to an approved media file and streams raw bytes directly
 /// to the WebView via Tauri v2 raw binary IPC (`Vec<u8>` -> `ArrayBuffer`, zero Base64/JSON).
-/// Video containers or files > 48 MiB are decoded cleanly into compact 16 kHz mono WAV bytes.
+/// Browser-native compressed audio <= 192 MiB and lossless `.wav`/`.flac` <= 48 MiB stream
+/// directly without re-encoding; video containers and oversized files transcode into compact audio.
 #[tauri::command]
 pub async fn read_audio_playback_bytes(
     app: AppHandle,
@@ -365,6 +414,44 @@ pub async fn read_audio_playback_bytes(
 
     match select_audio_playback_strategy(&canonical_path, file_size) {
         PlaybackBytesStrategy::DirectRawBytes => {
+            let is_mp3 = canonical_path
+                .extension()
+                .and_then(|s| s.to_str())
+                .map(|s| s.eq_ignore_ascii_case("mp3"))
+                .unwrap_or(false);
+
+            if is_mp3 {
+                let check_path = canonical_path.clone();
+                let has_seek_hdr =
+                    run_blocking(move || Ok(pipeline::ffmpeg::mp3_has_seek_header(&check_path)))
+                        .await
+                        .unwrap_or(true);
+
+                if !has_seek_hdr {
+                    if let Ok((ffmpeg_bin, playback_temp_dir)) =
+                        resolve_ffmpeg_and_playback_temp_dir(&app).await
+                    {
+                        let cancel_flag = Arc::new(AtomicBool::new(false));
+                        match pipeline::ffmpeg::remux_mp3_with_xing_header(
+                            &ffmpeg_bin,
+                            &canonical_path,
+                            &playback_temp_dir,
+                            &cancel_flag,
+                        )
+                        .await
+                        {
+                            Ok(bytes) => return Ok(tauri::ipc::Response::new(bytes)),
+                            Err(err) => {
+                                tracing::warn!(
+                                    "MP3 Xing remux failed for {} ({err:#}); serving raw bytes",
+                                    canonical_path.display()
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+
             let bytes = run_blocking(move || {
                 std::fs::read(&canonical_path).map_err(|e| {
                     anyhow::anyhow!(
@@ -376,23 +463,145 @@ pub async fn read_audio_playback_bytes(
             .await?;
             Ok(tauri::ipc::Response::new(bytes))
         }
-        PlaybackBytesStrategy::TranscodeCompactWav => {
-            let app_for_resolve = app.clone();
-            let ffmpeg_bin = run_blocking(move || {
-                setup_manager::resolve_binary_path(&app_for_resolve, CatalogItemKind::Ffmpeg)
-            })
-            .await?;
+        PlaybackBytesStrategy::TranscodeCompactAudio => {
+            let (ffmpeg_bin, playback_temp_dir) =
+                resolve_ffmpeg_and_playback_temp_dir(&app).await?;
             let cancel_flag = Arc::new(AtomicBool::new(false));
-            let wav_bytes = pipeline::ffmpeg::extract_playback_wav_bytes(
+            let audio_bytes = pipeline::ffmpeg::extract_playback_audio_bytes(
                 &ffmpeg_bin,
                 &canonical_path,
+                &playback_temp_dir,
                 &cancel_flag,
             )
             .await
             .map_err(map_err)?;
-            Ok(tauri::ipc::Response::new(wav_bytes))
+            Ok(tauri::ipc::Response::new(audio_bytes))
         }
     }
+}
+
+/// Prepares an approved audio/video file for loopback HTTP/1.1 Range streaming (`127.0.0.1`),
+/// losslessly adding a Xing/Info seek header to headerless MP3 files or transcoding video
+/// containers / oversized files to compact MP3/WAV so `<audio>` streams smoothly without IPC copies.
+#[tauri::command]
+pub async fn prepare_audio_playback_url(
+    app: AppHandle,
+    media_server: State<'_, MediaServerState>,
+    audio_path: String,
+) -> Result<PlaybackMediaSource, String> {
+    let (canonical_path, file_size, mtime_secs) = run_blocking(move || {
+        let canonical = pipeline::ffmpeg::validate_approved_media_file(&audio_path)?;
+        let meta = std::fs::metadata(&canonical).map_err(|e| {
+            anyhow::anyhow!(
+                "Failed to inspect media file metadata for {}: {e}",
+                canonical.display()
+            )
+        })?;
+        let mtime_secs = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        Ok((canonical, meta.len(), mtime_secs))
+    })
+    .await?;
+
+    if let Some((stream_url, mime_type, byte_length)) = media_server
+        .lookup_cached(&canonical_path, file_size, mtime_secs)
+        .await
+        .map_err(map_err)?
+    {
+        return Ok(PlaybackMediaSource {
+            stream_url,
+            mime_type,
+            byte_length,
+            can_use_web_audio: byte_length <= MAX_WEBAUDIO_DECODE_BYTES,
+        });
+    }
+
+    let (serve_path, mime_type, is_temp) = match select_audio_playback_strategy(&canonical_path, file_size) {
+        PlaybackBytesStrategy::DirectRawBytes => {
+            let is_mp3 = canonical_path
+                .extension()
+                .and_then(|s| s.to_str())
+                .map(|s| s.eq_ignore_ascii_case("mp3"))
+                .unwrap_or(false);
+
+            let mut resolved = None;
+            if is_mp3 {
+                let check_path = canonical_path.clone();
+                let has_seek_hdr =
+                    run_blocking(move || Ok(pipeline::ffmpeg::mp3_has_seek_header(&check_path)))
+                        .await
+                        .unwrap_or(true);
+
+                if !has_seek_hdr {
+                    if let Ok((ffmpeg_bin, playback_temp_dir)) =
+                        resolve_ffmpeg_and_playback_temp_dir(&app).await
+                    {
+                        let cancel_flag = Arc::new(AtomicBool::new(false));
+                        match pipeline::ffmpeg::remux_mp3_with_xing_to_file(
+                            &ffmpeg_bin,
+                            &canonical_path,
+                            &playback_temp_dir,
+                            &cancel_flag,
+                        )
+                        .await
+                        {
+                            Ok(remux_path) => {
+                                resolved = Some((remux_path, "audio/mpeg".to_string(), true));
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    "MP3 Xing remux to file failed for {} ({err:#}); streaming raw file",
+                                    canonical_path.display()
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+
+            resolved.unwrap_or_else(|| {
+                let mime = pipeline::ffmpeg::infer_media_mime_type(&canonical_path).to_string();
+                (canonical_path.clone(), mime, false)
+            })
+        }
+        PlaybackBytesStrategy::TranscodeCompactAudio => {
+            let (ffmpeg_bin, playback_temp_dir) =
+                resolve_ffmpeg_and_playback_temp_dir(&app).await?;
+            let cancel_flag = Arc::new(AtomicBool::new(false));
+            let (transcoded_path, mime) = pipeline::ffmpeg::extract_playback_audio_to_file(
+                &ffmpeg_bin,
+                &canonical_path,
+                &playback_temp_dir,
+                &cancel_flag,
+            )
+            .await
+            .map_err(map_err)?;
+            (transcoded_path, mime.to_string(), true)
+        }
+    };
+
+    let (stream_url, mime_type, byte_length) = media_server
+        .register_file(
+            canonical_path,
+            file_size,
+            mtime_secs,
+            serve_path,
+            mime_type,
+            is_temp,
+        )
+        .await
+        .map_err(map_err)?;
+
+    Ok(PlaybackMediaSource {
+        stream_url,
+        mime_type,
+        byte_length,
+        can_use_web_audio: byte_length <= MAX_WEBAUDIO_DECODE_BYTES,
+    })
 }
 
 /// Validates that `audio_path` resolves to a regular file with an approved media extension,
@@ -436,38 +645,37 @@ pub async fn prepare_audio_waveform(
     })
 }
 
+fn is_valid_hyprland_window_addr(addr: &str) -> bool {
+    addr.starts_with("0x")
+        && (3..=34).contains(&addr.len())
+        && addr[2..].bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 #[cfg(target_os = "linux")]
 async fn hyprland_set_maximized(pid: u32, maximized: Option<bool>) -> Option<bool> {
     std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE")?;
-    let out = tokio::process::Command::new("hyprctl")
-        .args(["clients", "-j"])
-        .output()
-        .await
-        .ok()?;
+    let hyprctl_timeout = std::time::Duration::from_secs(2);
+    let out = tokio::time::timeout(
+        hyprctl_timeout,
+        tokio::process::Command::new("hyprctl")
+            .args(["clients", "-j"])
+            .output(),
+    )
+    .await
+    .ok()?
+    .ok()?;
     if !out.status.success() {
         return None;
     }
     let clients: Vec<serde_json::Value> = serde_json::from_slice(&out.stdout).ok()?;
     let target_client = clients
         .iter()
-        .find(|c| c.get("pid").and_then(|v| v.as_u64()) == Some(u64::from(pid)))
-        .or_else(|| {
-            clients.iter().find(|c| {
-                let cls = c
-                    .get("class")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_ascii_lowercase();
-                let title = c
-                    .get("title")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_ascii_lowercase();
-                cls.contains("easysrt") || title.contains("easysrt")
-            })
-        })?;
+        .find(|c| c.get("pid").and_then(|v| v.as_u64()) == Some(u64::from(pid)))?;
 
     let addr = target_client.get("address").and_then(|v| v.as_str())?;
+    if !is_valid_hyprland_window_addr(addr) {
+        return None;
+    }
     let current = target_client
         .get("fullscreen")
         .and_then(|v| v.as_i64())
@@ -479,10 +687,13 @@ async fn hyprland_set_maximized(pid: u32, maximized: Option<bool>) -> Option<boo
         let expr = format!(
             "hl.dsp.window.fullscreen({{ mode = \"maximized\", action = \"{action}\", window = \"address:{addr}\" }})"
         );
-        let _ = tokio::process::Command::new("hyprctl")
-            .args(["dispatch", &expr])
-            .output()
-            .await;
+        let _ = tokio::time::timeout(
+            hyprctl_timeout,
+            tokio::process::Command::new("hyprctl")
+                .args(["dispatch", &expr])
+                .output(),
+        )
+        .await;
     }
     Some(target)
 }
@@ -563,6 +774,41 @@ pub async fn get_telemetry_sample_payloads() -> Result<TelemetrySamplePayloads, 
 const DIRECT_GITHUB_UPDATER_ENDPOINT: &str =
     "https://github.com/Gruya13/EasySRT-Studio/releases/latest/download/latest.json";
 const AUTO_UPDATE_CHECK_INTERVAL_SECS: u64 = 86_400;
+pub const EVENT_APP_UPDATE_PROGRESS: &str = "app-update-progress";
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppUpdateProgressEvent {
+    pub event: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content_length: Option<Option<u64>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chunk_length: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub downloaded_bytes: Option<u64>,
+}
+
+fn build_app_updater(
+    app: &AppHandle,
+    disabled_by_env: bool,
+    timeout: std::time::Duration,
+) -> Result<tauri_plugin_updater::Updater, String> {
+    if disabled_by_env {
+        let fallback_url = reqwest::Url::parse(DIRECT_GITHUB_UPDATER_ENDPOINT)
+            .map_err(|e| format!("Invalid fallback updater URL: {e}"))?;
+        app.updater_builder()
+            .timeout(timeout)
+            .endpoints(vec![fallback_url])
+            .map_err(|e| e.to_string())?
+            .build()
+            .map_err(|e| e.to_string())
+    } else {
+        app.updater_builder()
+            .timeout(timeout)
+            .build()
+            .map_err(|e| e.to_string())
+    }
+}
 
 /// Checks for application updates via the Rust HTTP updater client (`tauri-plugin-updater`)
 /// so the WebView CSP (`connect-src`) never needs external domains.
@@ -637,21 +883,7 @@ pub async fn check_app_update(app: AppHandle, force: bool) -> Result<UpdateCheck
         config.last_update_check_epoch_sec
     };
 
-    let updater = if disabled_by_env {
-        let fallback_url = reqwest::Url::parse(DIRECT_GITHUB_UPDATER_ENDPOINT)
-            .map_err(|e| format!("Invalid fallback updater URL: {e}"))?;
-        app.updater_builder()
-            .timeout(std::time::Duration::from_secs(10))
-            .endpoints(vec![fallback_url])
-            .map_err(|e| e.to_string())?
-            .build()
-            .map_err(|e| e.to_string())?
-    } else {
-        app.updater_builder()
-            .timeout(std::time::Duration::from_secs(10))
-            .build()
-            .map_err(|e| e.to_string())?
-    };
+    let updater = build_app_updater(&app, disabled_by_env, std::time::Duration::from_secs(10))?;
 
     match updater.check().await {
         Ok(Some(update)) => {
@@ -685,10 +917,79 @@ pub async fn check_app_update(app: AppHandle, force: bool) -> Result<UpdateCheck
     }
 }
 
+/// Downloads, cryptographically verifies (minisign), and installs an available application update
+/// via the Rust updater client while streaming `"app-update-progress"` events to the WebView.
+#[tauri::command]
+pub async fn install_app_update(app: AppHandle) -> Result<bool, String> {
+    let disabled_by_env = diagnostics::is_telemetry_disabled_by_env();
+    let updater = build_app_updater(&app, disabled_by_env, std::time::Duration::from_secs(600))?;
+
+    let Some(update) = updater.check().await.map_err(|e| e.to_string())? else {
+        return Ok(false);
+    };
+
+    let mut first_chunk = true;
+    let total_downloaded = Arc::new(AtomicU64::new(0));
+    let total_for_chunk = Arc::clone(&total_downloaded);
+    let total_for_finish = Arc::clone(&total_downloaded);
+    let app_for_chunk = app.clone();
+    let app_for_finish = app.clone();
+
+    update
+        .download_and_install(
+            move |chunk_length, content_length| {
+                if first_chunk {
+                    first_chunk = false;
+                    let _ = app_for_chunk.emit(
+                        EVENT_APP_UPDATE_PROGRESS,
+                        AppUpdateProgressEvent {
+                            event: "started",
+                            content_length: Some(content_length),
+                            chunk_length: None,
+                            downloaded_bytes: Some(0),
+                        },
+                    );
+                }
+                let chunk_u64 = chunk_length as u64;
+                let downloaded = total_for_chunk
+                    .fetch_add(chunk_u64, Ordering::Relaxed)
+                    .saturating_add(chunk_u64);
+                let _ = app_for_chunk.emit(
+                    EVENT_APP_UPDATE_PROGRESS,
+                    AppUpdateProgressEvent {
+                        event: "progress",
+                        content_length: Some(content_length),
+                        chunk_length: Some(chunk_u64),
+                        downloaded_bytes: Some(downloaded),
+                    },
+                );
+            },
+            move || {
+                let downloaded = total_for_finish.load(Ordering::Relaxed);
+                let _ = app_for_finish.emit(
+                    EVENT_APP_UPDATE_PROGRESS,
+                    AppUpdateProgressEvent {
+                        event: "finished",
+                        content_length: None,
+                        chunk_length: None,
+                        downloaded_bytes: Some(downloaded),
+                    },
+                );
+            },
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+
+    Ok(true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{select_audio_playback_strategy, PlaybackBytesStrategy};
-    use crate::pipeline::ffmpeg::{validate_approved_media_file, MAX_DIRECT_PLAYBACK_AUDIO_BYTES};
+    use crate::pipeline::ffmpeg::{
+        validate_approved_media_file, MAX_DIRECT_COMPRESSED_AUDIO_BYTES,
+        MAX_DIRECT_PLAYBACK_AUDIO_BYTES,
+    };
     use std::fs;
     use std::path::Path;
 
@@ -768,8 +1069,32 @@ mod tests {
 
     #[test]
     fn select_audio_playback_strategy_handles_formats_and_size_bounds() {
-        for ext in ["mp3", "MP3", "wav", "ogg", "flac", "m4a", "aac", "opus"] {
+        for ext in ["mp3", "MP3", "ogg", "m4a", "aac", "opus"] {
             let p = Path::new("/tmp").join(format!("clip.{ext}"));
+            assert_eq!(
+                select_audio_playback_strategy(&p, 2 * 1024 * 1024),
+                PlaybackBytesStrategy::DirectRawBytes,
+                "expected DirectRawBytes for small .{ext}"
+            );
+            assert_eq!(
+                select_audio_playback_strategy(&p, 55 * 1024 * 1024),
+                PlaybackBytesStrategy::DirectRawBytes,
+                "expected DirectRawBytes for 55 MiB podcast .{ext}"
+            );
+            assert_eq!(
+                select_audio_playback_strategy(&p, MAX_DIRECT_COMPRESSED_AUDIO_BYTES),
+                PlaybackBytesStrategy::DirectRawBytes,
+                "expected DirectRawBytes at exact limit for .{ext}"
+            );
+            assert_eq!(
+                select_audio_playback_strategy(&p, MAX_DIRECT_COMPRESSED_AUDIO_BYTES + 1),
+                PlaybackBytesStrategy::TranscodeCompactAudio,
+                "expected TranscodeCompactAudio over limit for .{ext}"
+            );
+        }
+
+        for ext in ["wav", "WAV", "flac"] {
+            let p = Path::new("/tmp").join(format!("studio.{ext}"));
             assert_eq!(
                 select_audio_playback_strategy(&p, 2 * 1024 * 1024),
                 PlaybackBytesStrategy::DirectRawBytes,
@@ -782,8 +1107,8 @@ mod tests {
             );
             assert_eq!(
                 select_audio_playback_strategy(&p, MAX_DIRECT_PLAYBACK_AUDIO_BYTES + 1),
-                PlaybackBytesStrategy::TranscodeCompactWav,
-                "expected TranscodeCompactWav over limit for .{ext}"
+                PlaybackBytesStrategy::TranscodeCompactAudio,
+                "expected TranscodeCompactAudio over limit for .{ext}"
             );
         }
 
@@ -791,9 +1116,77 @@ mod tests {
             let p = Path::new("/tmp").join(format!("video.{ext}"));
             assert_eq!(
                 select_audio_playback_strategy(&p, 1024 * 1024),
-                PlaybackBytesStrategy::TranscodeCompactWav,
-                "expected TranscodeCompactWav for container/legacy .{ext}"
+                PlaybackBytesStrategy::TranscodeCompactAudio,
+                "expected TranscodeCompactAudio for container/legacy .{ext}"
             );
         }
+    }
+
+    #[test]
+    fn default_capability_excludes_updater_default_permission() {
+        let raw = include_str!("../capabilities/default.json");
+        let parsed: serde_json::Value = serde_json::from_str(raw).unwrap();
+        let perms = parsed["permissions"]
+            .as_array()
+            .expect("permissions must be an array");
+        assert!(
+            !perms.iter().any(|p| p.as_str() == Some("updater:default")),
+            "updater:default must not be present in capabilities/default.json"
+        );
+        assert!(!raw.contains("updater:default"));
+    }
+
+    #[test]
+    fn hyprland_window_addr_validation_rejects_injection_and_accepts_hex() {
+        use super::is_valid_hyprland_window_addr;
+
+        assert!(is_valid_hyprland_window_addr("0x55a1b2c3d4e0"));
+        assert!(is_valid_hyprland_window_addr("0x1"));
+        assert!(!is_valid_hyprland_window_addr("0x"));
+        assert!(!is_valid_hyprland_window_addr("55a1b2c3"));
+        assert!(!is_valid_hyprland_window_addr("0x1234\"}) ; exec"));
+        assert!(!is_valid_hyprland_window_addr("0xzzzz"));
+        assert!(!is_valid_hyprland_window_addr(&format!(
+            "0x{}",
+            "a".repeat(33)
+        )));
+    }
+
+    #[test]
+    fn app_update_progress_payload_serializes_camel_case() {
+        use super::AppUpdateProgressEvent;
+
+        let started = serde_json::to_value(AppUpdateProgressEvent {
+            event: "started",
+            content_length: Some(Some(1024)),
+            chunk_length: None,
+            downloaded_bytes: Some(0),
+        })
+        .unwrap();
+        assert_eq!(started["event"], "started");
+        assert_eq!(started["contentLength"], 1024);
+        assert!(started.get("chunkLength").is_none());
+        assert_eq!(started["downloadedBytes"], 0);
+
+        let started_unknown_len = serde_json::to_value(AppUpdateProgressEvent {
+            event: "started",
+            content_length: Some(None),
+            chunk_length: None,
+            downloaded_bytes: Some(0),
+        })
+        .unwrap();
+        assert!(started_unknown_len.get("contentLength").unwrap().is_null());
+
+        let finished = serde_json::to_value(AppUpdateProgressEvent {
+            event: "finished",
+            content_length: None,
+            chunk_length: None,
+            downloaded_bytes: Some(1024),
+        })
+        .unwrap();
+        assert_eq!(finished["event"], "finished");
+        assert!(finished.get("contentLength").is_none());
+        assert!(finished.get("chunkLength").is_none());
+        assert_eq!(finished["downloadedBytes"], 1024);
     }
 }

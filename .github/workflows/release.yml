@@ -317,7 +317,12 @@ jobs:
           export VULKAN_SDK="$VULKAN_SDK_PREFIX"
 
           rm -rf /tmp/whisper-cpp-src /tmp/whisper-cpp-build whisper-bin-ubuntu-vulkan-x64
-          git clone --depth 1 --branch b5907 https://github.com/ggml-org/whisper.cpp.git /tmp/whisper-cpp-src
+          # Pinned ggml-org/whisper.cpp tag b5907 to verified 40-char commit SHA
+          WHISPER_CPP_COMMIT="5eaee0cc9024eb9e9a99469199920c8b7f5cb9ec"
+          git init /tmp/whisper-cpp-src
+          git -C /tmp/whisper-cpp-src fetch --depth 1 https://github.com/ggml-org/whisper.cpp.git "$WHISPER_CPP_COMMIT"
+          git -C /tmp/whisper-cpp-src checkout --detach FETCH_HEAD
+          test "$(git -C /tmp/whisper-cpp-src rev-parse HEAD)" = "$WHISPER_CPP_COMMIT"
           cmake -S /tmp/whisper-cpp-src -B /tmp/whisper-cpp-build \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_PREFIX_PATH="$VULKAN_SDK_PREFIX" \

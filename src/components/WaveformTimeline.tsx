@@ -11,25 +11,43 @@ import {
 } from "react";
 import { getDictionary, normalizeUiLanguage } from "../i18n";
 import { isTauriRuntime } from "../lib/subtitleUtils";
-import { prepareAudioWaveform, readAudioPlaybackBytes } from "../lib/tauri";
 import {
+  prepareAudioPlaybackUrl,
+  prepareAudioWaveform,
+  readAudioPlaybackBytes,
+} from "../lib/tauri";
+import {
+  DENSE_TIMELINE_DOM_CLIP_LIMIT,
   MAX_TIMELINE_ZOOM_PCT,
+  MEDIA_BIN_DRAG_MIME,
   MIN_TIMELINE_ZOOM_PCT,
   clearMediaSession,
   computeButtonZoomPct,
   computeFollowPlayheadScrollLeft,
   computeSafeCanvasSize,
+  computeVisibleTimeWindow,
   computeWheelZoomPct,
+  findClipForTime,
   findCueForTime,
   formatRulerTimestamp,
+  getEffectiveTimelineClips,
+  getTimelineClipsTotalDurationMs,
+  getVisibleCueRange,
   inferAudioMimeType,
   isAnyModalOpen,
   isTextEntryElement,
+  parseMediaBinDragPayload,
   resolveTimelineMediaState,
   shouldCaptureTimelineSpace,
+  shouldDecodeIntoWebAudio,
 } from "../lib/timelineUtils";
 import { useAppStore } from "../stores/appStore";
-import type { JobPhase, SubtitleCue } from "../types/models";
+import type {
+  JobPhase,
+  PlaybackMediaSource,
+  SubtitleCue,
+  TimelineAudioClip,
+} from "../types/models";
 
 const PROCESSING_PHASES = new Set<JobPhase>([
   "queued",
@@ -60,6 +78,14 @@ interface TrimDragState {
   contentWidthPx: number;
   previewStartMs: number;
   previewEndMs: number;
+}
+
+type PendingClipAction =
+  | { type: "reorder"; fromIdx: number; toIdx: number }
+  | { type: "remove"; clipId: string; fileName: string };
+
+interface CachedMediaSource extends PlaybackMediaSource {
+  isBlobUrl?: boolean;
 }
 
 function formatTimecode(ms: number, showHours: boolean): string {
@@ -161,6 +187,12 @@ export function WaveformTimeline() {
   const undoCueEdit = useAppStore((s) => s.undoCueEdit);
   const redoCueEdit = useAppStore((s) => s.redoCueEdit);
   const updateConfig = useAppStore((s) => s.updateConfig);
+  const addMediaToTimeline = useAppStore((s) => s.addMediaToTimeline);
+  const reorderTimelineClips = useAppStore((s) => s.reorderTimelineClips);
+  const removeTimelineClip = useAppStore((s) => s.removeTimelineClip);
+  const updateTimelineClipDuration = useAppStore(
+    (s) => s.updateTimelineClipDuration,
+  );
 
   const followPlayhead = config.followPlayhead !== false;
   const followPlayheadRef = useRef(followPlayhead);
@@ -197,41 +229,74 @@ export function WaveformTimeline() {
   const [isPlaying, setIsPlaying] = useState(false);
   const isPlayingRef = useRef(isPlaying);
   isPlayingRef.current = isPlaying;
-  const [playheadMs, setPlayheadMs] = useState(0);
-  const [audioSrcUrl, setAudioSrcUrl] = useState<string>("");
+  const [canSplitAtPlayhead, setCanSplitAtPlayhead] = useState(false);
+  const [visibleWindow, setVisibleWindow] = useState<{
+    startMs: number;
+    endMs: number;
+  }>({ startMs: 0, endMs: 0 });
   const [liveAudioDurationMs, setLiveAudioDurationMs] = useState(0);
   const [waveformVersion, setWaveformVersion] = useState(0);
   const [viewportWidth, setViewportWidth] = useState(1000);
+  const viewportWidthRef = useRef(viewportWidth);
+  viewportWidthRef.current = viewportWidth;
   const [trimDrag, setTrimDrag] = useState<TrimDragState | null>(null);
+  const trimDragRef = useRef<TrimDragState | null>(null);
+  const [isMediaDropActive, setIsMediaDropActive] = useState(false);
+  const [draggedClipIdx, setDraggedClipIdx] = useState<number | null>(null);
+  const [dropTargetClipIdx, setDropTargetClipIdx] = useState<number | null>(
+    null,
+  );
+  const [pendingClipAction, setPendingClipAction] =
+    useState<PendingClipAction | null>(null);
   const [tracks, setTracks] = useState<TrackState>({
     mp3: { muted: false, locked: false },
     original: { hidden: false, locked: false },
     prevod: { hidden: false, locked: false },
   });
 
+  // Per-clip caches for multi-clip peaks, loopback/blob URLs, and decoded AudioBuffers
+  const peaksCacheRef = useRef<
+    Map<string, { peaks: Float32Array; durationMs: number }>
+  >(new Map());
+  const mediaSourceCacheRef = useRef<Map<string, CachedMediaSource>>(new Map());
+  const webAudioBufferCacheRef = useRef<Map<string, AudioBuffer>>(new Map());
+  const clipLoadPromisesRef = useRef<Map<string, Promise<AudioBuffer | null>>>(
+    new Map(),
+  );
+
   const audioRef = useRef<HTMLAudioElement | null>(null);
-  const audioPeaksRef = useRef<Float32Array | null>(null);
   const webAudioCtxRef = useRef<AudioContext | null>(null);
-  const webAudioBufferRef = useRef<AudioBuffer | null>(null);
-  const webAudioSourceRef = useRef<AudioBufferSourceNode | null>(null);
+  const webAudioSourcesRef = useRef<AudioBufferSourceNode[]>([]);
   const webAudioGainRef = useRef<GainNode | null>(null);
-  const loadDecodePromiseRef = useRef<Promise<AudioBuffer | null> | null>(null);
   const webAudioStartCtxTimeRef = useRef(0);
-  const webAudioStartOffsetSecRef = useRef(0);
+  const webAudioStartGlobalMsRef = useRef(0);
+  const webAudioCoveredUntilMsRef = useRef(0);
   const webAudioRequestIdRef = useRef(0);
+
+  const activeHtmlClipIndexRef = useRef<number>(-1);
+  const activeHtmlClipPathRef = useRef<string>("");
+  const htmlAudioSwitchSeqRef = useRef<number>(0);
 
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const contentRef = useRef<HTMLDivElement | null>(null);
   const rulerRef = useRef<HTMLDivElement | null>(null);
-  const mp3ClipRef = useRef<HTMLDivElement | null>(null);
-  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const clipBlockElsRef = useRef<Map<string, HTMLDivElement>>(new Map());
+  const clipCanvasElsRef = useRef<Map<string, HTMLCanvasElement>>(new Map());
+  const origOverviewCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const prevOverviewCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const playheadElRef = useRef<HTMLDivElement | null>(null);
+  const timecodeCurRef = useRef<HTMLSpanElement | null>(null);
 
   const playheadRef = useRef(0);
+  const canSplitAtPlayheadRef = useRef(false);
   const segmentEndMsRef = useRef<number | null>(null);
   const scrubbingRef = useRef(false);
   const allowHtmlAudioPlaybackRef = useRef(false);
+  const pendingHtmlAudioSeekSecRef = useRef<number | null>(null);
+  const pendingHtmlAudioSeekDeadlineRef = useRef<number>(0);
   const userManualScrollDuringPlayRef = useRef(false);
   const ignoreNextScrollEventRef = useRef(false);
+  const scrollWindowRafRef = useRef<number | null>(null);
   const rafIdRef = useRef<number | null>(null);
   const lastRafTickRef = useRef<number>(0);
   const lastResetJobIdRef = useRef<string | null>(null);
@@ -247,16 +312,84 @@ export function WaveformTimeline() {
   const tracksRef = useRef(tracks);
   tracksRef.current = tracks;
 
+  const effectiveClips = useMemo<TimelineAudioClip[]>(() => {
+    const projectClips = getEffectiveTimelineClips(activeProject);
+    if (projectClips.length > 0) {
+      let cursorMs = 0;
+      return projectClips.map((clip) => {
+        const cachedDur =
+          peaksCacheRef.current.get(clip.audioPath)?.durationMs ?? 0;
+        const durationMs =
+          clip.durationMs > 0
+            ? clip.durationMs
+            : cachedDur > 0
+              ? cachedDur
+              : liveAudioDurationMs > 0 && projectClips.length === 1
+                ? liveAudioDurationMs
+                : 0;
+        const gapBeforeMs = Math.max(0, clip.gapBeforeMs || 0);
+        const timelineStartMs = cursorMs + gapBeforeMs;
+        cursorMs = timelineStartMs + durationMs;
+        return {
+          ...clip,
+          timelineStartMs,
+          durationMs,
+          gapBeforeMs,
+        };
+      });
+    }
+    if (hasAudioSource && audioPath && audioFileName) {
+      const cachedDur = peaksCacheRef.current.get(audioPath)?.durationMs ?? 0;
+      const durationMs =
+        cachedDur > 0 ? cachedDur : Math.max(liveAudioDurationMs, 0);
+      return [
+        {
+          clipId: "clip-queued-preview",
+          audioPath,
+          audioFileName,
+          timelineStartMs: 0,
+          durationMs,
+          gapBeforeMs: 0,
+        },
+      ];
+    }
+    return [];
+  }, [
+    activeProject,
+    hasAudioSource,
+    audioPath,
+    audioFileName,
+    liveAudioDurationMs,
+    waveformVersion,
+  ]);
+
+  const effectiveClipsRef = useRef(effectiveClips);
+  effectiveClipsRef.current = effectiveClips;
+
+  const cueByIdMap = useMemo(() => {
+    const map = new Map<number, SubtitleCue>();
+    for (const c of cues) {
+      map.set(c.id, c);
+    }
+    return map;
+  }, [cues]);
+
   const maxCueEndMs = useMemo(
     () => cues.reduce((max, c) => Math.max(max, c.endMs), 0),
     [cues],
   );
+  const clipsTotalDurationMs = useMemo(
+    () => getTimelineClipsTotalDurationMs(effectiveClips),
+    [effectiveClips],
+  );
   const actualAudioDurationMs = useMemo(() => {
     if (!hasLoadedProjectOrFile) return 0;
+    if (clipsTotalDurationMs > 0) return clipsTotalDurationMs;
     if (liveAudioDurationMs > 0) return liveAudioDurationMs;
     return Math.max(activeProject?.durationMs ?? 0, maxCueEndMs, 1000);
   }, [
     hasLoadedProjectOrFile,
+    clipsTotalDurationMs,
     liveAudioDurationMs,
     activeProject?.durationMs,
     maxCueEndMs,
@@ -264,6 +397,7 @@ export function WaveformTimeline() {
   const audioEndMs = useMemo(() => {
     if (!hasLoadedProjectOrFile) return 0;
     return Math.max(
+      clipsTotalDurationMs,
       activeProject?.durationMs ?? 0,
       liveAudioDurationMs,
       maxCueEndMs,
@@ -271,6 +405,7 @@ export function WaveformTimeline() {
     );
   }, [
     hasLoadedProjectOrFile,
+    clipsTotalDurationMs,
     activeProject?.durationMs,
     liveAudioDurationMs,
     maxCueEndMs,
@@ -287,11 +422,97 @@ export function WaveformTimeline() {
 
   const activeCue = useMemo(() => {
     if (cues.length === 0 || activeCueId === null) return null;
-    return cues.find((c) => c.id === activeCueId) ?? null;
-  }, [cues, activeCueId]);
+    return cueByIdMap.get(activeCueId) ?? null;
+  }, [cues.length, cueByIdMap, activeCueId]);
+
+  const updateVisibleWindow = useCallback(() => {
+    const totMs = totalMsRef.current;
+    if (!hasLoadedRef.current || totMs <= 0) {
+      setVisibleWindow((prev) =>
+        prev.startMs === 0 && prev.endMs === 0
+          ? prev
+          : { startMs: 0, endMs: 0 },
+      );
+      return;
+    }
+    const vp = viewportRef.current;
+    const vpWidth = Math.max(300, vp?.clientWidth ?? viewportWidthRef.current);
+    const contentWidthPx = vpWidth * (zoomPctRef.current / 100);
+    const next = computeVisibleTimeWindow({
+      scrollLeft: vp?.scrollLeft ?? 0,
+      viewportWidthPx: vpWidth,
+      contentWidthPx,
+      totalMs: totMs,
+    });
+    setVisibleWindow((prev) =>
+      prev.startMs === next.startMs && prev.endMs === next.endMs ? prev : next,
+    );
+  }, []);
+
+  const syncPlayheadDom = useCallback((ms: number) => {
+    const loaded = hasLoadedRef.current;
+    const totMs = totalMsRef.current;
+    const safeMs = loaded ? Math.max(0, ms) : 0;
+    const pct =
+      loaded && totMs > 0
+        ? Math.max(0, Math.min(100, (safeMs / totMs) * 100))
+        : 0;
+    if (playheadElRef.current) {
+      playheadElRef.current.style.left = `${pct}%`;
+    }
+    if (timecodeCurRef.current) {
+      timecodeCurRef.current.textContent = loaded
+        ? formatTimecode(safeMs, totMs >= 3_600_000)
+        : "00:00:00.00";
+    }
+    const hit = loaded ? findCueForTime(cuesRef.current, safeMs, false) : null;
+    const nextSplit = Boolean(
+      hit &&
+        safeMs >= hit.startMs + MIN_SPLIT_MARGIN_MS &&
+        safeMs <= hit.endMs - MIN_SPLIT_MARGIN_MS,
+    );
+    if (nextSplit !== canSplitAtPlayheadRef.current) {
+      canSplitAtPlayheadRef.current = nextSplit;
+      setCanSplitAtPlayhead(nextSplit);
+    }
+  }, []);
+
+  const applyPendingHtmlAudioSeek = useCallback((el: HTMLAudioElement) => {
+    if (!allowHtmlAudioPlaybackRef.current) {
+      return;
+    }
+    const pendingSeek = pendingHtmlAudioSeekSecRef.current;
+    if (pendingSeek === null) {
+      return;
+    }
+    const bounded =
+      Number.isFinite(el.duration) && el.duration > 0
+        ? Math.min(el.duration, pendingSeek)
+        : pendingSeek;
+    if (Math.abs(el.currentTime - bounded) <= 0.35) {
+      pendingHtmlAudioSeekSecRef.current = null;
+      return;
+    }
+    if (el.seeking) {
+      return;
+    }
+    try {
+      el.currentTime = bounded;
+      if (Math.abs(el.currentTime - bounded) <= 0.35) {
+        pendingHtmlAudioSeekSecRef.current = null;
+      }
+    } catch {
+      // Wait for loadedmetadata/canplay when media element becomes seekable
+    }
+  }, []);
 
   const detachHtmlAudioElement = useCallback((el: HTMLAudioElement | null) => {
     allowHtmlAudioPlaybackRef.current = false;
+    pendingHtmlAudioSeekSecRef.current = null;
+    pendingHtmlAudioSeekDeadlineRef.current = 0;
+    activeHtmlClipIndexRef.current = -1;
+    activeHtmlClipPathRef.current = "";
+    htmlAudioSwitchSeqRef.current += 1;
     if (el) {
       el.pause();
       if (el.hasAttribute("src") || el.src) {
@@ -319,12 +540,11 @@ export function WaveformTimeline() {
     return webAudioCtxRef.current;
   }, []);
 
-  const stopWebAudioSource = useCallback((invalidatePending = true) => {
+  const stopWebAudioSources = useCallback((invalidatePending = true) => {
     if (invalidatePending) {
       webAudioRequestIdRef.current += 1;
     }
-    const src = webAudioSourceRef.current;
-    if (src) {
+    for (const src of webAudioSourcesRef.current) {
       src.onended = null;
       try {
         src.stop();
@@ -336,8 +556,9 @@ export function WaveformTimeline() {
       } catch {
         // Ignore disconnect errors
       }
-      webAudioSourceRef.current = null;
     }
+    webAudioSourcesRef.current = [];
+    webAudioCoveredUntilMsRef.current = 0;
     if (webAudioGainRef.current) {
       try {
         webAudioGainRef.current.disconnect();
@@ -348,14 +569,28 @@ export function WaveformTimeline() {
     }
   }, []);
 
-  const startWebAudioAtOffset = useCallback(
-    async (offsetSec: number): Promise<boolean> => {
+  /**
+   * Sample-accurate multi-clip Web Audio scheduler:
+   * Schedules clip `k` at `offsetSec` and lookahead-schedules any contiguous following clips
+   * whose `AudioBuffer` is decoded onto the exact same `AudioContext` clock.
+   */
+  const startWebAudioAtGlobalMs = useCallback(
+    async (globalMs: number): Promise<boolean> => {
       const reqId = ++webAudioRequestIdRef.current;
-      let buf = webAudioBufferRef.current;
-      if (!buf && loadDecodePromiseRef.current) {
-        buf = await loadDecodePromiseRef.current;
-        if (reqId !== webAudioRequestIdRef.current || !isPlayingRef.current) {
-          return false;
+      const clips = effectiveClipsRef.current;
+      const match = findClipForTime(clips, globalMs);
+      if (!match) {
+        return false;
+      }
+
+      let buf = webAudioBufferCacheRef.current.get(match.clip.audioPath) ?? null;
+      if (!buf) {
+        const pending = clipLoadPromisesRef.current.get(match.clip.audioPath);
+        if (pending) {
+          buf = await pending;
+          if (reqId !== webAudioRequestIdRef.current || !isPlayingRef.current) {
+            return false;
+          }
         }
       }
       if (!buf || buf.duration <= 0) {
@@ -377,159 +612,305 @@ export function WaveformTimeline() {
         }
       }
 
-      stopWebAudioSource(false);
-      const source = ctx.createBufferSource();
-      source.buffer = buf;
+      stopWebAudioSources(false);
       const gain = ctx.createGain();
       gain.gain.value = tracksRef.current.mp3.muted ? 0 : 1;
-      source.connect(gain);
       gain.connect(ctx.destination);
-
-      const safeOffset = Math.max(
-        0,
-        Math.min(Math.max(0, buf.duration - 0.005), offsetSec),
-      );
-      webAudioSourceRef.current = source;
       webAudioGainRef.current = gain;
-      webAudioStartCtxTimeRef.current = ctx.currentTime;
-      webAudioStartOffsetSecRef.current = safeOffset;
-      source.onended = () => {
-        if (webAudioSourceRef.current === source) {
-          webAudioSourceRef.current = null;
+
+      const baseCtxTime = ctx.currentTime;
+      webAudioStartCtxTimeRef.current = baseCtxTime;
+      webAudioStartGlobalMsRef.current = globalMs;
+
+      const scheduled: AudioBufferSourceNode[] = [];
+      let coveredUntilMs = globalMs;
+
+      // Schedule active clip k and lookahead-schedule consecutive decoded clips seamlessly
+      for (let i = match.index; i < clips.length; i += 1) {
+        const c = clips[i];
+        const cBuf = webAudioBufferCacheRef.current.get(c.audioPath);
+        if (!cBuf || cBuf.duration <= 0) {
+          break;
         }
-      };
-      source.start(0, safeOffset);
-      return true;
+        const offsetSec =
+          i === match.index
+            ? Math.max(
+                0,
+                Math.min(
+                  Math.max(0, cBuf.duration - 0.005),
+                  match.localMs / 1000,
+                ),
+              )
+            : 0;
+        const whenSec =
+          i === match.index
+            ? baseCtxTime
+            : baseCtxTime + Math.max(0, (c.timelineStartMs - globalMs) / 1000);
+
+        const source = ctx.createBufferSource();
+        source.buffer = cBuf;
+        source.connect(gain);
+        source.onended = () => {
+          webAudioSourcesRef.current = webAudioSourcesRef.current.filter(
+            (s) => s !== source,
+          );
+        };
+        source.start(whenSec, offsetSec);
+        scheduled.push(source);
+
+        const cDurMs =
+          c.durationMs > 0 ? c.durationMs : Math.round(cBuf.duration * 1000);
+        coveredUntilMs = Math.max(coveredUntilMs, c.timelineStartMs + cDurMs);
+      }
+
+      webAudioSourcesRef.current = scheduled;
+      webAudioCoveredUntilMsRef.current = coveredUntilMs;
+      return scheduled.length > 0;
     },
-    [ensureAudioContext, stopWebAudioSource],
+    [ensureAudioContext, stopWebAudioSources],
   );
 
-  // BUG-M2 + MPRIS guard: Ensure AudioContext, fallback <audio>, and MediaSession are cleaned up on unmount
+  // Clean up all caches, blob URLs, AudioContext, and <audio> on unmount
   useEffect(() => {
     clearMediaSession();
     return () => {
-      stopWebAudioSource();
+      if (scrollWindowRafRef.current !== null) {
+        window.cancelAnimationFrame(scrollWindowRafRef.current);
+        scrollWindowRafRef.current = null;
+      }
+      stopWebAudioSources();
       detachHtmlAudioElement(audioRef.current);
+      for (const cached of mediaSourceCacheRef.current.values()) {
+        if (cached.isBlobUrl && cached.streamUrl) {
+          URL.revokeObjectURL(cached.streamUrl);
+        }
+      }
+      mediaSourceCacheRef.current.clear();
       if (webAudioCtxRef.current) {
         void webAudioCtxRef.current.close().catch(() => {});
         webAudioCtxRef.current = null;
       }
     };
-  }, [stopWebAudioSource, detachHtmlAudioElement]);
+  }, [stopWebAudioSources, detachHtmlAudioElement]);
 
-  // Workstream 6 + SEC-H1: Load lightweight Rust waveform peaks + zero-Base64 binary Web Audio / blob playback
+  // Prepare Rust waveform peaks + playback URL / Web Audio decode per unique clip audioPath
+  const clipPathsKey = useMemo(
+    () =>
+      Array.from(new Set(effectiveClips.map((c) => c.audioPath)))
+        .sort()
+        .join("\0"),
+    [effectiveClips],
+  );
+
   useEffect(() => {
     let active = true;
-    let createdBlobUrl = "";
 
-    stopWebAudioSource();
-    detachHtmlAudioElement(audioRef.current);
-    webAudioBufferRef.current = null;
-    loadDecodePromiseRef.current = null;
-    audioPeaksRef.current = null;
-    setLiveAudioDurationMs(0);
-    setAudioSrcUrl("");
-    setWaveformVersion((v) => v + 1);
-
-    if (!hasAudioSource || !audioPath) {
+    if (!hasAudioSource || effectiveClips.length === 0) {
+      stopWebAudioSources();
+      detachHtmlAudioElement(audioRef.current);
+      setLiveAudioDurationMs(0);
+      setWaveformVersion((v) => v + 1);
       return;
     }
 
-    const decodeIntoWebAudio = async (
-      rawBuf: ArrayBuffer,
-    ): Promise<AudioBuffer | null> => {
-      const ctx = ensureAudioContext();
-      if (!ctx) return null;
-      try {
-        const decoded = await ctx.decodeAudioData(rawBuf.slice(0));
-        if (!active) return null;
-        webAudioBufferRef.current = decoded;
-        if (decoded.duration > 0) {
-          const decodedMs = Math.round(decoded.duration * 1000);
-          setLiveAudioDurationMs((prev) => (prev > 0 ? prev : decodedMs));
-        }
-        return decoded;
-      } catch (err) {
-        console.warn("[WaveformTimeline] Web Audio decodeAudioData failed", err);
-        return null;
+    const prepareClipPath = (clip: TimelineAudioClip) => {
+      const targetPath = clip.audioPath;
+      if (clipLoadPromisesRef.current.has(targetPath)) {
+        return;
       }
-    };
 
-    const loadPromise = (async (): Promise<AudioBuffer | null> => {
-      try {
-        const preview = await prepareAudioWaveform(
-          audioPath,
-          WAVEFORM_TARGET_BUCKETS,
-        );
-        if (!active) return null;
-
-        audioPeaksRef.current = Float32Array.from(preview.peaks);
-        if (preview.durationMs > 0) {
-          setLiveAudioDurationMs(preview.durationMs);
-        }
-        setWaveformVersion((v) => v + 1);
-
-        if (isTauriRuntime()) {
-          try {
-            const rawBuf = await readAudioPlaybackBytes(preview.canonicalPath);
-            if (!active) return null;
-            const mimeType = inferAudioMimeType(preview.canonicalPath, rawBuf);
-            const blob = new Blob([rawBuf], { type: mimeType });
-            createdBlobUrl = URL.createObjectURL(blob);
-            setAudioSrcUrl(createdBlobUrl);
-            return await decodeIntoWebAudio(rawBuf);
-          } catch (err) {
-            if (!active) return null;
-            console.warn(
-              "[WaveformTimeline] Binary playback fallback triggered",
-              err,
-            );
-            const assetUrl = convertFileSrc(preview.canonicalPath);
-            if (!assetUrl.startsWith("asset://")) {
-              setAudioSrcUrl(assetUrl);
+      const decodeIntoWebAudio = async (
+        rawBuf: ArrayBuffer,
+      ): Promise<AudioBuffer | null> => {
+        const ctx = ensureAudioContext();
+        if (!ctx) return null;
+        try {
+          const decoded = await ctx.decodeAudioData(rawBuf.slice(0));
+          if (!active) return null;
+          webAudioBufferCacheRef.current.set(targetPath, decoded);
+          if (decoded.duration > 0) {
+            const decodedMs = Math.round(decoded.duration * 1000);
+            const existingPeaks = peaksCacheRef.current.get(targetPath);
+            if (existingPeaks && existingPeaks.durationMs <= 0) {
+              peaksCacheRef.current.set(targetPath, {
+                ...existingPeaks,
+                durationMs: decodedMs,
+              });
             }
-            return null;
+            if (effectiveClipsRef.current.length === 1) {
+              setLiveAudioDurationMs((prev) => (prev > 0 ? prev : decodedMs));
+            }
           }
+          return decoded;
+        } catch (err) {
+          console.warn(
+            "[WaveformTimeline] Web Audio decodeAudioData failed",
+            err,
+          );
+          return null;
         }
+      };
 
-        const rawBuf = buildDemoWavBuffer(
-          preview.durationMs || audioEndMsRef.current || 24000,
-          cuesRef.current,
-        );
-        const blob = new Blob([rawBuf], { type: "audio/wav" });
-        createdBlobUrl = URL.createObjectURL(blob);
-        setAudioSrcUrl(createdBlobUrl);
-        return await decodeIntoWebAudio(rawBuf);
-      } catch (err) {
-        if (!active) return null;
-        console.warn(
-          "[WaveformTimeline] Waveform/audio preparation failed",
-          err,
-        );
-        if (!isTauriRuntime()) {
+      const promise = (async (): Promise<AudioBuffer | null> => {
+        try {
+          const preview = await prepareAudioWaveform(
+            targetPath,
+            WAVEFORM_TARGET_BUCKETS,
+          );
+          if (!active) return null;
+
+          peaksCacheRef.current.set(targetPath, {
+            peaks: Float32Array.from(preview.peaks),
+            durationMs: preview.durationMs,
+          });
+          if (preview.durationMs > 0) {
+            if (effectiveClipsRef.current.length === 1) {
+              setLiveAudioDurationMs(preview.durationMs);
+            }
+            for (const c of effectiveClipsRef.current) {
+              if (c.audioPath === targetPath && c.durationMs <= 0) {
+                updateTimelineClipDuration(c.clipId, preview.durationMs);
+              }
+            }
+          }
+          setWaveformVersion((v) => v + 1);
+
+          if (isTauriRuntime()) {
+            try {
+              const source = await prepareAudioPlaybackUrl(
+                preview.canonicalPath,
+              );
+              if (!active) return null;
+              mediaSourceCacheRef.current.set(targetPath, source);
+
+              if (
+                !source.canUseWebAudio ||
+                !shouldDecodeIntoWebAudio({
+                  durationMs: preview.durationMs || audioEndMsRef.current,
+                  byteLength: source.byteLength,
+                })
+              ) {
+                // Long/large clips stream via loopback HTTP Range URL
+                return null;
+              }
+
+              const rawBuf = await readAudioPlaybackBytes(
+                preview.canonicalPath,
+              );
+              if (!active) return null;
+              return await decodeIntoWebAudio(rawBuf);
+            } catch (streamErr) {
+              if (!active) return null;
+              console.warn(
+                "[WaveformTimeline] Loopback playback preparation failed, falling back to binary IPC",
+                streamErr,
+              );
+              try {
+                const rawBuf = await readAudioPlaybackBytes(
+                  preview.canonicalPath,
+                );
+                if (!active) return null;
+                const mimeType = inferAudioMimeType(
+                  preview.canonicalPath,
+                  rawBuf,
+                );
+                const blob = new Blob([rawBuf], { type: mimeType });
+                const blobUrl = URL.createObjectURL(blob);
+                mediaSourceCacheRef.current.set(targetPath, {
+                  streamUrl: blobUrl,
+                  mimeType,
+                  byteLength: rawBuf.byteLength,
+                  canUseWebAudio: false,
+                  isBlobUrl: true,
+                });
+
+                if (
+                  !shouldDecodeIntoWebAudio({
+                    durationMs: preview.durationMs || audioEndMsRef.current,
+                    byteLength: rawBuf.byteLength,
+                  })
+                ) {
+                  return null;
+                }
+                return await decodeIntoWebAudio(rawBuf);
+              } catch (err) {
+                if (!active) return null;
+                console.warn(
+                  "[WaveformTimeline] Binary playback fallback triggered",
+                  err,
+                );
+                const assetUrl = convertFileSrc(preview.canonicalPath);
+                if (!assetUrl.startsWith("asset://")) {
+                  mediaSourceCacheRef.current.set(targetPath, {
+                    streamUrl: assetUrl,
+                    mimeType: inferAudioMimeType(preview.canonicalPath),
+                    byteLength: 0,
+                    canUseWebAudio: false,
+                  });
+                }
+                return null;
+              }
+            }
+          }
+
           const rawBuf = buildDemoWavBuffer(
-            audioEndMsRef.current || 24000,
+            preview.durationMs || clip.durationMs || 24000,
             cuesRef.current,
           );
           const blob = new Blob([rawBuf], { type: "audio/wav" });
-          createdBlobUrl = URL.createObjectURL(blob);
-          setAudioSrcUrl(createdBlobUrl);
+          const blobUrl = URL.createObjectURL(blob);
+          mediaSourceCacheRef.current.set(targetPath, {
+            streamUrl: blobUrl,
+            mimeType: "audio/wav",
+            byteLength: rawBuf.byteLength,
+            canUseWebAudio: true,
+            isBlobUrl: true,
+          });
           return await decodeIntoWebAudio(rawBuf);
+        } catch (err) {
+          if (!active) return null;
+          console.warn(
+            "[WaveformTimeline] Waveform/audio preparation failed",
+            err,
+          );
+          if (!isTauriRuntime()) {
+            const rawBuf = buildDemoWavBuffer(
+              clip.durationMs || 24000,
+              cuesRef.current,
+            );
+            const blob = new Blob([rawBuf], { type: "audio/wav" });
+            const blobUrl = URL.createObjectURL(blob);
+            mediaSourceCacheRef.current.set(targetPath, {
+              streamUrl: blobUrl,
+              mimeType: "audio/wav",
+              byteLength: rawBuf.byteLength,
+              canUseWebAudio: true,
+              isBlobUrl: true,
+            });
+            return await decodeIntoWebAudio(rawBuf);
+          }
+          return null;
         }
-        return null;
-      }
-    })();
+      })();
 
-    loadDecodePromiseRef.current = loadPromise;
+      clipLoadPromisesRef.current.set(targetPath, promise);
+    };
+
+    for (const clip of effectiveClips) {
+      prepareClipPath(clip);
+    }
 
     return () => {
       active = false;
-      stopWebAudioSource();
-      if (createdBlobUrl) {
-        URL.revokeObjectURL(createdBlobUrl);
-      }
     };
-  }, [hasAudioSource, audioPath, ensureAudioContext, stopWebAudioSource]);
+  }, [
+    hasAudioSource,
+    clipPathsKey,
+    ensureAudioContext,
+    stopWebAudioSources,
+    detachHtmlAudioElement,
+    updateTimelineClipDuration,
+  ]);
 
   // Sync mute state onto both <audio> and Web Audio GainNode
   useEffect(() => {
@@ -541,16 +922,80 @@ export function WaveformTimeline() {
     }
   }, [tracks.mp3.muted]);
 
+  const startHtmlAudioForClip = useCallback(
+    (clipIdx: number, localMs: number): Promise<boolean> => {
+      const clips = effectiveClipsRef.current;
+      const clip = clips[clipIdx];
+      const audioEl = audioRef.current;
+      if (!clip || !audioEl) {
+        return Promise.resolve(false);
+      }
+      const cached = mediaSourceCacheRef.current.get(clip.audioPath);
+      const srcUrl = cached?.streamUrl ?? "";
+      if (!srcUrl) {
+        return Promise.resolve(false);
+      }
+
+      const switchSeq = ++htmlAudioSwitchSeqRef.current;
+      activeHtmlClipIndexRef.current = clipIdx;
+      activeHtmlClipPathRef.current = clip.audioPath;
+      allowHtmlAudioPlaybackRef.current = true;
+
+      try {
+        if (audioEl.src !== srcUrl || audioEl.error) {
+          audioEl.src = srcUrl;
+          audioEl.load();
+        }
+        const targetSec = Math.max(0, localMs / 1000);
+        pendingHtmlAudioSeekSecRef.current = targetSec > 0.05 ? targetSec : null;
+        pendingHtmlAudioSeekDeadlineRef.current =
+          targetSec > 0.05 ? performance.now() + 1500 : 0;
+        if (audioEl.readyState >= 1) {
+          applyPendingHtmlAudioSeek(audioEl);
+        }
+        audioEl.muted = tracksRef.current.mp3.muted;
+        const playPromise = audioEl.play();
+        if (playPromise && typeof playPromise.then === "function") {
+          return playPromise
+            .then(() => {
+              if (
+                switchSeq !== htmlAudioSwitchSeqRef.current ||
+                !isPlayingRef.current
+              ) {
+                detachHtmlAudioElement(audioEl);
+                return false;
+              }
+              if (audioEl.readyState >= 1) {
+                applyPendingHtmlAudioSeek(audioEl);
+              }
+              return true;
+            })
+            .catch((err) => {
+              console.warn("[WaveformTimeline] <audio> play() failed", err);
+              detachHtmlAudioElement(audioEl);
+              return false;
+            });
+        }
+        return Promise.resolve(true);
+      } catch (err) {
+        console.warn("[WaveformTimeline] <audio> playback threw", err);
+        detachHtmlAudioElement(audioEl);
+        return Promise.resolve(false);
+      }
+    },
+    [applyPendingHtmlAudioSeek, detachHtmlAudioElement],
+  );
+
   const seekPlayhead = useCallback(
     (ms: number, syncCue = true) => {
       if (!hasLoadedRef.current) {
         playheadRef.current = 0;
-        setPlayheadMs(0);
+        syncPlayheadDom(0);
         return;
       }
       const clamped = Math.max(0, Math.min(audioEndMsRef.current, ms));
       playheadRef.current = clamped;
-      setPlayheadMs(clamped);
+      syncPlayheadDom(clamped);
 
       if (syncCue) {
         const matched = findCueForTime(cuesRef.current, clamped, false);
@@ -561,35 +1006,55 @@ export function WaveformTimeline() {
         }
       }
 
-      if (
-        isPlayingRef.current &&
-        hasAudioSource &&
-        webAudioBufferRef.current &&
-        webAudioSourceRef.current
-      ) {
-        void startWebAudioAtOffset(clamped / 1000);
-      }
-
-      if (
-        allowHtmlAudioPlaybackRef.current &&
-        audioRef.current &&
-        audioSrcUrl &&
-        audioRef.current.src
-      ) {
-        try {
-          if (
-            !Number.isFinite(audioRef.current.duration) ||
-            audioRef.current.duration > 0
-          ) {
-            audioRef.current.currentTime = clamped / 1000;
+      if (isPlayingRef.current && hasAudioSource) {
+        const match = findClipForTime(effectiveClipsRef.current, clamped);
+        if (match && webAudioBufferCacheRef.current.has(match.clip.audioPath)) {
+          if (allowHtmlAudioPlaybackRef.current) {
+            detachHtmlAudioElement(audioRef.current);
           }
-        } catch {
-          // Ignore seek errors before metadata
+          void startWebAudioAtGlobalMs(clamped);
+        } else if (
+          match &&
+          allowHtmlAudioPlaybackRef.current &&
+          audioRef.current
+        ) {
+          if (match.index !== activeHtmlClipIndexRef.current) {
+            void startHtmlAudioForClip(match.index, match.localMs);
+          } else {
+            const targetSec = match.localMs / 1000;
+            pendingHtmlAudioSeekSecRef.current = targetSec;
+            pendingHtmlAudioSeekDeadlineRef.current = performance.now() + 1500;
+            if (audioRef.current.readyState >= 1) {
+              applyPendingHtmlAudioSeek(audioRef.current);
+            }
+          }
         }
       }
     },
-    [audioSrcUrl, hasAudioSource, setActiveCueId, startWebAudioAtOffset],
+    [
+      hasAudioSource,
+      setActiveCueId,
+      startWebAudioAtGlobalMs,
+      startHtmlAudioForClip,
+      detachHtmlAudioElement,
+      syncPlayheadDom,
+      applyPendingHtmlAudioSeek,
+    ],
   );
+
+  // Keep playhead DOM + visible cue window synced when cues/duration/zoom/viewport update
+  useLayoutEffect(() => {
+    syncPlayheadDom(playheadRef.current);
+    updateVisibleWindow();
+  }, [
+    hasLoadedProjectOrFile,
+    totalMs,
+    viewportWidth,
+    zoomPct,
+    cues,
+    syncPlayheadDom,
+    updateVisibleWindow,
+  ]);
 
   // When switching projects or clearing to empty state, stop playback & reset playhead
   useEffect(() => {
@@ -615,17 +1080,22 @@ export function WaveformTimeline() {
     lastResetPhaseRef.current = currentPhase;
     lastResetCueCountRef.current = cues.length;
 
+    if (jobChanged) {
+      setPendingClipAction(null);
+    }
+
     if (jobChanged || completedNow) {
       setIsPlaying(false);
       segmentEndMsRef.current = null;
-      stopWebAudioSource();
+      stopWebAudioSources();
       suspendWebAudioContext();
       detachHtmlAudioElement(audioRef.current);
       playheadRef.current = 0;
-      setPlayheadMs(0);
+      syncPlayheadDom(0);
       if (viewportRef.current) {
         viewportRef.current.scrollLeft = 0;
       }
+      updateVisibleWindow();
       const zeroCue = findCueForTime(cuesRef.current, 0, false);
       const nextCueId = zeroCue ? zeroCue.id : null;
       activeCueIdRef.current = nextCueId;
@@ -648,9 +1118,11 @@ export function WaveformTimeline() {
     selectedQueueItem?.phase,
     cues.length,
     setActiveCueId,
-    stopWebAudioSource,
+    stopWebAudioSources,
     suspendWebAudioContext,
     detachHtmlAudioElement,
+    syncPlayheadDom,
+    updateVisibleWindow,
   ]);
 
   // Handle external playbackRequest (e.g. playCueSegment)
@@ -681,14 +1153,14 @@ export function WaveformTimeline() {
     setActiveCueId,
   ]);
 
-  // Playback loop (Web Audio primary + lazy blob/<audio> fallback + rAF clock fallback)
+  // Seamless multi-clip playback loop (Web Audio lookahead + Range <audio> clip switching + rAF fallback)
   useEffect(() => {
     if (!isPlaying || !hasLoadedProjectOrFile) {
       if (rafIdRef.current !== null) {
         window.cancelAnimationFrame(rafIdRef.current);
         rafIdRef.current = null;
       }
-      stopWebAudioSource();
+      stopWebAudioSources();
       suspendWebAudioContext();
       detachHtmlAudioElement(audioRef.current);
       return;
@@ -696,6 +1168,7 @@ export function WaveformTimeline() {
 
     let cancelled = false;
     let clockSource: "webaudio" | "audio" | "raf" = "raf";
+    let switchingSource = false;
 
     const syncEditorToPlayhead = (ms: number) => {
       const list = cuesRef.current;
@@ -733,9 +1206,45 @@ export function WaveformTimeline() {
         viewportWidthPx: vpWidth,
         currentScrollLeft: vp.scrollLeft,
       });
-      if (nextScrollLeft !== null && Math.abs(nextScrollLeft - vp.scrollLeft) > 1) {
+      if (
+        nextScrollLeft !== null &&
+        Math.abs(nextScrollLeft - vp.scrollLeft) > 1
+      ) {
         ignoreNextScrollEventRef.current = true;
         vp.scrollLeft = nextScrollLeft;
+        updateVisibleWindow();
+      }
+    };
+
+    const activateClipClock = async (globalMs: number) => {
+      if (cancelled || switchingSource) return;
+      switchingSource = true;
+      try {
+        if (!hasAudioSource) {
+          clockSource = "raf";
+          return;
+        }
+        const clips = effectiveClipsRef.current;
+        const match = findClipForTime(clips, globalMs);
+        if (!match) {
+          stopWebAudioSources();
+          detachHtmlAudioElement(audioRef.current);
+          clockSource = "raf";
+          return;
+        }
+        const okWeb = await startWebAudioAtGlobalMs(globalMs);
+        if (cancelled) return;
+        if (okWeb) {
+          detachHtmlAudioElement(audioRef.current);
+          clockSource = "webaudio";
+          return;
+        }
+        stopWebAudioSources();
+        const okHtml = await startHtmlAudioForClip(match.index, match.localMs);
+        if (cancelled) return;
+        clockSource = okHtml ? "audio" : "raf";
+      } finally {
+        switchingSource = false;
       }
     };
 
@@ -748,22 +1257,73 @@ export function WaveformTimeline() {
         const dt = Math.max(0, now - lastRafTickRef.current);
         lastRafTickRef.current = now;
 
+        const clips = effectiveClipsRef.current;
         let nextMs: number;
+
         if (
           clockSource === "webaudio" &&
           webAudioCtxRef.current &&
-          webAudioSourceRef.current
+          webAudioSourcesRef.current.length > 0
         ) {
-          const elapsedSec = Math.max(
+          const elapsedMs = Math.max(
             0,
-            webAudioCtxRef.current.currentTime -
-              webAudioStartCtxTimeRef.current,
+            (webAudioCtxRef.current.currentTime -
+              webAudioStartCtxTimeRef.current) *
+              1000,
           );
-          nextMs = (webAudioStartOffsetSecRef.current + elapsedSec) * 1000;
+          nextMs = webAudioStartGlobalMsRef.current + elapsedMs;
+          // If sequence mixes short (Web Audio) -> long (Range <audio>), hand off at boundary
+          if (
+            nextMs >= webAudioCoveredUntilMsRef.current - 10 &&
+            nextMs < audioEndMsRef.current - 20 &&
+            !switchingSource
+          ) {
+            const nextMatch = findClipForTime(clips, nextMs + 25);
+            if (nextMatch) {
+              void activateClipClock(nextMs);
+            }
+          }
         } else if (clockSource === "audio" && audioRef.current) {
-          nextMs = audioRef.current.currentTime * 1000;
+          if (
+            pendingHtmlAudioSeekSecRef.current !== null &&
+            now >= pendingHtmlAudioSeekDeadlineRef.current
+          ) {
+            pendingHtmlAudioSeekSecRef.current = null;
+          }
+          const awaitingSeek =
+            (pendingHtmlAudioSeekSecRef.current !== null &&
+              now < pendingHtmlAudioSeekDeadlineRef.current) ||
+            audioRef.current.seeking;
+          const activeClip = clips[activeHtmlClipIndexRef.current];
+          if (!activeClip) {
+            nextMs = playheadRef.current + dt;
+          } else if (awaitingSeek) {
+            nextMs = playheadRef.current;
+          } else {
+            nextMs =
+              activeClip.timelineStartMs + audioRef.current.currentTime * 1000;
+            const activeClipEnd =
+              activeClip.timelineStartMs + Math.max(0, activeClip.durationMs);
+            if (
+              activeClip.durationMs > 0 &&
+              nextMs >= activeClipEnd - 20 &&
+              activeHtmlClipIndexRef.current + 1 < clips.length &&
+              !switchingSource
+            ) {
+              const nextClip = clips[activeHtmlClipIndexRef.current + 1];
+              nextMs = nextClip.timelineStartMs;
+              void activateClipClock(nextClip.timelineStartMs);
+            }
+          }
         } else {
           nextMs = playheadRef.current + dt;
+          // If advancing through an explicit silence gap, start next clip upon reaching it
+          if (hasAudioSource && !switchingSource) {
+            const entered = findClipForTime(clips, nextMs);
+            if (entered) {
+              void activateClipClock(nextMs);
+            }
+          }
         }
 
         const segEnd = segmentEndMsRef.current;
@@ -774,10 +1334,10 @@ export function WaveformTimeline() {
 
         if (nextMs >= limit) {
           playheadRef.current = limit;
-          setPlayheadMs(limit);
+          syncPlayheadDom(limit);
           syncEditorToPlayhead(limit);
           segmentEndMsRef.current = null;
-          stopWebAudioSource();
+          stopWebAudioSources();
           suspendWebAudioContext();
           detachHtmlAudioElement(audioRef.current);
           setIsPlaying(false);
@@ -785,7 +1345,7 @@ export function WaveformTimeline() {
         }
 
         playheadRef.current = nextMs;
-        setPlayheadMs(nextMs);
+        syncPlayheadDom(nextMs);
         syncEditorToPlayhead(nextMs);
         syncViewportScrollToPlayhead(nextMs);
         rafIdRef.current = window.requestAnimationFrame(tick);
@@ -794,70 +1354,11 @@ export function WaveformTimeline() {
       rafIdRef.current = window.requestAnimationFrame(tick);
     };
 
-    const runAudioElementFallback = () => {
-      const audioEl = audioRef.current;
-      if (hasAudioSource && audioSrcUrl && audioEl && !audioEl.error) {
-        try {
-          allowHtmlAudioPlaybackRef.current = true;
-          if (audioEl.src !== audioSrcUrl) {
-            audioEl.src = audioSrcUrl;
-            audioEl.load();
-          }
-          audioEl.currentTime = playheadRef.current / 1000;
-          audioEl.muted = tracksRef.current.mp3.muted;
-          const playPromise = audioEl.play();
-          if (playPromise && typeof playPromise.then === "function") {
-            playPromise
-              .then(() => {
-                if (!cancelled) {
-                  clockSource = "audio";
-                  startClock();
-                } else {
-                  detachHtmlAudioElement(audioEl);
-                }
-              })
-              .catch((err) => {
-                console.warn("[WaveformTimeline] <audio> play() failed", err);
-                detachHtmlAudioElement(audioEl);
-                if (!cancelled) {
-                  clockSource = "raf";
-                  startClock();
-                }
-              });
-            return;
-          }
-          clockSource = "audio";
-          startClock();
-          return;
-        } catch (err) {
-          console.warn("[WaveformTimeline] <audio> playback threw", err);
-          detachHtmlAudioElement(audioEl);
-        }
+    void activateClipClock(playheadRef.current).then(() => {
+      if (!cancelled) {
+        startClock();
       }
-      clockSource = "raf";
-      startClock();
-    };
-
-    if (hasAudioSource) {
-      void startWebAudioAtOffset(playheadRef.current / 1000).then((ok) => {
-        if (cancelled) {
-          if (ok) {
-            stopWebAudioSource();
-            suspendWebAudioContext();
-          }
-          return;
-        }
-        if (ok) {
-          clockSource = "webaudio";
-          startClock();
-        } else {
-          runAudioElementFallback();
-        }
-      });
-    } else {
-      clockSource = "raf";
-      startClock();
-    }
+    });
 
     return () => {
       cancelled = true;
@@ -865,7 +1366,7 @@ export function WaveformTimeline() {
         window.cancelAnimationFrame(rafIdRef.current);
         rafIdRef.current = null;
       }
-      stopWebAudioSource();
+      stopWebAudioSources();
       suspendWebAudioContext();
       detachHtmlAudioElement(audioRef.current);
     };
@@ -873,13 +1374,16 @@ export function WaveformTimeline() {
     isPlaying,
     hasLoadedProjectOrFile,
     hasAudioSource,
-    audioSrcUrl,
+    clipPathsKey,
     activeProject?.durationMs,
     setActiveCueId,
-    startWebAudioAtOffset,
-    stopWebAudioSource,
+    startWebAudioAtGlobalMs,
+    startHtmlAudioForClip,
+    stopWebAudioSources,
     suspendWebAudioContext,
     detachHtmlAudioElement,
+    syncPlayheadDom,
+    updateVisibleWindow,
   ]);
 
   const togglePlayTimeline = useCallback(() => {
@@ -998,70 +1502,86 @@ export function WaveformTimeline() {
       0,
       anchor.timeRatio * newContentWidth - anchor.cursorX,
     );
-  }, [zoomPct]);
+    updateVisibleWindow();
+  }, [zoomPct, updateVisibleWindow]);
 
-  // Draw HiDPI Waveform Canvas from real Rust peaks only (zero fake procedural waves on empty/subtitle-only states)
+  // Draw HiDPI Waveform Canvas for every audio clip block from real Rust peaks
   const drawWaveform = useCallback(() => {
-    const canvas = canvasRef.current;
-    const parent = mp3ClipRef.current;
-    if (!canvas || !parent || !hasAudioSource) return;
+    if (!hasAudioSource) return;
 
-    const rect = parent.getBoundingClientRect();
-    const width = Math.max(1, Math.floor(rect.width));
-    const height = Math.max(1, Math.floor(rect.height));
-    const dpr = window.devicePixelRatio || 1;
-    const { backingWidth, backingHeight, scaleX, scaleY } =
-      computeSafeCanvasSize(width, height, dpr);
+    for (const clip of effectiveClips) {
+      const canvas = clipCanvasElsRef.current.get(clip.clipId);
+      const parent = clipBlockElsRef.current.get(clip.clipId);
+      if (!canvas || !parent) continue;
 
-    canvas.width = backingWidth;
-    canvas.height = backingHeight;
+      const rect = parent.getBoundingClientRect();
+      const width = Math.max(1, Math.floor(rect.width));
+      const height = Math.max(1, Math.floor(rect.height));
+      const dpr = window.devicePixelRatio || 1;
+      const { backingWidth, backingHeight, scaleX, scaleY } =
+        computeSafeCanvasSize(width, height, dpr);
 
-    const ctx = canvas.getContext("2d");
-    if (!ctx) return;
-    ctx.setTransform(scaleX, 0, 0, scaleY, 0, 0);
-    ctx.clearRect(0, 0, width, height);
+      canvas.width = backingWidth;
+      canvas.height = backingHeight;
 
-    const midY = height / 2;
-    ctx.fillStyle = "rgba(56, 189, 248, 0.14)";
-    ctx.fillRect(0, midY - 0.5, width, 1);
+      const ctx = canvas.getContext("2d");
+      if (!ctx) continue;
+      ctx.setTransform(scaleX, 0, 0, scaleY, 0, 0);
+      ctx.clearRect(0, 0, width, height);
 
-    const peaks = audioPeaksRef.current;
-    if (!peaks || peaks.length === 0) {
-      return;
-    }
+      const midY = height / 2;
+      ctx.fillStyle = "rgba(56, 189, 248, 0.14)";
+      ctx.fillRect(0, midY - 0.5, width, 1);
 
-    const stepX = 3;
-    const barW = 2;
-    const maxHalf = Math.max(4, height * 0.41);
-
-    for (let x = 2; x < width - 2; x += stepX) {
-      const frac0 = x / width;
-      const frac1 = (x + stepX) / width;
-      const b0 = Math.max(0, Math.floor(frac0 * peaks.length));
-      const b1 = Math.min(
-        peaks.length,
-        Math.max(b0 + 1, Math.floor(frac1 * peaks.length)),
-      );
-
-      let amp = 0;
-      for (let b = b0; b < b1; b += 1) {
-        if (peaks[b] > amp) {
-          amp = peaks[b];
-        }
+      const cached = peaksCacheRef.current.get(clip.audioPath);
+      const peaks = cached?.peaks;
+      if (!peaks || peaks.length === 0) {
+        continue;
       }
 
-      const tMs = frac0 * actualAudioDurationMs;
-      const inCue =
-        cues.length > 0 && cues.some((c) => tMs >= c.startMs && tMs <= c.endMs);
-      ctx.fillStyle =
-        cues.length === 0 || inCue
-          ? "rgba(56, 189, 248, 0.85)"
-          : "rgba(56, 189, 248, 0.42)";
+      const clipDur =
+        clip.durationMs > 0
+          ? clip.durationMs
+          : cached.durationMs > 0
+            ? cached.durationMs
+            : actualAudioDurationMs;
+      const stepX = 3;
+      const barW = 2;
+      const maxHalf = Math.max(4, height * 0.41);
+      let cueCursor = 0;
 
-      const barH = Math.max(2, amp * maxHalf * 2);
-      ctx.fillRect(x, midY - barH / 2, barW, barH);
+      for (let x = 2; x < width - 2; x += stepX) {
+        const frac0 = x / width;
+        const frac1 = (x + stepX) / width;
+        const b0 = Math.max(0, Math.floor(frac0 * peaks.length));
+        const b1 = Math.min(
+          peaks.length,
+          Math.max(b0 + 1, Math.floor(frac1 * peaks.length)),
+        );
+
+        let amp = 0;
+        for (let b = b0; b < b1; b += 1) {
+          if (peaks[b] > amp) {
+            amp = peaks[b];
+          }
+        }
+
+        const tMs = clip.timelineStartMs + frac0 * clipDur;
+        while (cueCursor < cues.length && cues[cueCursor].endMs < tMs) {
+          cueCursor += 1;
+        }
+        const inCue =
+          cueCursor < cues.length && tMs >= cues[cueCursor].startMs;
+        ctx.fillStyle =
+          cues.length === 0 || inCue
+            ? "rgba(56, 189, 248, 0.85)"
+            : "rgba(56, 189, 248, 0.42)";
+
+        const barH = Math.max(2, amp * maxHalf * 2);
+        ctx.fillRect(x, midY - barH / 2, barW, barH);
+      }
     }
-  }, [hasAudioSource, cues, actualAudioDurationMs, waveformVersion]);
+  }, [hasAudioSource, effectiveClips, cues, actualAudioDurationMs, waveformVersion]);
 
   useEffect(() => {
     if (!hasAudioSource) return;
@@ -1070,15 +1590,15 @@ export function WaveformTimeline() {
   }, [hasAudioSource, drawWaveform, zoomPct, viewportWidth]);
 
   useEffect(() => {
-    if (!hasAudioSource) return;
-    const clipEl = mp3ClipRef.current;
-    if (!clipEl || typeof ResizeObserver === "undefined") return;
+    if (!hasAudioSource || typeof ResizeObserver === "undefined") return;
     const ro = new ResizeObserver(() => {
       window.requestAnimationFrame(drawWaveform);
     });
-    ro.observe(clipEl);
+    for (const el of clipBlockElsRef.current.values()) {
+      ro.observe(el);
+    }
     return () => ro.disconnect();
-  }, [hasAudioSource, drawWaveform]);
+  }, [hasAudioSource, effectiveClips, drawWaveform]);
 
   // Global keyboard shortcuts (capture phase so Space/Shift+Space exclusively drives timeline transport)
   useEffect(() => {
@@ -1087,6 +1607,7 @@ export function WaveformTimeline() {
       if (
         shouldCaptureTimelineSpace({
           code: e.code,
+          key: e.key,
           ctrlKey: e.ctrlKey,
           metaKey: e.metaKey,
           altKey: e.altKey,
@@ -1109,10 +1630,11 @@ export function WaveformTimeline() {
       const keyLower = e.key.toLowerCase();
       const inEditable = isTextEntryElement(e.target);
 
-      // Exclusive NLE-grade Space / Shift+Space capture (even when a button is focused or timeline is empty)
+      // Exclusive NLE-grade Space / Shift+Space capture (hardware + synthetic/on-screen keyboards)
       if (
         shouldCaptureTimelineSpace({
           code: e.code,
+          key: e.key,
           ctrlKey: e.ctrlKey,
           metaKey: e.metaKey,
           altKey: e.altKey,
@@ -1301,9 +1823,15 @@ export function WaveformTimeline() {
     seekPlayhead,
   ]);
 
-  // Compute adaptive ruler ticks & gridlines (empty when no project/file loaded)
+  const winStartMs = visibleWindow.startMs;
+  const winEndMs =
+    visibleWindow.endMs > visibleWindow.startMs
+      ? Math.min(totalMs, visibleWindow.endMs)
+      : totalMs;
+
+  // Compute viewport-windowed adaptive ruler ticks & gridlines
   const rulerTicks = useMemo(() => {
-    if (!hasLoadedProjectOrFile || totalMs <= 0) {
+    if (!hasLoadedProjectOrFile || totalMs <= 0 || winEndMs < winStartMs) {
       return [];
     }
     const contentWidthPx = viewportWidth * (zoomPct / 100);
@@ -1324,7 +1852,11 @@ export function WaveformTimeline() {
       label: string | null;
     }> = [];
 
-    for (let ms = 0; ms <= totalMs; ms += minorStepMs) {
+    const firstTick = Math.max(
+      0,
+      Math.floor(winStartMs / minorStepMs) * minorStepMs,
+    );
+    for (let ms = firstTick; ms <= winEndMs; ms += minorStepMs) {
       const pct = (ms / totalMs) * 100;
       const isMajor = Math.round(ms) % majorStepMs === 0;
       ticks.push({
@@ -1335,7 +1867,116 @@ export function WaveformTimeline() {
       });
     }
     return ticks;
-  }, [hasLoadedProjectOrFile, viewportWidth, zoomPct, totalMs]);
+  }, [
+    hasLoadedProjectOrFile,
+    viewportWidth,
+    zoomPct,
+    totalMs,
+    winStartMs,
+    winEndMs,
+  ]);
+
+  const visibleCueRange = useMemo(
+    () => getVisibleCueRange(cues, winStartMs, winEndMs),
+    [cues, winStartMs, winEndMs],
+  );
+  const visibleCueCount =
+    visibleCueRange.endIndex - visibleCueRange.startIndex;
+  const useDenseOverviewCanvas =
+    hasLoadedProjectOrFile &&
+    totalMs > 0 &&
+    visibleCueCount > DENSE_TIMELINE_DOM_CLIP_LIMIT;
+
+  const drawSubtitleOverviewCanvas = useCallback(
+    (
+      canvas: HTMLCanvasElement | null,
+      kind: "original" | "prevod",
+      cueList: SubtitleCue[],
+      totMs: number,
+      selCueId: number | null,
+    ) => {
+      if (!canvas || totMs <= 0) return;
+      const parent = canvas.parentElement;
+      if (!parent) return;
+
+      const rect = parent.getBoundingClientRect();
+      const width = Math.max(1, Math.floor(rect.width));
+      const height = Math.max(1, Math.floor(rect.height));
+      const dpr = window.devicePixelRatio || 1;
+      const { backingWidth, backingHeight, scaleX, scaleY } =
+        computeSafeCanvasSize(width, height, dpr);
+
+      canvas.width = backingWidth;
+      canvas.height = backingHeight;
+
+      const ctx = canvas.getContext("2d");
+      if (!ctx) return;
+      ctx.setTransform(scaleX, 0, 0, scaleY, 0, 0);
+      ctx.clearRect(0, 0, width, height);
+
+      const top = 7;
+      const barH = Math.max(8, height - 14);
+      const fillNormal =
+        kind === "original"
+          ? "rgba(129, 140, 248, 0.34)"
+          : "rgba(52, 211, 153, 0.32)";
+      const fillMissing = "rgba(148, 163, 184, 0.16)";
+      const fillSelected =
+        kind === "original"
+          ? "rgba(165, 180, 252, 0.88)"
+          : "rgba(110, 231, 183, 0.88)";
+
+      for (let i = 0; i < cueList.length; i += 1) {
+        const c = cueList[i];
+        const x = (c.startMs / totMs) * width;
+        const w = Math.max(1.5, ((c.endMs - c.startMs) / totMs) * width);
+        if (c.id === selCueId) {
+          ctx.fillStyle = fillSelected;
+        } else if (kind === "prevod" && !c.translatedText.trim()) {
+          ctx.fillStyle = fillMissing;
+        } else {
+          ctx.fillStyle = fillNormal;
+        }
+        ctx.fillRect(x, top, w, barH);
+      }
+    },
+    [],
+  );
+
+  useEffect(() => {
+    if (!useDenseOverviewCanvas) return;
+    const id = window.requestAnimationFrame(() => {
+      if (!tracks.original.hidden) {
+        drawSubtitleOverviewCanvas(
+          origOverviewCanvasRef.current,
+          "original",
+          cues,
+          totalMs,
+          activeCueId,
+        );
+      }
+      if (!tracks.prevod.hidden) {
+        drawSubtitleOverviewCanvas(
+          prevOverviewCanvasRef.current,
+          "prevod",
+          cues,
+          totalMs,
+          activeCueId,
+        );
+      }
+    });
+    return () => window.cancelAnimationFrame(id);
+  }, [
+    useDenseOverviewCanvas,
+    cues,
+    totalMs,
+    zoomPct,
+    viewportWidth,
+    activeCueId,
+    tracks.original.hidden,
+    tracks.prevod.hidden,
+    drawSubtitleOverviewCanvas,
+  ]);
 
   const scrubFromClientX = (clientX: number) => {
     if (!hasLoadedProjectOrFile || totalMs <= 0) return;
@@ -1352,6 +1993,77 @@ export function WaveformTimeline() {
   };
 
   // Clip trim drag handlers
+  const finalizeTrimDrag = useCallback(() => {
+    const current = trimDragRef.current;
+    if (!current) return;
+    trimDragRef.current = null;
+    setTrimDrag(null);
+    const { cueId, previewStartMs, previewEndMs, origStartMs, origEndMs } =
+      current;
+    setActiveCueId(cueId);
+    if (previewStartMs !== origStartMs || previewEndMs !== origEndMs) {
+      updateCue(cueId, {
+        startMs: previewStartMs,
+        endMs: previewEndMs,
+      });
+    }
+  }, [setActiveCueId, updateCue]);
+
+  const applyTrimMove = useCallback(
+    (clientX: number) => {
+      const current = trimDragRef.current;
+      const totMs = totalMsRef.current;
+      if (!current || totMs <= 0) return;
+      const dx = clientX - current.startClientX;
+      const deltaMs = (dx / current.contentWidthPx) * totMs;
+      if (current.edge === "start") {
+        const nextStart = Math.max(
+          0,
+          Math.min(
+            current.origEndMs - 200,
+            Math.round(current.origStartMs + deltaMs),
+          ),
+        );
+        const nextDrag = { ...current, previewStartMs: nextStart };
+        trimDragRef.current = nextDrag;
+        setTrimDrag(nextDrag);
+      } else {
+        const nextEnd = Math.min(
+          totMs,
+          Math.max(
+            current.origStartMs + 200,
+            Math.round(current.origEndMs + deltaMs),
+          ),
+        );
+        const nextDrag = { ...current, previewEndMs: nextEnd };
+        trimDragRef.current = nextDrag;
+        setTrimDrag(nextDrag);
+      }
+    },
+    [],
+  );
+
+  const isTrimDragging = trimDrag !== null;
+  useEffect(() => {
+    if (!isTrimDragging) return;
+    const handleWindowMove = (ev: PointerEvent) => {
+      applyTrimMove(ev.clientX);
+    };
+    const handleWindowEnd = () => {
+      finalizeTrimDrag();
+    };
+    window.addEventListener("pointermove", handleWindowMove);
+    window.addEventListener("pointerup", handleWindowEnd);
+    window.addEventListener("pointercancel", handleWindowEnd);
+    window.addEventListener("blur", handleWindowEnd);
+    return () => {
+      window.removeEventListener("pointermove", handleWindowMove);
+      window.removeEventListener("pointerup", handleWindowEnd);
+      window.removeEventListener("pointercancel", handleWindowEnd);
+      window.removeEventListener("blur", handleWindowEnd);
+    };
+  }, [isTrimDragging, applyTrimMove, finalizeTrimDrag]);
+
   const beginTrimDrag = (
     e: React.PointerEvent<HTMLDivElement>,
     cue: SubtitleCue,
@@ -1367,9 +2079,13 @@ export function WaveformTimeline() {
     const contentEl = contentRef.current;
     if (!contentEl) return;
 
-    e.currentTarget.setPointerCapture(e.pointerId);
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // Ignore if pointer capture is unavailable; window listeners still finalize drag
+    }
     const rect = contentEl.getBoundingClientRect();
-    setTrimDrag({
+    const nextDrag: TrimDragState = {
       cueId: cue.id,
       edge,
       startClientX: e.clientX,
@@ -1378,50 +2094,88 @@ export function WaveformTimeline() {
       contentWidthPx: Math.max(1, rect.width),
       previewStartMs: cue.startMs,
       previewEndMs: cue.endMs,
-    });
+    };
+    trimDragRef.current = nextDrag;
+    setTrimDrag(nextDrag);
   };
 
   const moveTrimDrag = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (!trimDrag || totalMs <= 0) return;
+    if (!trimDragRef.current && !trimDrag) return;
     e.stopPropagation();
-    const dx = e.clientX - trimDrag.startClientX;
-    const deltaMs = (dx / trimDrag.contentWidthPx) * totalMs;
-    if (trimDrag.edge === "start") {
-      const nextStart = Math.max(
-        0,
-        Math.min(
-          trimDrag.origEndMs - 200,
-          Math.round(trimDrag.origStartMs + deltaMs),
-        ),
-      );
-      setTrimDrag({ ...trimDrag, previewStartMs: nextStart });
-    } else {
-      const nextEnd = Math.min(
-        totalMs,
-        Math.max(
-          trimDrag.origStartMs + 200,
-          Math.round(trimDrag.origEndMs + deltaMs),
-        ),
-      );
-      setTrimDrag({ ...trimDrag, previewEndMs: nextEnd });
-    }
+    applyTrimMove(e.clientX);
   };
 
   const endTrimDrag = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (!trimDrag) return;
+    if (!trimDragRef.current && !trimDrag) return;
     e.stopPropagation();
-    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
-      e.currentTarget.releasePointerCapture(e.pointerId);
+    try {
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+    } catch {
+      // Ignore pointer capture release errors
     }
-    const { cueId, previewStartMs, previewEndMs, origStartMs, origEndMs } =
-      trimDrag;
-    setTrimDrag(null);
-    setActiveCueId(cueId);
-    if (previewStartMs !== origStartMs || previewEndMs !== origEndMs) {
-      updateCue(cueId, {
-        startMs: previewStartMs,
-        endMs: previewEndMs,
+    finalizeTrimDrag();
+  };
+
+  const requestReorderClip = (fromIdx: number, toIdx: number) => {
+    if (fromIdx === toIdx) return;
+    if (cues.length > 0) {
+      setPendingClipAction({ type: "reorder", fromIdx, toIdx });
+      return;
+    }
+    reorderTimelineClips(fromIdx, toIdx);
+  };
+
+  const requestRemoveClip = (clip: TimelineAudioClip) => {
+    if (cues.length > 0) {
+      setPendingClipAction({
+        type: "remove",
+        clipId: clip.clipId,
+        fileName: clip.audioFileName,
       });
+      return;
+    }
+    removeTimelineClip(clip.clipId);
+  };
+
+  const confirmPendingClipAction = () => {
+    if (!pendingClipAction) return;
+    const action = pendingClipAction;
+    setPendingClipAction(null);
+    if (action.type === "reorder") {
+      reorderTimelineClips(action.fromIdx, action.toIdx);
+    } else {
+      removeTimelineClip(action.clipId);
+    }
+  };
+
+  const handleTimelineDragOver = (e: React.DragEvent<HTMLElement>) => {
+    if (e.dataTransfer.types.includes(MEDIA_BIN_DRAG_MIME)) {
+      e.preventDefault();
+      e.dataTransfer.dropEffect = "copy";
+      if (!isMediaDropActive) {
+        setIsMediaDropActive(true);
+      }
+    }
+  };
+
+  const handleTimelineDragLeave = (e: React.DragEvent<HTMLElement>) => {
+    if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+      setIsMediaDropActive(false);
+    }
+  };
+
+  const handleTimelineDrop = (e: React.DragEvent<HTMLElement>) => {
+    setIsMediaDropActive(false);
+    if (!e.dataTransfer.types.includes(MEDIA_BIN_DRAG_MIME)) {
+      return;
+    }
+    e.preventDefault();
+    const raw = e.dataTransfer.getData(MEDIA_BIN_DRAG_MIME);
+    const jobIds = parseMediaBinDragPayload(raw);
+    if (jobIds.length > 0) {
+      addMediaToTimeline(jobIds);
     }
   };
 
@@ -1429,12 +2183,45 @@ export function WaveformTimeline() {
     if (!hasLoadedProjectOrFile || totalMs <= 0 || tracks[kind].hidden) {
       return null;
     }
-    return cues.map((cue) => {
-      const isTrimming = trimDrag?.cueId === cue.id;
-      const startMs = isTrimming ? trimDrag.previewStartMs : cue.startMs;
-      const endMs = isTrimming ? trimDrag.previewEndMs : cue.endMs;
+    if (useDenseOverviewCanvas) {
+      return (
+        <canvas
+          ref={
+            kind === "original" ? origOverviewCanvasRef : prevOverviewCanvasRef
+          }
+          className="sub-overview-canvas"
+        />
+      );
+    }
+
+    const slice = cues.slice(
+      visibleCueRange.startIndex,
+      visibleCueRange.endIndex,
+    );
+    const inSliceIds = new Set(slice.map((c) => c.id));
+    if (activeCue && !inSliceIds.has(activeCue.id)) {
+      slice.push(activeCue);
+      inSliceIds.add(activeCue.id);
+    }
+    if (trimDrag && !inSliceIds.has(trimDrag.cueId)) {
+      const draggedCue = cueByIdMap.get(trimDrag.cueId);
+      if (draggedCue) {
+        slice.push(draggedCue);
+      }
+    }
+
+    const contentWidthPx = viewportWidth * (zoomPct / 100);
+
+    return slice.map((cue) => {
+      const isThisCueTrimming = trimDrag?.cueId === cue.id;
+      const startMs = isThisCueTrimming ? trimDrag.previewStartMs : cue.startMs;
+      const endMs = isThisCueTrimming ? trimDrag.previewEndMs : cue.endMs;
       const leftPct = (startMs / totalMs) * 100;
-      const widthPct = Math.max(0.3, ((endMs - startMs) / totalMs) * 100);
+      const widthPct = Math.max(0.05, ((endMs - startMs) / totalMs) * 100);
+      const clipWidthPx = ((endMs - startMs) / totalMs) * contentWidthPx;
+      const showTrimHandles =
+        (clipWidthPx >= 26 || isThisCueTrimming) && !tracks[kind].locked;
+      const showClipLabel = clipWidthPx >= 16;
       const isSelected = cue.id === activeCue?.id;
       const rawText =
         kind === "original" ? cue.sourceText : cue.translatedText;
@@ -1447,55 +2234,55 @@ export function WaveformTimeline() {
           data-clip-id={cue.id}
           data-track={kind}
           className={`sub-clip ${kind}${isSelected ? " selected" : ""}${
-            isTrimming ? " dragging" : ""
+            isThisCueTrimming ? " dragging" : ""
           }`}
           style={{ left: `${leftPct}%`, width: `${widthPct}%` }}
           title={`#${cue.id} (${formatRulerSec(startMs)}–${formatRulerSec(endMs)}): ${rawText}`}
           onClick={(e) => {
             e.stopPropagation();
             setActiveCueId(cue.id);
-          }}
-          onDoubleClick={(e) => {
-            e.stopPropagation();
-            setActiveCueId(cue.id);
             segmentEndMsRef.current = null;
             seekPlayhead(startMs, false);
           }}
+          onDoubleClick={(e) => {
+            e.stopPropagation();
+            playCueSegment(cue);
+          }}
         >
-          <div
-            className="clip-trim-handle left"
-            onPointerDown={(e) => beginTrimDrag(e, cue, "start", kind)}
-            onPointerMove={moveTrimDrag}
-            onPointerUp={endTrimDrag}
-            onPointerCancel={endTrimDrag}
-          />
-          <span className="clip-id">#{cue.id}</span>
-          <span
-            className={`clip-text${isPlaceholder ? " placeholder" : ""}`}
-          >
-            {displayText}
-          </span>
-          <div
-            className="clip-trim-handle right"
-            onPointerDown={(e) => beginTrimDrag(e, cue, "end", kind)}
-            onPointerMove={moveTrimDrag}
-            onPointerUp={endTrimDrag}
-            onPointerCancel={endTrimDrag}
-          />
+          {showTrimHandles && (
+            <div
+              className="clip-trim-handle left"
+              onPointerDown={(e) => beginTrimDrag(e, cue, "start", kind)}
+              onPointerMove={moveTrimDrag}
+              onPointerUp={endTrimDrag}
+              onPointerCancel={endTrimDrag}
+            />
+          )}
+          {showClipLabel && (
+            <>
+              <span className="clip-id">#{cue.id}</span>
+              <span
+                className={`clip-text${isPlaceholder ? " placeholder" : ""}`}
+              >
+                {displayText}
+              </span>
+            </>
+          )}
+          {showTrimHandles && (
+            <div
+              className="clip-trim-handle right"
+              onPointerDown={(e) => beginTrimDrag(e, cue, "end", kind)}
+              onPointerMove={moveTrimDrag}
+              onPointerUp={endTrimDrag}
+              onPointerCancel={endTrimDrag}
+            />
+          )}
         </div>
       );
     });
   };
 
   const showHours = totalMs >= 3_600_000;
-  const playheadPct =
-    hasLoadedProjectOrFile && totalMs > 0
-      ? Math.max(0, Math.min(100, (playheadMs / totalMs) * 100))
-      : 0;
-  const mp3ClipPct =
-    hasAudioSource && totalMs > 0
-      ? Math.max(1, Math.min(100, (actualAudioDurationMs / totalMs) * 100))
-      : 0;
 
   const srcLangSub = (
     activeProject?.detectedLanguage ||
@@ -1518,11 +2305,18 @@ export function WaveformTimeline() {
     cues.length > 0 &&
     activeCue?.id === cues[cues.length - 1]?.id;
 
+  const isSingleClip = effectiveClips.length === 1;
+
   return (
     <section
       id="timeline-panel"
-      className={hasLoadedProjectOrFile ? undefined : "tl-empty"}
+      className={`${hasLoadedProjectOrFile ? "" : "tl-empty"}${
+        isMediaDropActive ? " tl-drop-active" : ""
+      }`.trim() || undefined}
       aria-label="Timeline"
+      onDragOver={handleTimelineDragOver}
+      onDragLeave={handleTimelineDragLeave}
+      onDrop={handleTimelineDrop}
     >
       <audio
         ref={audioRef}
@@ -1537,19 +2331,57 @@ export function WaveformTimeline() {
           if (!allowHtmlAudioPlaybackRef.current) {
             return;
           }
-          if (Number.isFinite(el.duration) && el.duration > 0) {
-            if (!activeProject?.durationMs && liveAudioDurationMs <= 0) {
-              setLiveAudioDurationMs(Math.round(el.duration * 1000));
-            }
-            if (Math.abs(el.currentTime * 1000 - playheadRef.current) > 80) {
-              el.currentTime = Math.min(
-                el.duration,
-                playheadRef.current / 1000,
-              );
+          if (
+            Number.isFinite(el.duration) &&
+            el.duration > 0 &&
+            effectiveClipsRef.current.length <= 1 &&
+            !activeProject?.durationMs &&
+            liveAudioDurationMs <= 0
+          ) {
+            setLiveAudioDurationMs(Math.round(el.duration * 1000));
+          }
+          applyPendingHtmlAudioSeek(el);
+        }}
+        onCanPlay={(e) => {
+          applyPendingHtmlAudioSeek(e.currentTarget);
+        }}
+        onSeeked={(e) => {
+          const el = e.currentTarget;
+          if (!allowHtmlAudioPlaybackRef.current) {
+            return;
+          }
+          if (pendingHtmlAudioSeekSecRef.current !== null) {
+            const bounded =
+              Number.isFinite(el.duration) && el.duration > 0
+                ? Math.min(el.duration, pendingHtmlAudioSeekSecRef.current)
+                : pendingHtmlAudioSeekSecRef.current;
+            if (Math.abs(el.currentTime - bounded) <= 0.6) {
+              pendingHtmlAudioSeekSecRef.current = null;
             }
           }
         }}
         onEnded={() => {
+          const clips = effectiveClipsRef.current;
+          const curIdx = activeHtmlClipIndexRef.current;
+          if (
+            isPlayingRef.current &&
+            curIdx >= 0 &&
+            curIdx + 1 < clips.length
+          ) {
+            const nextClip = clips[curIdx + 1];
+            const segEnd = segmentEndMsRef.current;
+            if (segEnd === null || nextClip.timelineStartMs < segEnd) {
+              playheadRef.current = nextClip.timelineStartMs;
+              syncPlayheadDom(nextClip.timelineStartMs);
+              if (webAudioBufferCacheRef.current.has(nextClip.audioPath)) {
+                detachHtmlAudioElement(audioRef.current);
+                void startWebAudioAtGlobalMs(nextClip.timelineStartMs);
+              } else {
+                void startHtmlAudioForClip(curIdx + 1, 0);
+              }
+              return;
+            }
+          }
           segmentEndMsRef.current = null;
           detachHtmlAudioElement(audioRef.current);
           setIsPlaying(false);
@@ -1567,7 +2399,39 @@ export function WaveformTimeline() {
         className="hidden"
       />
 
+      {pendingClipAction && (
+        <div className="tl-confirm-bar" role="alert">
+          <span className="tl-confirm-text">
+            {pendingClipAction.type === "reorder"
+              ? lang === "en"
+                ? "Changing clip order after transcription may misalign existing cues. Continue?"
+                : "Promena redosleda klipova nakon transkripcije može poremetiti postojeće titlove. Nastaviti?"
+              : lang === "en"
+                ? `Remove "${pendingClipAction.fileName}" from this timeline sequence?`
+                : `Ukloniti "${pendingClipAction.fileName}" iz ove timeline sekvence?`}
+          </span>
+          <div className="tl-confirm-actions">
+            <button
+              type="button"
+              className="tl-confirm-btn danger"
+              onClick={confirmPendingClipAction}
+            >
+              {lang === "en" ? "Confirm" : "Potvrdi"}
+            </button>
+            <button
+              type="button"
+              className="tl-confirm-btn"
+              onClick={() => setPendingClipAction(null)}
+            >
+              {lang === "en" ? "Cancel" : "Otkaži"}
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* 3-Group Toolbar Layout */}
       <div className="tl-toolbar">
+        {/* Group 1: Transport & tabular timecode */}
         <div className="tl-transport">
           <button
             id="tl-btn-play"
@@ -1623,9 +2487,9 @@ export function WaveformTimeline() {
           </button>
 
           <div className="tl-timecode" id="tl-timecode">
-            <span id="tl-tc-cur" className="tl-tc-cur">
+            <span ref={timecodeCurRef} id="tl-tc-cur" className="tl-tc-cur">
               {hasLoadedProjectOrFile
-                ? formatTimecode(playheadMs, showHours)
+                ? formatTimecode(playheadRef.current, showHours)
                 : "00:00:00.00"}
             </span>
             <span className="tl-tc-sep">/</span>
@@ -1637,7 +2501,7 @@ export function WaveformTimeline() {
           </div>
         </div>
 
-        {/* Compact Cue Editing Controls */}
+        {/* Group 2: Compact Cue Editing Controls */}
         <div className="tl-edit-controls">
           <button
             type="button"
@@ -1664,20 +2528,16 @@ export function WaveformTimeline() {
             type="button"
             className="tl-icon-btn"
             disabled={
-              !hasLoadedProjectOrFile ||
-              (!activeCue &&
-                !cues.some(
-                  (c) =>
-                    playheadMs >= c.startMs + MIN_SPLIT_MARGIN_MS &&
-                    playheadMs <= c.endMs - MIN_SPLIT_MARGIN_MS,
-                ))
+              !hasLoadedProjectOrFile || (!activeCue && !canSplitAtPlayhead)
             }
             onClick={() => {
-              const markerCue = cues.find(
-                (c) =>
-                  playheadRef.current >= c.startMs + MIN_SPLIT_MARGIN_MS &&
-                  playheadRef.current <= c.endMs - MIN_SPLIT_MARGIN_MS,
-              );
+              const hit = findCueForTime(cues, playheadRef.current, false);
+              const markerCue =
+                hit &&
+                playheadRef.current >= hit.startMs + MIN_SPLIT_MARGIN_MS &&
+                playheadRef.current <= hit.endMs - MIN_SPLIT_MARGIN_MS
+                  ? hit
+                  : null;
               if (markerCue) {
                 splitCueAtMidpoint(
                   markerCue.id,
@@ -1720,6 +2580,7 @@ export function WaveformTimeline() {
           </button>
         </div>
 
+        {/* Group 3: Follow Playhead & Zoom Controls */}
         <div className="tl-zoom-controls">
           <button
             id="tl-btn-follow"
@@ -1791,7 +2652,7 @@ export function WaveformTimeline() {
         <div className="tl-headers-col">
           <div className="tl-corner-cell">TIMELINE</div>
 
-          {/* Track 1: MP3 */}
+          {/* Track 1: MP3 / Audio */}
           <div className="tl-track-header mp3">
             <div className="tl-th-info">
               <span className="tl-th-icon" aria-hidden="true">
@@ -1813,7 +2674,11 @@ export function WaveformTimeline() {
               </span>
               <div className="tl-th-text">
                 <span className="tl-th-title">MP3</span>
-                <span className="tl-th-sub">Audio</span>
+                <span className="tl-th-sub">
+                  {effectiveClips.length > 1
+                    ? `${effectiveClips.length} clips`
+                    : "Audio"}
+                </span>
               </div>
             </div>
 
@@ -2052,6 +2917,12 @@ export function WaveformTimeline() {
           id="tl-viewport"
           className="tl-viewport"
           onScroll={() => {
+            if (scrollWindowRafRef.current === null) {
+              scrollWindowRafRef.current = window.requestAnimationFrame(() => {
+                scrollWindowRafRef.current = null;
+                updateVisibleWindow();
+              });
+            }
             if (ignoreNextScrollEventRef.current) {
               ignoreNextScrollEventRef.current = false;
               return;
@@ -2132,13 +3003,20 @@ export function WaveformTimeline() {
                   ))}
             </div>
 
-            {/* Lane 1: MP3 Audio */}
+            {/* Lane 1: MP3 / Magnetic Multi-Clip Audio */}
             <div
               id="lane-mp3"
               className={`tl-lane${tracks.mp3.muted ? " muted" : ""}${
                 tracks.mp3.locked ? " locked" : ""
               }`}
               onPointerDown={(e) => {
+                if (
+                  (e.target as HTMLElement | null)?.closest(
+                    ".tl-clip-remove-btn",
+                  )
+                ) {
+                  return;
+                }
                 e.preventDefault();
                 if (typeof window !== "undefined") {
                   window.getSelection()?.removeAllRanges();
@@ -2167,18 +3045,139 @@ export function WaveformTimeline() {
                 }
               }}
             >
-              {hasAudioSource && audioFileName && (
-                <div
-                  ref={mp3ClipRef}
-                  className="mp3-clip"
-                  style={{ width: `${mp3ClipPct}%` }}
-                >
-                  <span id="mp3-clip-tag" className="mp3-clip-tag">
-                    {audioFileName}
-                  </span>
-                  <canvas ref={canvasRef} id="mp3-waveform" />
-                </div>
-              )}
+              {hasAudioSource &&
+                totalMs > 0 &&
+                effectiveClips.map((clip, idx) => {
+                  const clipDurMs =
+                    clip.durationMs > 0
+                      ? clip.durationMs
+                      : Math.max(1000, actualAudioDurationMs / Math.max(1, effectiveClips.length));
+                  const leftPct = Math.max(
+                    0,
+                    Math.min(100, (clip.timelineStartMs / totalMs) * 100),
+                  );
+                  const widthPct = Math.max(
+                    1,
+                    Math.min(100 - leftPct, (clipDurMs / totalMs) * 100),
+                  );
+                  const isClipDragging = draggedClipIdx === idx;
+                  const isClipDropTarget =
+                    dropTargetClipIdx === idx &&
+                    draggedClipIdx !== null &&
+                    draggedClipIdx !== idx;
+
+                  return (
+                    <div
+                      key={clip.clipId}
+                      ref={(el) => {
+                        if (el) {
+                          clipBlockElsRef.current.set(clip.clipId, el);
+                        } else {
+                          clipBlockElsRef.current.delete(clip.clipId);
+                        }
+                      }}
+                      data-clip-index={idx}
+                      data-clip-id={clip.clipId}
+                      className={`mp3-clip tl-clip-block${
+                        isClipDragging ? " dragging" : ""
+                      }${isClipDropTarget ? " drop-target" : ""}`}
+                      style={{ left: `${leftPct}%`, width: `${widthPct}%` }}
+                      draggable={!tracks.mp3.locked && effectiveClips.length > 1}
+                      tabIndex={tracks.mp3.locked ? -1 : 0}
+                      onKeyDown={(e) => {
+                        if (
+                          !tracks.mp3.locked &&
+                          (e.key === "Delete" || e.key === "Backspace")
+                        ) {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          requestRemoveClip(clip);
+                        }
+                      }}
+                      onDragStart={(e) => {
+                        if (tracks.mp3.locked || effectiveClips.length <= 1) {
+                          e.preventDefault();
+                          return;
+                        }
+                        e.stopPropagation();
+                        setDraggedClipIdx(idx);
+                        e.dataTransfer.setData(
+                          "application/x-easysrt-clip-reorder",
+                          String(idx),
+                        );
+                        e.dataTransfer.effectAllowed = "move";
+                      }}
+                      onDragOver={(e) => {
+                        if (draggedClipIdx !== null) {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          if (dropTargetClipIdx !== idx) {
+                            setDropTargetClipIdx(idx);
+                          }
+                        }
+                      }}
+                      onDrop={(e) => {
+                        if (draggedClipIdx !== null) {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          const from = draggedClipIdx;
+                          setDraggedClipIdx(null);
+                          setDropTargetClipIdx(null);
+                          requestReorderClip(from, idx);
+                        }
+                      }}
+                      onDragEnd={() => {
+                        setDraggedClipIdx(null);
+                        setDropTargetClipIdx(null);
+                      }}
+                    >
+                      {idx > 0 && (
+                        <span className="tl-clip-seam" aria-hidden="true" />
+                      )}
+                      <span
+                        id={isSingleClip ? "mp3-clip-tag" : undefined}
+                        className="mp3-clip-tag"
+                        title={clip.audioPath}
+                      >
+                        {clip.audioFileName}
+                      </span>
+                      {!tracks.mp3.locked && activeProject && (
+                        <button
+                          type="button"
+                          className="tl-clip-remove-btn"
+                          title={
+                            lang === "en"
+                              ? "Remove clip from timeline"
+                              : "Ukloni klip sa timeline-a"
+                          }
+                          aria-label={
+                            lang === "en"
+                              ? `Remove ${clip.audioFileName}`
+                              : `Ukloni ${clip.audioFileName}`
+                          }
+                          onPointerDown={(e) => e.stopPropagation()}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            requestRemoveClip(clip);
+                          }}
+                        >
+                          ×
+                        </button>
+                      )}
+                      <canvas
+                        ref={(el) => {
+                          if (el) {
+                            clipCanvasElsRef.current.set(clip.clipId, el);
+                          } else {
+                            clipCanvasElsRef.current.delete(clip.clipId);
+                          }
+                        }}
+                        id={isSingleClip ? "mp3-waveform" : undefined}
+                        className="tl-clip-waveform"
+                      />
+                    </div>
+                  );
+                })}
             </div>
 
             {/* Lane 2: Original transcript */}
@@ -2261,7 +3260,20 @@ export function WaveformTimeline() {
 
             {/* Vertical Playhead (only rendered when a file/project is loaded) */}
             {hasLoadedProjectOrFile && (
-              <div id="tl-playhead" style={{ left: `${playheadPct}%` }} />
+              <div
+                ref={playheadElRef}
+                id="tl-playhead"
+                style={{
+                  left: `${
+                    totalMs > 0
+                      ? Math.max(
+                          0,
+                          Math.min(100, (playheadRef.current / totalMs) * 100),
+                        )
+                      : 0
+                  }%`,
+                }}
+              />
             )}
           </div>
         </div>

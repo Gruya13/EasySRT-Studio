@@ -1,9 +1,15 @@
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { Download, RotateCw } from "lucide-react";
+import { Download, GripVertical, Plus, RotateCw } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { getDictionary, normalizeUiLanguage } from "../i18n";
 import { formatDurationShort, isTauriRuntime } from "../lib/subtitleUtils";
 import { openDialogPreservingMaximize } from "../lib/tauri";
+import {
+  MEDIA_BIN_DRAG_MIME,
+  getEffectiveTimelineClips,
+  isSubtitleOnlyPath,
+  serializeMediaBinDragPayload,
+} from "../lib/timelineUtils";
 import { useAppStore, type BatchQueueItem } from "../stores/appStore";
 import type { JobPhase } from "../types/models";
 
@@ -64,15 +70,23 @@ function toRowStatus(phase: JobPhase): RowVisualStatus {
   return "queued";
 }
 
+function naturalCompareFileName(a: string, b: string): number {
+  return a.localeCompare(b, undefined, { numeric: true, sensitivity: "base" });
+}
+
 export function FilesPanel() {
   const config = useAppStore((s) => s.config);
+  const jobOptions = useAppStore((s) => s.jobOptions);
+  const workflowMode = useAppStore((s) => s.workflowMode);
   const batchQueue = useAppStore((s) => s.batchQueue);
   const activeJobId = useAppStore((s) => s.activeJobId);
   const activeProject = useAppStore((s) => s.activeProject);
   const isRunningBatch = useAppStore((s) => s.isRunningBatch);
   const probeResults = useAppStore((s) => s.probeResults);
 
+  const setWorkflowMode = useAppStore((s) => s.setWorkflowMode);
   const enqueueAudioFiles = useAppStore((s) => s.enqueueAudioFiles);
+  const addMediaToTimeline = useAppStore((s) => s.addMediaToTimeline);
   const importSubtitleFromPath = useAppStore((s) => s.importSubtitleFromPath);
   const importSubtitleFromText = useAppStore((s) => s.importSubtitleFromText);
   const selectQueueItem = useAppStore((s) => s.selectQueueItem);
@@ -80,9 +94,12 @@ export function FilesPanel() {
   const reprocessQueueItem = useAppStore((s) => s.reprocessQueueItem);
   const setExportOpen = useAppStore((s) => s.setExportOpen);
   const startBatchPipeline = useAppStore((s) => s.startBatchPipeline);
+  const runTimelineSequence = useAppStore((s) => s.runTimelineSequence);
   const stopProcessingQueue = useAppStore((s) => s.stopProcessingQueue);
 
   const [isDragging, setIsDragging] = useState(false);
+  const [selectedJobIds, setSelectedJobIds] = useState<string[]>([]);
+  const [lastAnchorJobId, setLastAnchorJobId] = useState<string | null>(null);
   const filePickerRef = useRef<HTMLInputElement | null>(null);
 
   const lang = normalizeUiLanguage(config.uiLanguage);
@@ -109,10 +126,36 @@ export function FilesPanel() {
     return [];
   }, [batchQueue, activeProject]);
 
+  // Prune stale selection IDs when rows are removed
+  useEffect(() => {
+    const validIds = new Set(displayRows.map((r) => r.jobId));
+    setSelectedJobIds((prev) => {
+      const next = prev.filter((id) => validIds.has(id));
+      return next.length === prev.length ? prev : next;
+    });
+  }, [displayRows]);
+
   const doneCount = useMemo(
     () => displayRows.filter((r) => r.phase === "completed").length,
     [displayRows],
   );
+
+  const activeTimelineClips = useMemo(
+    () => getEffectiveTimelineClips(activeProject),
+    [activeProject],
+  );
+
+  const selectedAudioJobIds = useMemo(() => {
+    const rowById = new Map(displayRows.map((r) => [r.jobId, r]));
+    return selectedJobIds
+      .map((id) => rowById.get(id))
+      .filter(
+        (item): item is BatchQueueItem =>
+          Boolean(item) && !isSubtitleOnlyPath(item!.audioPath),
+      )
+      .sort((a, b) => naturalCompareFileName(a.audioFileName, b.audioFileName))
+      .map((item) => item.jobId);
+  }, [displayRows, selectedJobIds]);
 
   const handleSelectedPaths = (paths: string[]) => {
     const audioPaths: string[] = [];
@@ -219,6 +262,10 @@ export function FilesPanel() {
   const handleDrop = (e: React.DragEvent<HTMLElement>) => {
     e.preventDefault();
     setIsDragging(false);
+    // Ignore internal Media Bin drag payloads dropped back on FilesPanel
+    if (e.dataTransfer.types.includes(MEDIA_BIN_DRAG_MIME)) {
+      return;
+    }
     const files = Array.from(e.dataTransfer.files);
     if (files.length === 0) {
       return;
@@ -250,6 +297,63 @@ export function FilesPanel() {
 
   const handleStopBatch = () => {
     void stopProcessingQueue();
+  };
+
+  const handleRowClick = (
+    e: React.MouseEvent<HTMLDivElement>,
+    item: BatchQueueItem,
+  ) => {
+    const isCtrl = e.ctrlKey || e.metaKey;
+    const isShift = e.shiftKey;
+
+    if (isShift && lastAnchorJobId) {
+      const anchorIdx = displayRows.findIndex(
+        (r) => r.jobId === lastAnchorJobId,
+      );
+      const targetIdx = displayRows.findIndex((r) => r.jobId === item.jobId);
+      if (anchorIdx !== -1 && targetIdx !== -1) {
+        const start = Math.min(anchorIdx, targetIdx);
+        const end = Math.max(anchorIdx, targetIdx);
+        const rangeIds = displayRows.slice(start, end + 1).map((r) => r.jobId);
+        setSelectedJobIds(rangeIds);
+        return;
+      }
+    }
+
+    if (isCtrl) {
+      setSelectedJobIds((prev) =>
+        prev.includes(item.jobId)
+          ? prev.filter((id) => id !== item.jobId)
+          : [...prev, item.jobId],
+      );
+      setLastAnchorJobId(item.jobId);
+      return;
+    }
+
+    setSelectedJobIds([item.jobId]);
+    setLastAnchorJobId(item.jobId);
+
+    // Clicking a completed project opens it directly on the timeline & editor
+    if (item.project && item.project.cues.length > 0) {
+      selectQueueItem(item.jobId);
+    }
+  };
+
+  const handleRowDragStart = (
+    e: React.DragEvent<HTMLDivElement>,
+    item: BatchQueueItem,
+  ) => {
+    if (isSubtitleOnlyPath(item.audioPath)) {
+      e.preventDefault();
+      return;
+    }
+    const useMultiSelection =
+      selectedJobIds.includes(item.jobId) && selectedAudioJobIds.length > 1;
+    const dragIds = useMultiSelection ? selectedAudioJobIds : [item.jobId];
+    const payload = serializeMediaBinDragPayload(dragIds);
+    e.dataTransfer.setData(MEDIA_BIN_DRAG_MIME, payload);
+    e.dataTransfer.setData("text/plain", dragIds.join(","));
+    e.dataTransfer.effectAllowed = "copyMove";
   };
 
   const renderStatusIcon = (status: RowVisualStatus) => {
@@ -332,9 +436,7 @@ export function FilesPanel() {
       const pct = Math.round(item.percent);
       const phaseLabel =
         item.phase === "convertingAudio"
-          ? lang === "en"
-            ? "Audio"
-            : "Audio"
+          ? "Audio"
           : item.phase === "transcribing"
             ? "Whisper"
             : item.phase === "translating"
@@ -359,21 +461,25 @@ export function FilesPanel() {
     return lang === "en" ? "Queued" : "Na čekanju";
   };
 
+  const showAddressHint =
+    (jobOptions.addressForm ?? "auto") === "auto";
+
   return (
     <section
       id="files-panel"
-      aria-label={
-        lang === "sr" ? "Lista ubačenih fajlova" : "Inserted files list"
-      }
+      aria-label={lang === "sr" ? "Media Bin" : "Media Bin"}
       className={isDragging ? "dragover" : undefined}
       onDragOver={(e) => {
+        if (e.dataTransfer.types.includes(MEDIA_BIN_DRAG_MIME)) {
+          return;
+        }
         e.preventDefault();
         setIsDragging(true);
       }}
       onDragLeave={() => setIsDragging(false)}
       onDrop={handleDrop}
     >
-      <header className="files-head">
+      <header className="files-head mb-header">
         <div className="ec-head-left">
           <span className="files-head-icon" aria-hidden="true">
             <svg
@@ -393,15 +499,77 @@ export function FilesPanel() {
             </svg>
           </span>
           <span className="ec-title">
-            {lang === "en" ? "Inserted Files" : "Ubačeni fajlovi"}
+            {lang === "en" ? "Media Bin" : "Medijska korpa"}
           </span>
-          <span id="files-summary" className="files-summary-pill">
+          <span
+            id="files-summary"
+            className="files-summary-pill mb-count-pill"
+          >
             {doneCount}/{displayRows.length}{" "}
             {lang === "en" ? "done" : "završeno"}
           </span>
         </div>
 
         <div className="files-head-actions">
+          <div
+            className="mb-mode-switch"
+            role="group"
+            aria-label={
+              lang === "en" ? "Processing workflow" : "Režim obrade"
+            }
+          >
+            <button
+              type="button"
+              className={`mb-mode-btn${
+                workflowMode === "sequence" ? " active" : ""
+              }`}
+              disabled={isRunningBatch}
+              onClick={() => setWorkflowMode("sequence")}
+              title={
+                lang === "en"
+                  ? "Assemble clips onto timeline and process as one continuous sequence"
+                  : "Složi klipove na timeline i obradi kao jednu neprekidnu sekvencu"
+              }
+            >
+              {lang === "en" ? "Sequence" : "Sekvenca"}
+            </button>
+            <button
+              type="button"
+              className={`mb-mode-btn${
+                workflowMode === "batch" ? " active" : ""
+              }`}
+              disabled={isRunningBatch}
+              onClick={() => setWorkflowMode("batch")}
+              title={
+                lang === "en"
+                  ? "Process each file independently as separate subtitles"
+                  : "Obradi svaki fajl zasebno kao odvojeni titl"
+              }
+            >
+              {lang === "en" ? "Batch" : "Paketno"}
+            </button>
+          </div>
+
+          {selectedAudioJobIds.length > 1 && (
+            <button
+              type="button"
+              className="mb-add-selected-btn"
+              onClick={() => addMediaToTimeline(selectedAudioJobIds)}
+              title={
+                lang === "en"
+                  ? "Add selected clips to timeline sequence"
+                  : "Dodaj izabrane klipove na timeline sekvencu"
+              }
+            >
+              <Plus size={11} />
+              <span>
+                {lang === "en"
+                  ? `Timeline (${selectedAudioJobIds.length})`
+                  : `Timeline (${selectedAudioJobIds.length})`}
+              </span>
+            </button>
+          )}
+
           {isRunningBatch ? (
             <button
               id="btn-stop-batch"
@@ -412,16 +580,31 @@ export function FilesPanel() {
             >
               ■ {lang === "en" ? "Stop" : "Prekini"}
             </button>
+          ) : workflowMode === "sequence" ? (
+            <button
+              id="btn-start-sequence"
+              className="files-run-btn"
+              type="button"
+              disabled={activeTimelineClips.length === 0}
+              onClick={() => void runTimelineSequence("full")}
+              title={
+                lang === "en"
+                  ? "Transcribe & translate assembled timeline sequence"
+                  : "Transkribuj i prevedi složenu timeline sekvencu"
+              }
+            >
+              ▶ {lang === "en" ? "Run Sequence" : "Pokreni sekvencu"}
+            </button>
           ) : (
             <button
               id="btn-start-batch"
               className="files-run-btn"
               type="button"
               disabled={displayRows.length === 0}
-              onClick={() => startBatchPipeline("full")}
+              onClick={() => void startBatchPipeline("full")}
               title={t.workspace.oneClickPipeline}
             >
-              ▶ {lang === "en" ? "Run" : "Pokreni"}
+              ▶ {lang === "en" ? "Run Batch" : "Pokreni paket"}
             </button>
           )}
 
@@ -437,7 +620,7 @@ export function FilesPanel() {
               });
             }}
           >
-            {lang === "en" ? "+ Add File" : "+ Dodaj fajl"}
+            {lang === "en" ? "+ Add Media" : "+ Dodaj medije"}
           </button>
 
           <input
@@ -474,9 +657,12 @@ export function FilesPanel() {
         ) : (
           displayRows.map((item) => {
             const status = toRowStatus(item.phase);
-            const isSelected =
+            const isActiveOnTimeline =
               item.jobId === activeJobId ||
               (!activeJobId && activeProject?.jobId === item.jobId);
+            const isMultiSelected = selectedJobIds.includes(item.jobId);
+            const isSelected = isMultiSelected || isActiveOnTimeline;
+            const isAudioRow = !isSubtitleOnlyPath(item.audioPath);
             const probe = probeResults[item.jobId];
             const format = getFileFormatLabel(item.audioFileName);
             const effectiveDurationMs =
@@ -503,6 +689,12 @@ export function FilesPanel() {
               probe?.detectedLanguage?.trim() ||
               item.project?.detectedLanguage?.trim() ||
               "";
+            const probeAddr =
+              showAddressHint &&
+              (probe?.suggestedAddress === "politeVi" ||
+                probe?.suggestedAddress === "informalTi")
+                ? probe.suggestedAddress
+                : null;
             const showProbePills = Boolean(
               probe &&
                 probe.stage !== "cancelled" &&
@@ -510,17 +702,43 @@ export function FilesPanel() {
                 (probeActive ||
                   probe.estimatedSpeakers !== null ||
                   probeLang ||
-                  probeTopic),
+                  probeTopic ||
+                  probeAddr),
             );
 
             return (
               <div
                 key={item.jobId}
                 data-file-id={item.jobId}
-                className={`file-row ${status}${isSelected ? " selected" : ""}`}
-                onClick={() => selectQueueItem(item.jobId)}
+                draggable={isAudioRow}
+                onDragStart={(e) => handleRowDragStart(e, item)}
+                className={`file-row ${status}${isSelected ? " selected" : ""}${
+                  isMultiSelected ? " mb-multi-selected" : ""
+                }`}
+                onClick={(e) => handleRowClick(e, item)}
+                onDoubleClick={() => {
+                  if (isAudioRow) {
+                    addMediaToTimeline([item.jobId]);
+                  } else if (item.project) {
+                    selectQueueItem(item.jobId);
+                  }
+                }}
               >
                 <div className="file-left">
+                  {isAudioRow && (
+                    <span
+                      className="mb-drag-handle"
+                      aria-hidden="true"
+                      title={
+                        lang === "en"
+                          ? "Drag onto timeline"
+                          : "Prevuci na timeline"
+                      }
+                    >
+                      <GripVertical size={12} />
+                    </span>
+                  )}
+
                   <span className="file-status-icon">
                     {renderStatusIcon(status)}
                   </span>
@@ -537,7 +755,7 @@ export function FilesPanel() {
                     </div>
 
                     {showProbePills && (
-                      <div className="file-probe-pills">
+                      <div className="file-probe-pills mb-probe-strip">
                         {probe?.estimatedSpeakers !== null &&
                           probe?.estimatedSpeakers !== undefined &&
                           probe.estimatedSpeakers > 0 && (
@@ -550,6 +768,22 @@ export function FilesPanel() {
                         {probeLang && (
                           <span className="file-probe-pill lang">
                             {probeLang.toUpperCase()}
+                          </span>
+                        )}
+                        {probeAddr && (
+                          <span
+                            className="file-probe-pill address"
+                            title={
+                              probeAddr === "politeVi"
+                                ? lang === "en"
+                                  ? "Detected polite register (Vi)"
+                                  : "Prepoznat persirajući registar (Vi)"
+                                : lang === "en"
+                                  ? "Detected informal register (ti)"
+                                  : "Prepoznat neformalan registar (ti)"
+                            }
+                          >
+                            {probeAddr === "politeVi" ? "Vi" : "ti"}
                           </span>
                         )}
                         {probeTopic && (
@@ -597,6 +831,29 @@ export function FilesPanel() {
                     </span>
                   )}
                   <div className="file-hover-actions">
+                    {isAudioRow && (
+                      <button
+                        type="button"
+                        className="file-action-btn mb-row-tl-btn"
+                        title={
+                          lang === "en"
+                            ? "Add to timeline sequence"
+                            : "Dodaj na timeline sekvencu"
+                        }
+                        aria-label={
+                          lang === "en"
+                            ? "Add to timeline"
+                            : "Dodaj na timeline"
+                        }
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          addMediaToTimeline([item.jobId]);
+                        }}
+                      >
+                        <Plus size={11} />
+                        <span>Timeline</span>
+                      </button>
+                    )}
                     {item.project && item.project.cues.length > 0 && (
                       <button
                         type="button"

@@ -35,26 +35,31 @@ Režim rada možete promeniti u bilo kom trenutku u panelu **Podešavanja / Sett
 
 ---
 
-## 3. Uvoz medija, pametna analiza i pravila segmentacije
+## 3. Media Bin, magnetni tajmlajn za više klipova i 6 kartica Podešavanja
 
 - **Podržani audio i video formati:** `.mp3`, `.wav`, `.m4a`, `.flac`, `.ogg`, `.aac`, `.opus`, `.mp4`, `.mkv`, `.webm`.
 - **Direktan uvoz titlova:** Prevucite postojeće `.srt` ili `.vtt` fajlove radi prevođenja, srpske lekture, preslovljavanja, skraćivanja prebrzih titlova ili doterivanja tajminga na tajmlajnu.
-- **Pozadinska analiza snimka (Intake Probe):** Čim ubacite audio ili video u listu, EasySRT Studio tiho u pozadini procenjuje broj govornika, jezik i temu snimka (i automatski se zaustavlja u deliću sekunde čim kliknete na pokretanje obrade kako nikada ne bi usporio glavni posao).
-- **Opcije formatiranja i prelamanja:**
-  - **Profili:** `Standard` (`2 × 42` znaka za TV/film/YouTube), `Reels / Shorts` (`1 × 20` za kratke vertikalne forme) ili `Custom` (`1–4` balansirana reda uz sopstvene granice znakova i CPS brzine).
-  - **Novi titl pri promeni govornika:** Akustički detektor automatski započinje nov titl kada progovori drugi sagovornik.
-  - **Uklanjanje poštapalica i sečenje na zapeti:** Opciono čisti uzrečice i oklevanja (*ovaj, znači, uh, um…*), drži uvodne veznike vezane za nastavak misli i prirodno deli duge rečenice posle zapete.
-  - **Ispravka izvornog transkripta (`correctSourceAsr`):** Tokom prevođenja ispravlja očigledne fonetske greške prepoznavanja govora u koloni originala bez menjanja smisla (**automatski je uključeno kada je aktivan Cloud API provajder poput DeepSeek ili Custom OpenAI**).
-  - **Rečnik termina i automatski mini-pojmovnik:** Unesite stručne nazive, imena brendova ili parove `Izvor => Prevod` za Whisper (uz detektovani kontekst teme) i prevodioca, uz automatsku pre-prevodnu ekstrakciju domenskih idioma pre prvog paketa.
+- **Media Bin priprema i režimi `Sekvenca (Sequence)` vs. `Paket (Batch)`:**
+  - Uvezeni fajlovi ulaze u **Media Bin** (gornji levi panel) gde se u pozadini pokreće **Intake Probe** analiza (broj govornika, jezik, tema i predloženo obraćanje) **bez automatskog ubacivanja na prazan tajmlajn**.
+  - **Režim `Sekvenca` (Magnetni tajmlajn za više klipova):** Označite više snimaka (`Klik`, `Ctrl+Klik`, `Shift+Klik`) i prevucite ih za ručku — ili kliknite **`+ Tajmlajn`** — da biste višedelne snimke (`01.mp3`, `02.mp3`, …) spojili uzastopno na Kanal 1. Prevlačenjem blokova na Kanalu 1 menjate redosled magnetno (podrazumevano bez praznina, uz `Delete`/`×` za uklanjanje), a klikom na **`Pokreni sekvencu`** FFmpeg spaja klipove u jedan neprekidan `16 kHz` tok za transkripciju i prevod preko prelaza bez kidanja rečenica.
+  - **Režim `Paket (Batch)` (Nezavisni fajlovi):** Prebacite zaglavlje Media Bin panela na **`Batch`** kada obrađujete nepovezane snimke koji treba da ostanu odvojeni projekti i posebni fajlovi titlova.
+- **Pozadinska analiza snimka (Intake Probe):** Tiho procenjuje broj govornika, jezik, temu i ton obraćanja (`Vi` ili `ti`) u pozadini i automatski staje u deliću sekunde čim pokrenete obradu.
+- **6 kartica Podešavanja (`Obrada`, `Titlovi`, `Modeli`, `Izvoz`, `Opšte`, `Privatnost`):**
+  - **`Obrada`:** Pregledan raspored u 2 kolone za izvorni/ciljni jezik, srpsko pismo (`Latinica` / `Ćirilica`), stil prevoda (`Prirodni` / `Formalni`), trodelni izbor obraćanja (**`Auto` | `Persiranje (Vi)` | `Neformalno (ti)`** uz diskretnu oznaku `Probe: Vi` / `Probe: ti` kada je aktivan `Auto`), kompaktnu matricu prekidača (**LLM lektura**, **Novi titl pri promeni govornika**, **Ispravka izvornog transkripta**, **Uklanjanje poštapalica** i prekidač **Dijaloške crte (`- `)** koji je podrazumevano **uključen** i može se isključiti po želji), kao i sklopivu fioku **Zajednički pojmovnik (Whisper + LLM)**.
+  - **Zajednički pojmovnik, sačuvani profili i imena iz naziva fajla:** Unesite ili nalepite više pojmova odvojenih zarezom ili novim redom (`pojam1, Izvor => Prevod`) na jednom mestu kako bi ih koristili i Whisper u početnom promptu (bez fonetskog kvarenja imena) i LLM prevodilac. Sačuvajte ponovno upotrebljive **Profile pojmovnika** (izbor, čuvanje/ažuriranje i brisanje direktno u fioci Zajedničkog pojmovnika) za različite emisije ili klijente. EasySRT Studio takođe automatski izdvaja vlastita imena i akronime iz naziva uvezenih audio/video fajlova i prosleđuje ih Whisper-u i prevodiocu uz niži prioritet u odnosu na vaš ručni pojmovnik.
+  - **`Titlovi`:** Profili `Standard` (`2 × 42`), `Reels / Shorts` (`1 × 20`) ili `Custom` (`1–4` balansirana reda), brojčane granice znakova/redova/CPS/trajanja i `Fit CPS (N)`.
+  - **`Modeli` i `Izvoz`:** Izbor Oflajn ili Cloud AI režima u kartici **`Modeli`**, odnosno izbor `.SRT`/`.VTT`/`.TXT` formata, UTF-8 BOM-a, dvostrukog izvoza i načina izvoza za više klipova (**`Jedinstvena sekvenca`** naspram **`Podeljeno po klipu`**) u kartici **`Izvoz`**.
+  - **`Opšte` i `Privatnost`:** Jezik interfejsa, podrazumevano pismo, putanja skladišta, sačuvane sesije, provera ažuriranja i prijava greške nalaze se u **`Opšte`**, dok su svi GDPR/ZZPL prekidači telemetrije i pregled JSON primera izdvojeni u posebnu karticu **`Privatnost`**.
 
 ---
 
 ## 4. Cinema dvostruki editor, tajmlajn i prečice na tastaturi
 
-Radni prostor spaja paralelni editor za **Original** i **Prevod** (uz nezavisno podešavanje veličine fonta i automatsko čuvanje izmena na svakih `600 ms`) sa trokanalnim striming **Waveform tajmlajnom**:
+Radni prostor spaja paralelni editor za **Original** i **Prevod** (tamne Cinema kartice bez okvira i suvišnih klizača, uz nezavisnu veličinu fonta i automatsko čuvanje na svakih `600 ms`) sa trokanalnim striming **Magnetnim Waveform tajmlajnom**:
 
+- **Magnetni Kanal 1 (`MP3 / Audio`) i precizna reprodukcija:** Prevucite snimke iz Media Bin liste na Kanal 1 da biste spojili višedelne fajlove bez razmaka, promenili im redosled magnetno ili uklonili klip (`Delete` / `×`). Reprodukcija bez čujnog prekida prelazi sa klipa na klip putem Web Audio unapred zakazivanja (kraći snimci) ili lokalnog `127.0.0.1` HTTP/1.1 Range striming servera (duži audio/video snimci).
 - **Prati plejhed (`Follow Playhead`) i zadržavanje titla preko pauza:** Podrazumevano aktivno dugme na traci tajmlajna automatski skroluje pregled tokom uvećanja (`100%–2000%`) i zadržava aktivni titl prikazan i preko kratkih pauza bez treperenja na „Nema aktivnog titla“.
-- **Ekskluzivni `Space` transport:** Pritiskom na `Space` / `Shift+Space` van tekstualnih polja uvek pokrećete/zaustavljate tajmlajn (čak i ako je fokus bio na dugmetu), dok modalni dijalozi normalno zadržavaju fokus tastature.
+- **Ekskluzivni `Space` transport:** Pritiskom na `Space` / `Shift+Space` van tekstualnih polja uvek pokrećete/zaustavljate tajmlajn (čak i ako je fokus bio na dugmetu ili preko virtuelne tastature), dok modalni dijalozi normalno zadržavaju fokus tastature.
 
 | Prečica / Akcija | Dejstvo |
 | :--- | :--- |
@@ -75,11 +80,12 @@ Radni prostor spaja paralelni editor za **Original** i **Prevod** (uz nezavisno 
 
 ## 5. Srpski jezički alati i izvoz titlova
 
-- **Odvojeni stil i obraćanje (`Auto` / `Persiranje (Vi)` / `Neformalno (ti)`):** Nezavisno birajte govorni ili formalni ton od persiranja (`Vi`) ili obraćanja na `ti` (podrazumevani `Auto` bira `Vi` za intervjue i konferencije, a `ti` za podkaste), uz pravopisna pravila protiv engleskih kalkova i suvišnih zapeta posle početnih veznika (`I,`, `Tako da,`).
+- **Zaključano obraćanje na nivou projekta (`Auto` / `Persiranje (Vi)` / `Neformalno (ti)`):** Nezavisno birajte govorni ili formalni ton od persiranja (`Vi`) ili obraćanja na `ti`. Kada je izabran `Auto`, oznaka pozadinske analize (`Probe: Vi` / `Probe: ti`) zaključava isti registar kroz sve pakete prevoda kako dugi intervjui ili podkasti nikada ne bi mešali `Vi` i `ti`.
+- **Spajanje mikro-titlova, zaštita prefiksa i uklanjanje kalkova:** Automatski spaja prekratke isečke istog govornika, čuva prefikse vezane za osnovu reči, uklanja ponovljene ASR eho linije, popravlja veliko slovo na granici titlova i primenjuje prirodnu srpsku rekciju glagola, vokativ stranih imena i pravopis zapeta (`I,`, `Tako da,`).
 - **Trenutna promena stila `Prirodni` ↔ `Formalni` (`0 ms`):** Uporedite ili jednim klikom prebacite između živog govornog srpskog jezika (`Natural`) i zvaničnog/televizijskog registra (`Formal`). Keširane varijante se menjaju trenutno uz čuvanje vaših ručnih izmena za svaki stil posebno.
 - **Ekavski standard i determinističko preslovljavanje `Latinica ↔ Ćirilica`:** Ugrađeni normalizator osigurava čist ekavski izgovor i preslovljava tekst uz pravilno pisanje digrafa (`Ljubav` ↔ `Љубав`, `LJUBAV` ↔ `ЉУБАВ`), morfološke izuzetke na granici prefiksa (`injekcija` → `инјекција`, `konjugacija` → `конјугација`, `Tanjug` → `Танјуг`) i netaknute HTML/ASS oznake i linkove.
 - **Auto-Fit CPS jednim klikom:** Ciljano sažima samo one titlove koji prelaze dozvoljenu brzinu čitanja (`high_cps` / `line_too_long`), dok ostale titlove ne dira.
-- **Višeformati izvoz:** Izvezite **`.SRT`**, **`.VTT`** ili čist **`.TXT`** transkript, uz opcioni **UTF-8 BOM** (za starije Windows programe za montažu) i opcioni dvostruki izvoz (prevedeni `.srt` + izvorni `.srt` odjednom). Ako ste uključili dobrovoljno deljenje anonimizovanih parova izmena, prozor za izvoz prikazuje broj izmenjenih titlova (maskiranih pomoću `[NAME]`/`[NUM]`) uz opciju **„Preskoči za ovaj izvoz“** jednim klikom.
+- **Višeformati i višeklipni izvoz (`Jedinstvena sekvenca` vs. `Podeljeno po klipu`):** Izvezite **`.SRT`**, **`.VTT`** ili čist **`.TXT`** transkript, uz opcioni **UTF-8 BOM** i opcioni dvostruki izvoz (prevedeni `.srt` + izvorni `.srt`). Kada sekvenca na tajmlajnu ima više klipova, izaberite **Jedinstvena sekvenca** (jedan neprekidan fajl od `00:00:00,000`) ili **Podeljeno po klipu** (automatska podela po granicama klipova sa vraćanjem vremena na `00:00:00,000` i rednim brojevima `1..N`). Ako ste uključili dobrovoljno deljenje anonimizovanih parova izmena, prozor za izvoz prikazuje broj izmenjenih titlova (maskiranih pomoću `[NAME]`/`[NUM]`) uz opciju **„Preskoči za ovaj izvoz“** jednim klikom.
 
 ---
 
@@ -87,7 +93,7 @@ Radni prostor spaja paralelni editor za **Original** i **Prevod** (uz nezavisno 
 
 EasySRT Studio čuva audio i video snimke, kompletne transkripte i API ključeve isključivo na vašem računaru (pogledajte [`PRIVACY.md`](../../../PRIVACY.md) za detaljne šeme i rokove čuvanja):
 
-- **Čarobnjak za podešavanje i prelazak sa `v0.4.0`:** Sva tri opciona prekidača telemetrije (**Izveštaji o padovima**, **Anonimne metrike korišćenja i kvaliteta** i **Anonimizovani parovi prevoda**) su **podrazumevano isključena**. Korisnici koji nadograđuju sa verzije `v0.4.0` moraju izričito potvrditi izbor u **Podešavanja → Opšte** pre nego što bilo kakav izveštaj o padu bude poslat.
-- **Podešavanja (`Opšte`) i pregled tačnog JSON-a:** Promenite bilo koji od tri prekidača telemetrije ili prekidač za **24-časovnu proveru ažuriranja** u **Podešavanja → Opšte**. Kliknite na **„Pogledaj tačan primer JSON-a“** da vidite tačan anonimizovani JSON format za svaki nivo (i da li su aktivni `DO_NOT_TRACK=1` ili `EASYSRT_TELEMETRY_URL=off`).
+- **Čarobnjak za podešavanje i prelazak sa `v0.4.0`:** Sva tri opciona prekidača telemetrije (**Izveštaji o padovima**, **Anonimne metrike korišćenja i kvaliteta** i **Anonimizovani parovi prevoda**) su **podrazumevano isključena**. Korisnici koji nadograđuju sa verzije `v0.4.0` moraju izričito potvrditi izbor u **Podešavanja → Privatnost** pre nego što bilo kakav izveštaj o padu bude poslat.
+- **Podešavanja (`Privatnost`) i pregled tačnog JSON-a:** Promenite bilo koji od tri prekidača telemetrije ili prekidač za **24-časovnu proveru ažuriranja** u **Podešavanja → Privatnost**. Kliknite na **„Pogledaj tačan primer JSON-a“** da vidite tačan anonimizovani JSON format za svaki nivo (i da li su aktivni `DO_NOT_TRACK=1` ili `EASYSRT_TELEMETRY_URL=off`).
 - **Preskakanje za pojedinačni izvoz:** Čak i ako ste uključili deljenje anonimizovanih parova izmena (Nivo 3), u prozoru za izvoz možete jednim klikom izabrati **„Preskoči za ovaj izvoz“** kada obrađujete poverljive materijale.
 - **Potpisano 24h automatsko ažuriranje:** Proverava nova izdanja jednom u 24 sata iz Rust pozadine (`easysrt-telemetry.ig-systems.rs/v1/update/latest.json`, uz automatski prelazak na GitHub Releases ako je potrebno) uz `minisign` kriptografsku proveru i bez čuvanja IP adresa.
