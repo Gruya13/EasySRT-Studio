@@ -216,9 +216,20 @@ jobs:
         run: npm run typecheck
 
       - name: Run tests
+        if: matrix.platform != 'windows-latest'
         run: |
           npm test
           cargo test --manifest-path src-tauri/Cargo.toml
+
+      - name: Run tests (Windows)
+        if: matrix.platform == 'windows-latest'
+        shell: pwsh
+        run: |
+          npm test
+          $sep = [char]0x1f
+          $manifestDep = "/MANIFESTDEPENDENCY:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'"
+          $env:CARGO_ENCODED_RUSTFLAGS = "-C${sep}link-arg=/MANIFEST:EMBED${sep}-C${sep}link-arg=$manifestDep"
+          cargo test --manifest-path src-tauri/Cargo.toml --lib
 
       - name: Stage Windows MSVC Runtime DLLs
         if: matrix.platform == 'windows-latest'
