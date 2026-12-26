@@ -337,6 +337,10 @@ pub fn init_logging(data_dir: &Path) {
 struct SanitizerRegexes {
     url_userinfo: Regex,
     sk_key: Regex,
+    groq_key: Regex,
+    xai_key: Regex,
+    fireworks_key: Regex,
+    together_key: Regex,
     hf_token: Regex,
     gemini_key: Regex,
     gh_token: Regex,
@@ -358,6 +362,10 @@ fn sanitizer_regexes() -> &'static SanitizerRegexes {
         )
         .expect("valid url_userinfo regex"),
         sk_key: Regex::new(r"\bsk-[A-Za-z0-9_\-]{8,}").expect("valid sk_key regex"),
+        groq_key: Regex::new(r"\bgsk_[A-Za-z0-9]{16,}").expect("valid groq_key regex"),
+        xai_key: Regex::new(r"\bxai-[A-Za-z0-9_\-]{16,}").expect("valid xai_key regex"),
+        fireworks_key: Regex::new(r"\bfw_[A-Za-z0-9_\-]{16,}").expect("valid fireworks_key regex"),
+        together_key: Regex::new(r"\btgp_v1_[A-Za-z0-9_\-]{16,}").expect("valid together_key regex"),
         hf_token: Regex::new(r"\bhf_[A-Za-z0-9]{10,}").expect("valid hf_token regex"),
         gemini_key: Regex::new(r"\bAIza[0-9A-Za-z_\-]{20,}").expect("valid gemini_key regex"),
         gh_token: Regex::new(r"\bgh[pousr]_[A-Za-z0-9]+").expect("valid gh_token regex"),
@@ -385,6 +393,10 @@ pub fn sanitize_diagnostic_text(raw: &str) -> String {
     let rx = sanitizer_regexes();
     let s = rx.url_userinfo.replace_all(raw, "${1}<redacted>@${2}");
     let s = rx.sk_key.replace_all(&s, "[REDACTED_API_KEY]");
+    let s = rx.groq_key.replace_all(&s, "[REDACTED_API_KEY]");
+    let s = rx.xai_key.replace_all(&s, "[REDACTED_API_KEY]");
+    let s = rx.fireworks_key.replace_all(&s, "[REDACTED_API_KEY]");
+    let s = rx.together_key.replace_all(&s, "[REDACTED_API_KEY]");
     let s = rx.hf_token.replace_all(&s, "[REDACTED_HF_TOKEN]");
     let s = rx.gemini_key.replace_all(&s, "[REDACTED_API_KEY]");
     let s = rx.gh_token.replace_all(&s, "[REDACTED_TOKEN]");
@@ -461,7 +473,7 @@ fn truncate_utf8_bytes(raw: &str, max_bytes: usize) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// Diagnostics Collection (Never reads subtitle checkpoints or .credentials.json)
+// Diagnostics Collection (Never reads checkpoints, .credentials.json, usage_ledger.json, or model_pricing_cache.json)
 // ---------------------------------------------------------------------------
 
 fn read_tail_lines(path: &Path, max_lines: usize) -> Option<String> {
@@ -480,7 +492,8 @@ fn read_tail_lines(path: &Path, max_lines: usize) -> Option<String> {
 }
 
 /// Read and sanitize the last ~150 lines from `<data_dir>/logs/app.log` and
-/// `<data_dir>/setup-bootstrap.log`. Never touches `checkpoints/` or `.credentials.json`.
+/// `<data_dir>/setup-bootstrap.log`. Never touches `checkpoints/`, `.credentials.json`,
+/// `usage_ledger.json`, or `model_pricing_cache.json`.
 pub fn collect_sanitized_log_excerpt(data_dir: &Path) -> String {
     let mut sections: Vec<String> = Vec::new();
 
@@ -1759,6 +1772,16 @@ mod tests {
             r#"{"sourceText":"PRIVATE_SUBTITLE_TEXT_NEVER_INCLUDE"}"#,
         )
         .unwrap();
+        fs::write(
+            data_dir.join("usage_ledger.json"),
+            r#"{"entries":[{"model":"USAGE_LEDGER_SECRET_MARKER"}]}"#,
+        )
+        .unwrap();
+        fs::write(
+            data_dir.join("model_pricing_cache.json"),
+            r#"{"rates":{"MODEL_PRICING_CACHE_SECRET_MARKER":1.0}}"#,
+        )
+        .unwrap();
 
         let catalog = setup_manager::load_embedded_catalog().unwrap();
         let gpu = GpuInfo {
@@ -1780,6 +1803,8 @@ mod tests {
         assert!(!preview.log_excerpt.contains("Petar"));
         assert!(!preview.log_excerpt.contains("SECRET_CREDENTIAL_MARKER"));
         assert!(!preview.log_excerpt.contains("PRIVATE_SUBTITLE_TEXT_NEVER_INCLUDE"));
+        assert!(!preview.log_excerpt.contains("USAGE_LEDGER_SECRET_MARKER"));
+        assert!(!preview.log_excerpt.contains("MODEL_PRICING_CACHE_SECRET_MARKER"));
 
         let saved_path = save_diagnostics_local_to_data_dir(data_dir, &preview).unwrap();
         assert!(Path::new(&saved_path).is_file());
@@ -1788,6 +1813,8 @@ mod tests {
         assert!(saved_content.contains("NVIDIA GeForce RTX 4060"));
         assert!(!saved_content.contains("sk-supersecret123456"));
         assert!(!saved_content.contains("PRIVATE_SUBTITLE_TEXT_NEVER_INCLUDE"));
+        assert!(!saved_content.contains("USAGE_LEDGER_SECRET_MARKER"));
+        assert!(!saved_content.contains("MODEL_PRICING_CACHE_SECRET_MARKER"));
 
         let (crash_path, crash_payload) = write_subprocess_failure_report_to_data_dir(
             data_dir,
@@ -1873,6 +1900,55 @@ mod tests {
         assert_eq!(cfg.telemetry_cohort_month, "2026-12");
         assert_ne!(cfg.telemetry_cohort_salt, first_salt);
         assert_eq!(cfg.telemetry_cohort_salt.len(), 32);
+    }
+
+    #[test]
+    fn sanitizer_redacts_multi_provider_api_keys() {
+        let fake_anthropic = ["sk-ant-", "api03-TestDummyKey_0123456789ABCDEF"].concat();
+        let fake_openrouter = ["sk-or-", "v1-TestDummyKey_0123456789ABCDEF"].concat();
+        let fake_groq = ["gsk_", "TestDummyGroqKey0123456789ABCD"].concat();
+        let fake_xai = ["xai-", "TestDummyXaiKey_0123456789-ABCD"].concat();
+        let fake_fireworks = ["fw_", "TestDummyFireworks_0123456789"].concat();
+        let fake_together = ["tgp_v1_", "TestDummyTogether_0123456789"].concat();
+
+        let raw = format!(
+            "Anthropic: {fake_anthropic}\n\
+             OpenRouter: {fake_openrouter}\n\
+             Groq: {fake_groq}\n\
+             xAI: {fake_xai}\n\
+             Fireworks: {fake_fireworks}\n\
+             Together: {fake_together}\n\
+             Short non-key: gsk_short xai-short fw_short tgp_v1_short"
+        );
+
+        let sanitized = sanitize_diagnostic_text(&raw);
+
+        for (label, secret) in [
+            ("Anthropic", &fake_anthropic),
+            ("OpenRouter", &fake_openrouter),
+            ("Groq", &fake_groq),
+            ("xAI", &fake_xai),
+            ("Fireworks", &fake_fireworks),
+            ("Together", &fake_together),
+        ] {
+            assert!(
+                !sanitized.contains(secret),
+                "{label} key leaked into sanitized output: {sanitized}"
+            );
+            assert!(
+                sanitized.contains(&format!("{label}: [REDACTED_API_KEY]")),
+                "{label} key was not replaced with [REDACTED_API_KEY]: {sanitized}"
+            );
+        }
+
+        // Short tokens below minimum length should remain untouched
+        assert!(sanitized.contains("gsk_short"));
+        assert!(sanitized.contains("xai-short"));
+        assert!(sanitized.contains("fw_short"));
+        assert!(sanitized.contains("tgp_v1_short"));
+
+        // Idempotent
+        assert_eq!(sanitize_diagnostic_text(&sanitized), sanitized);
     }
 
     #[test]

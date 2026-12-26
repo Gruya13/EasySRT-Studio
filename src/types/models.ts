@@ -109,7 +109,138 @@ export type AddressForm = "auto" | "politeVi" | "informalTi";
 export type TranslationProviderKind =
   | "localLlama"
   | "deepSeek"
+  | "openAi"
+  | "anthropic"
+  | "gemini"
+  | "openRouter"
+  | "groq"
+  | "mistral"
+  | "xai"
+  | "together"
+  | "fireworks"
   | "customOpenAi";
+
+export interface ModelPricingRate {
+  inputUsdPer1m: number;
+  cachedInputUsdPer1m?: number | null;
+  outputUsdPer1m: number;
+}
+
+export interface ProviderModelOption {
+  id: string;
+  label: string;
+  tier?: string | null;
+  contextWindow?: number | null;
+  pricing?: ModelPricingRate | null;
+  isCurated?: boolean;
+}
+
+export interface ProviderDescriptorDto {
+  id: TranslationProviderKind;
+  displayName: string;
+  wireProtocol: string;
+  defaultBaseUrl?: string | null;
+  defaultModel?: string | null;
+  requiresApiKey: boolean;
+  supportsModelDiscovery: boolean;
+  apiKeyUrl?: string | null;
+  curatedModels: ProviderModelOption[];
+}
+
+export interface ProviderConnectionTestResult {
+  ok: boolean;
+  latencyMs: number;
+  modelCount?: number | null;
+  error?: string | null;
+}
+
+export interface TokenUsage {
+  inputTokens: number;
+  cachedInputTokens: number;
+  outputTokens: number;
+  reportedCostUsd?: number | null;
+}
+
+export interface ProjectUsageSummary {
+  provider: TranslationProviderKind;
+  model: string;
+  inputTokens: number;
+  cachedInputTokens: number;
+  outputTokens: number;
+  estimatedCostUsd: number;
+  pricingKnown: boolean;
+}
+
+export interface UsageLedgerEntry {
+  id: string;
+  timestampEpochMs: number;
+  jobId: string;
+  provider: TranslationProviderKind;
+  model: string;
+  audioDurationMs: number;
+  inputTokens: number;
+  cachedInputTokens: number;
+  outputTokens: number;
+  estimatedCostUsd: number;
+  pricingKnown: boolean;
+}
+
+export interface UsageTotals {
+  jobCount: number;
+  audioDurationMs: number;
+  inputTokens: number;
+  cachedInputTokens: number;
+  outputTokens: number;
+  estimatedCostUsd: number;
+  unpricedJobCount: number;
+}
+
+export interface UsageBreakdownRow {
+  provider: TranslationProviderKind;
+  model: string;
+  jobCount: number;
+  audioDurationMs: number;
+  inputTokens: number;
+  cachedInputTokens: number;
+  outputTokens: number;
+  estimatedCostUsd: number;
+  pricingKnown: boolean;
+}
+
+export interface UsageLedgerSummary {
+  today: UsageTotals;
+  month: UsageTotals;
+  allTime: UsageTotals;
+  avgCostPer10MinUsd?: number | null;
+  byProviderModel: UsageBreakdownRow[];
+  entryCount: number;
+  archivedEntryCount: number;
+}
+
+export interface MatchedGlossaryPackMeta {
+  packId: string;
+  packNameEn: string;
+  packNameSr: string;
+  packVersion: string;
+  appliedTermCount: number;
+}
+
+export interface GlobalGlossaryPackSummary {
+  id: string;
+  nameEn: string;
+  nameSr: string;
+  version: string;
+  keywords: string[];
+  sha256: string;
+  termCount: number;
+}
+
+export interface GlobalGlossarySyncStatus {
+  enabled: boolean;
+  cachedPackCount: number;
+  lastSyncedAt: string | null;
+  packs: GlobalGlossaryPackSummary[];
+}
 
 export interface CustomModelEntry {
   id: string;
@@ -124,6 +255,8 @@ export interface TranslationConfig {
   deepseekModel: string;
   customBaseUrl: string;
   customModel: string;
+  providerModels?: Partial<Record<TranslationProviderKind, string>>;
+  customPricingPer1m?: Record<string, ModelPricingRate>;
   batchSize: number;
   contextWindow: number;
 }
@@ -176,6 +309,8 @@ export interface AppConfig {
   allowLocalEncryptedVault?: boolean;
   glossaryProfiles?: GlossaryProfile[];
   activeGlossaryProfileId?: string | null;
+  shortcuts?: Record<string, string>;
+  autoSyncGlobalGlossaries?: boolean;
 }
 
 export interface UpdateCheckResult {
@@ -213,6 +348,8 @@ export interface SubtitleCue {
   translatedVariants?: Partial<Record<TranslationStyle, string>>;
   cps: number;
   warnings: string[];
+  asrConfidence?: number | null;
+  lowConfidenceWords?: string[];
 }
 
 export interface JobOptions {
@@ -226,6 +363,8 @@ export interface JobOptions {
   translationStyle?: TranslationStyle;
   addressForm?: AddressForm;
   removeFillers?: boolean;
+  autoCondenseHighCps?: boolean;
+  useGlobalDomainGlossary?: boolean;
   providerOverride: TranslationProviderKind | null;
 }
 
@@ -263,6 +402,8 @@ export interface SubtitleProject {
   completedTranslationStyle?: TranslationStyle | null;
   topicContext?: string | null;
   timelineClips?: TimelineAudioClip[];
+  lastUsage?: ProjectUsageSummary | null;
+  matchedGlobalGlossaryPack?: MatchedGlossaryPackMeta | null;
   errorMessage: string | null;
   updatedAt: string;
 }
@@ -281,6 +422,7 @@ export interface ExportResult {
 export interface ApiKeyStatus {
   hasDeepSeekKey: boolean;
   hasCustomApiKey: boolean;
+  providerKeys?: Partial<Record<TranslationProviderKind, boolean>>;
   storageBackend: string;
 }
 

@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-26
+
+### Added
+- **ui:** add 7-tab SettingsPanel, 11-provider Models/Cost UI, Prečice recorder, and EN/SR parity (`74435bd`)
+- **ui:** upgrade FilesPanel 2-line rows, SR->SR guard, DualEditor review/glossary pill, and timeline pips (`819ea44`)
+- **ui:** implement flat 1px chrome, 4-line resizable splitters, Export CPS banner, and 11-provider confirm modal (`f2193f3`)
+- **store:** wire 12 providers, usage ledger, global glossaries, ASR review, and updater auto-open (`b96109f`)
+- **backend:** wire 12 providers, usage ledger, global glossaries, auto-CPS, and telemetry fixes (`5f8c04d`)
+- **pipeline:** add two-window podcast probe and cue ASR confidence scoring (`1b458f8`)
+- **translator:** add Anthropic Messages, usage stats, truncated-JSON salvage, and Issue #11 filler fixes (`ef39653`)
+- **pipeline:** add 12-provider registry, usage ledger, and SHA-256 global glossary client (`7dcde5c`)
+- **ui:** add workspace layout, Cyrillic-resilient shortcuts, glossary templates, and edit diff learner (`caa1798`)
+- **worker:** add 8 read-only domain glossary packs and expanded key redaction (`c4ee7bc`)
+- **models:** add v0.6.0 shared contracts and 12-provider key isolation (`4951f40`)
+
+### Fixed
+- **pipeline:** scale local LLM context, expand secret redaction, add linguistic eval (`d70c181`)
+- **ci:** pass Common Controls v6 manifest via CARGO_ENCODED_RUSTFLAGS for Windows lib tests (`b049d37`)
+- **build:** embed Common Controls v6 manifest in Windows MSVC test binaries (`491cc75`)
+
+### Documentation
+- **user:** document v0.6.0 multi-provider AI, glossaries, shortcuts, and architecture (`8d33dd9`)
+
+### Maintenance
+- **ci:** remove temporary Windows DLL diagnostic step from release workflow (`580ae1d`)
+
 ## [0.5.1] - 2026-12-02
 
 ### Added
@@ -103,7 +129,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Automatic one-step setup for core AI runtime (FFmpeg, Whisper, llama.cpp) and Windows VC++ runtime DLLs (`49408f9`).
 - Dynamic runtime version display and GitHub signed in-app updater (`c3fa2f8`).
 
-[Unreleased]: https://github.com/Gruya13/EasySRT-Studio/compare/v0.5.1...HEAD
+[Unreleased]: https://github.com/Gruya13/EasySRT-Studio/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/Gruya13/EasySRT-Studio/compare/v0.5.1...v0.6.0
 [0.5.1]: https://github.com/Gruya13/EasySRT-Studio/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/Gruya13/EasySRT-Studio/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/Gruya13/EasySRT-Studio/compare/v0.3.2...v0.4.0

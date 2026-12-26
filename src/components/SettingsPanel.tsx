@@ -1,6 +1,22 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { getDictionary, normalizeUiLanguage } from "../i18n";
 import {
+  GLOSSARY_STARTER_PACKS,
+  getGlossaryStarterPack,
+  mergeGlossaryPackTerms,
+} from "../lib/glossaryTemplates";
+import {
+  STUDIO_SHORTCUT_DEFINITIONS,
+  UNBOUND_SHORTCUT,
+  assignShortcutWithConflictResolution,
+  formatShortcutForDisplay,
+  recordShortcutFromEvent,
+  resolveEffectiveShortcuts,
+  validateShortcutCombo,
+  type ShortcutActionId,
+  type ShortcutGroup,
+} from "../lib/shortcuts";
+import {
   formatBytes,
   formatDurationShort,
   isTauriRuntime,
@@ -11,7 +27,19 @@ import {
   openDialogPreservingMaximize,
 } from "../lib/tauri";
 import {
+  applyWorkspaceLayoutPreset,
+  detectWorkspaceLayoutPreset,
+  loadWorkspaceLayout,
+  resetWorkspaceLayout,
+  type WorkspaceLayoutPresetId,
+  type WorkspaceLayoutState,
+} from "../lib/workspaceLayout";
+import {
+  CLOUD_PROVIDER_KINDS,
+  hasConfiguredProviderKey,
+  isCloudTranslationProvider,
   isEffectiveCrashReportingEnabled,
+  isSameLanguagePolish,
   useAppStore,
 } from "../stores/appStore";
 import {
@@ -19,7 +47,9 @@ import {
   type AddressForm,
   type CatalogItemKind,
   type ExportFormat,
+  type ModelPricingRate,
   type MultiClipExportMode,
+  type ProviderModelOption,
   type SegmentPreset,
   type SerbianScript,
   type TelemetrySamplePayloads,
@@ -32,8 +62,91 @@ type SettingsTabId =
   | "titlovi"
   | "modeli"
   | "izvoz"
+  | "precice"
   | "opste"
   | "privatnost";
+
+const FALLBACK_PROVIDER_NAMES: Record<TranslationProviderKind, string> = {
+  localLlama: "Local Llama",
+  deepSeek: "DeepSeek",
+  openAi: "OpenAI",
+  anthropic: "Anthropic",
+  gemini: "Gemini",
+  openRouter: "OpenRouter",
+  groq: "Groq",
+  mistral: "Mistral",
+  xai: "xAI",
+  together: "Together",
+  fireworks: "Fireworks",
+  customOpenAi: "Custom OpenAI",
+};
+
+const FALLBACK_PROVIDER_MODELS: Partial<Record<TranslationProviderKind, string>> =
+  {
+    deepSeek: "deepseek-chat",
+    openAi: "gpt-4.1-mini",
+    anthropic: "claude-sonnet-4-5",
+    gemini: "gemini-2.5-flash",
+    openRouter: "google/gemini-2.5-flash",
+    groq: "llama-3.3-70b-versatile",
+    mistral: "mistral-medium-latest",
+    xai: "grok-3-mini",
+    together: "meta-llama/Llama-3.3-70B-Instruct-Turbo",
+    fireworks: "accounts/fireworks/models/deepseek-v3",
+    customOpenAi: "gpt-4o-mini",
+  };
+
+const KEY_PREFIX_RULES: Partial<Record<TranslationProviderKind, string>> = {
+  deepSeek: "sk-",
+  anthropic: "sk-ant-",
+  groq: "gsk_",
+  xai: "xai-",
+  fireworks: "fw_",
+  together: "tgp_v1_",
+  gemini: "AIza",
+};
+
+const SHORTCUT_GROUPS: readonly ShortcutGroup[] = [
+  "playback",
+  "navigation",
+  "editing",
+  "workflow",
+];
+
+function isMacPlatform(): boolean {
+  if (typeof navigator === "undefined") return false;
+  return /mac/i.test(navigator.platform || navigator.userAgent || "");
+}
+
+function formatUsd(amount: number): string {
+  if (!Number.isFinite(amount) || amount <= 0) return "$0.00";
+  if (amount < 0.01) return `$${amount.toFixed(4)}`;
+  if (amount < 1) return `$${amount.toFixed(3)}`;
+  return `$${amount.toFixed(2)}`;
+}
+
+function formatTokenCount(count: number): string {
+  if (!Number.isFinite(count) || count <= 0) return "0";
+  if (count >= 1_000_000) return `${(count / 1_000_000).toFixed(2)}M`;
+  if (count >= 1_000) return `${(count / 1_000).toFixed(1)}k`;
+  return String(Math.round(count));
+}
+
+function formatSyncTimestamp(iso: string | null | undefined, lang: "en" | "sr"): string {
+  if (!iso) return "";
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return iso;
+  try {
+    return date.toLocaleString(lang === "sr" ? "sr-Latn-RS" : "en-US", {
+      month: "short",
+      day: "numeric",
+      hour: "2-digit",
+      minute: "2-digit",
+    });
+  } catch {
+    return iso;
+  }
+}
 
 interface NumericFieldInputProps {
   id: string;
@@ -120,11 +233,46 @@ function NumericFieldInput({
   );
 }
 
+function getViewportSize() {
+  if (typeof window === "undefined") {
+    return { width: 1280, height: 800 };
+  }
+  return { width: window.innerWidth, height: window.innerHeight };
+}
+
+function dispatchWorkspaceLayoutChange(layout: WorkspaceLayoutState) {
+  if (typeof window === "undefined") return;
+  window.dispatchEvent(
+    new CustomEvent("easysrt:workspace-layout-change", { detail: layout }),
+  );
+}
+
+const FLAT_CARD_STYLE: React.CSSProperties = {
+  border: "1px solid rgba(255, 255, 255, 0.08)",
+  borderRadius: "8px",
+  background: "rgba(255, 255, 255, 0.02)",
+  padding: "10px",
+  display: "flex",
+  flexDirection: "column",
+  gap: "8px",
+};
+
 export function SettingsPanel() {
   const config = useAppStore((s) => s.config);
   const setupStatus = useAppStore((s) => s.setupStatus);
   const catalog = useAppStore((s) => s.catalog);
   const apiKeyStatus = useAppStore((s) => s.apiKeyStatus);
+  const hasConfiguredCloudKey = useAppStore((s) => s.hasConfiguredCloudKey);
+  const providerDescriptors = useAppStore((s) => s.providerDescriptors);
+  const providerModelsCache = useAppStore((s) => s.providerModelsCache);
+  const fetchingModelsProvider = useAppStore((s) => s.fetchingModelsProvider);
+  const testingConnectionProvider = useAppStore(
+    (s) => s.testingConnectionProvider,
+  );
+  const lastConnectionTest = useAppStore((s) => s.lastConnectionTest);
+  const usageLedger = useAppStore((s) => s.usageLedger);
+  const globalGlossaryStatus = useAppStore((s) => s.globalGlossaryStatus);
+  const syncingGlobalGlossaries = useAppStore((s) => s.syncingGlobalGlossaries);
   const checkpoints = useAppStore((s) => s.checkpoints);
   const jobOptions = useAppStore((s) => s.jobOptions);
   const activeJobId = useAppStore((s) => s.activeJobId);
@@ -161,6 +309,12 @@ export function SettingsPanel() {
   const runImportCustomModel = useAppStore((s) => s.runImportCustomModel);
   const runSetApiKey = useAppStore((s) => s.runSetApiKey);
   const runClearApiKey = useAppStore((s) => s.runClearApiKey);
+  const refreshProviderModels = useAppStore((s) => s.refreshProviderModels);
+  const runTestProviderConnection = useAppStore(
+    (s) => s.runTestProviderConnection,
+  );
+  const runResetUsageLedger = useAppStore((s) => s.runResetUsageLedger);
+  const runSyncGlobalGlossaries = useAppStore((s) => s.runSyncGlobalGlossaries);
   const runExportSubtitles = useAppStore((s) => s.runExportSubtitles);
   const loadCheckpointIntoEditor = useAppStore(
     (s) => s.loadCheckpointIntoEditor,
@@ -176,11 +330,9 @@ export function SettingsPanel() {
     config.modelsDirOverride ?? "",
   );
   const [apiKeyInput, setApiKeyInput] = useState("");
-  const [cloudEndpointDraft, setCloudEndpointDraft] = useState(
-    config.translation.deepseekModel,
-  );
-  const [customModelDraft, setCustomModelDraft] = useState(
-    config.translation.customModel,
+  const [modelDraft, setModelDraft] = useState("");
+  const [customBaseUrlDraft, setCustomBaseUrlDraft] = useState(
+    config.translation.customBaseUrl,
   );
   const [exportDirDraft, setExportDirDraft] = useState(
     config.export.outputDir ?? "",
@@ -195,6 +347,22 @@ export function SettingsPanel() {
   const [sampleTab, setSampleTab] = useState<"crash" | "metrics" | "training">(
     "metrics",
   );
+  const [confirmResetUsage, setConfirmResetUsage] = useState(false);
+  const [customInputRateDraft, setCustomInputRateDraft] = useState("");
+  const [customCachedRateDraft, setCustomCachedRateDraft] = useState("");
+  const [customOutputRateDraft, setCustomOutputRateDraft] = useState("");
+
+  // Shortcuts tab state
+  const [shortcutSearch, setShortcutSearch] = useState("");
+  const [recordingActionId, setRecordingActionId] =
+    useState<ShortcutActionId | null>(null);
+  const [shortcutError, setShortcutError] = useState<string | null>(null);
+  const [shortcutNotice, setShortcutNotice] = useState<string | null>(null);
+
+  // Workspace layout preset state
+  const [workspaceLayout, setWorkspaceLayout] = useState<WorkspaceLayoutState>(
+    () => loadWorkspaceLayout(getViewportSize()),
+  );
 
   const segFlashTimerRef = useRef<number | null>(null);
   const modelImportInputRef = useRef<HTMLInputElement | null>(null);
@@ -202,9 +370,127 @@ export function SettingsPanel() {
 
   const lang = normalizeUiLanguage(config.uiLanguage);
   const t = getDictionary(lang);
+  const isMac = useMemo(() => isMacPlatform(), []);
 
   const effectiveProvider: TranslationProviderKind =
     jobOptions.providerOverride ?? config.translation.provider;
+  const isOnline = isCloudTranslationProvider(effectiveProvider);
+
+  const configuredCloudProviders = useMemo(
+    () =>
+      CLOUD_PROVIDER_KINDS.filter((kind) =>
+        hasConfiguredProviderKey(apiKeyStatus, kind),
+      ),
+    [apiKeyStatus],
+  );
+
+  const [lastOnlineProvider, setLastOnlineProvider] =
+    useState<TranslationProviderKind>(
+      isCloudTranslationProvider(effectiveProvider)
+        ? effectiveProvider
+        : "deepSeek",
+    );
+
+  useEffect(() => {
+    if (isCloudTranslationProvider(effectiveProvider)) {
+      setLastOnlineProvider(effectiveProvider);
+    }
+  }, [effectiveProvider]);
+
+  const activeCloudProvider: TranslationProviderKind = isOnline
+    ? effectiveProvider
+    : lastOnlineProvider;
+
+  const getProviderDescriptor = (id: TranslationProviderKind) =>
+    providerDescriptors.find((d) => d.id === id) ?? null;
+
+  const getProviderLabel = (id: TranslationProviderKind) =>
+    getProviderDescriptor(id)?.displayName ?? FALLBACK_PROVIDER_NAMES[id] ?? id;
+
+  const activeCloudDescriptor = getProviderDescriptor(activeCloudProvider);
+
+  const resolveConfiguredModel = (
+    provider: TranslationProviderKind,
+  ): string => {
+    const mapped = config.translation.providerModels?.[provider]?.trim();
+    if (mapped) return mapped;
+    if (provider === "deepSeek" && config.translation.deepseekModel.trim()) {
+      return config.translation.deepseekModel.trim();
+    }
+    if (provider === "customOpenAi" && config.translation.customModel.trim()) {
+      return config.translation.customModel.trim();
+    }
+    return (
+      getProviderDescriptor(provider)?.defaultModel ??
+      FALLBACK_PROVIDER_MODELS[provider] ??
+      ""
+    );
+  };
+
+  const activeCloudModel = resolveConfiguredModel(activeCloudProvider);
+
+  useEffect(() => {
+    setModelDraft(activeCloudModel);
+    setCustomBaseUrlDraft(
+      config.translation.customBaseUrl || "https://api.openai.com/v1",
+    );
+  }, [
+    activeCloudProvider,
+    activeCloudModel,
+    config.translation.customBaseUrl,
+  ]);
+
+  const pricingKey = `${activeCloudProvider}:${activeCloudModel}`;
+  const existingCustomRate =
+    config.translation.customPricingPer1m?.[pricingKey] ?? null;
+
+  useEffect(() => {
+    if (existingCustomRate) {
+      setCustomInputRateDraft(String(existingCustomRate.inputUsdPer1m));
+      setCustomCachedRateDraft(
+        existingCustomRate.cachedInputUsdPer1m !== undefined &&
+          existingCustomRate.cachedInputUsdPer1m !== null
+          ? String(existingCustomRate.cachedInputUsdPer1m)
+          : "",
+      );
+      setCustomOutputRateDraft(String(existingCustomRate.outputUsdPer1m));
+    } else {
+      setCustomInputRateDraft("");
+      setCustomCachedRateDraft("");
+      setCustomOutputRateDraft("");
+    }
+  }, [pricingKey, existingCustomRate]);
+
+  const mergedModelOptions = useMemo<ProviderModelOption[]>(() => {
+    const curated = activeCloudDescriptor?.curatedModels ?? [];
+    const cached = providerModelsCache[activeCloudProvider] ?? [];
+    const seen = new Set<string>();
+    const combined: ProviderModelOption[] = [];
+    for (const opt of [...curated, ...cached]) {
+      const id = opt.id.trim();
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      combined.push(opt);
+    }
+    return combined;
+  }, [activeCloudDescriptor, providerModelsCache, activeCloudProvider]);
+
+  const hasCurrentApiKey = hasConfiguredProviderKey(
+    apiKeyStatus,
+    activeCloudProvider,
+  );
+
+  const keyPrefixWarning = useMemo(() => {
+    const trimmed = apiKeyInput.trim();
+    const expected = KEY_PREFIX_RULES[activeCloudProvider];
+    if (!trimmed || !expected || trimmed.startsWith(expected)) {
+      return null;
+    }
+    return lang === "en"
+      ? `${getProviderLabel(activeCloudProvider)} API keys normally start with ${expected} — verify you copied the secret key.`
+      : `${getProviderLabel(activeCloudProvider)} API ključevi obično počinju sa ${expected} — proverite da ste kopirali pravi API ključ.`;
+  }, [apiKeyInput, activeCloudProvider, lang, providerDescriptors]);
+
   const effectiveTranslationStyle: TranslationStyle =
     normalizeTranslationStyle(jobOptions.translationStyle);
   const splitOnSpeakerChange: boolean =
@@ -230,10 +516,19 @@ export function SettingsPanel() {
   useEffect(() => {
     setProfileNameInput(activeGlossaryProfile?.name ?? "");
   }, [activeGlossaryProfile?.id, activeGlossaryProfile?.name]);
+
   const activeProbe =
     (activeJobId ? probeResults[activeJobId] : null) ??
     (activeProject?.jobId ? probeResults[activeProject.jobId] : null) ??
     null;
+  const detectedLanguage =
+    activeProbe?.detectedLanguage ?? activeProject?.detectedLanguage ?? null;
+  const showSameLangPolishAlert = isSameLanguagePolish(
+    detectedLanguage,
+    jobOptions.targetLanguage,
+  );
+  const matchedPack = activeProject?.matchedGlobalGlossaryPack ?? null;
+
   const probeSuggestedAddressLabel =
     (jobOptions.addressForm ?? "auto") === "auto" &&
     (activeProbe?.suggestedAddress === "politeVi" ||
@@ -283,19 +578,6 @@ export function SettingsPanel() {
     };
   }, [showPayloadInspector, loadingPayloads]);
 
-  const [lastOnlineProvider, setLastOnlineProvider] = useState<
-    "deepSeek" | "customOpenAi"
-  >(effectiveProvider === "customOpenAi" ? "customOpenAi" : "deepSeek");
-
-  useEffect(() => {
-    if (
-      effectiveProvider === "deepSeek" ||
-      effectiveProvider === "customOpenAi"
-    ) {
-      setLastOnlineProvider(effectiveProvider);
-    }
-  }, [effectiveProvider]);
-
   useEffect(() => {
     setModelsDirDraft(config.modelsDirOverride ?? "");
   }, [config.modelsDirOverride]);
@@ -303,24 +585,6 @@ export function SettingsPanel() {
   useEffect(() => {
     setExportDirDraft(config.export.outputDir ?? "");
   }, [config.export.outputDir]);
-
-  useEffect(() => {
-    if (effectiveProvider === "deepSeek") {
-      setCloudEndpointDraft(config.translation.deepseekModel || "deepseek-chat");
-    } else if (effectiveProvider === "customOpenAi") {
-      setCloudEndpointDraft(
-        config.translation.customBaseUrl || "https://api.openai.com/v1",
-      );
-      setCustomModelDraft(config.translation.customModel || "gpt-4o-mini");
-    } else {
-      setCloudEndpointDraft("local llama-server");
-    }
-  }, [
-    effectiveProvider,
-    config.translation.deepseekModel,
-    config.translation.customBaseUrl,
-    config.translation.customModel,
-  ]);
 
   useEffect(() => {
     if (
@@ -338,6 +602,103 @@ export function SettingsPanel() {
       }
     };
   }, []);
+
+  // Listen to layout changes emitted by splitters or double-click resets
+  useEffect(() => {
+    const onLayoutChange = (e: Event) => {
+      const detail = (e as CustomEvent<WorkspaceLayoutState>).detail;
+      if (detail && typeof detail === "object") {
+        setWorkspaceLayout(detail);
+      } else {
+        setWorkspaceLayout(loadWorkspaceLayout(getViewportSize()));
+      }
+    };
+    window.addEventListener("easysrt:workspace-layout-change", onLayoutChange);
+    return () => {
+      window.removeEventListener(
+        "easysrt:workspace-layout-change",
+        onLayoutChange,
+      );
+    };
+  }, []);
+
+  // Shortcut recording listener (physical KeyboardEvent.code, Serbian Cyrillic resilient)
+  const shortcutOverrides = config.shortcuts ?? {};
+  const effectiveShortcuts = useMemo(
+    () => resolveEffectiveShortcuts(shortcutOverrides),
+    [shortcutOverrides],
+  );
+  const shortcutOverrideCount = Object.keys(shortcutOverrides).length;
+
+  useEffect(() => {
+    if (!recordingActionId) return;
+    const def = STUDIO_SHORTCUT_DEFINITIONS.find(
+      (item) => item.id === recordingActionId,
+    );
+    if (!def) return;
+
+    const handleKeyDown = (e: KeyboardEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+
+      if (e.code === "Escape" && !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey) {
+        setRecordingActionId(null);
+        setShortcutError(null);
+        return;
+      }
+
+      const recorded = recordShortcutFromEvent(e);
+      if (!recorded) return;
+
+      const validation = validateShortcutCombo(recorded, {
+        disallowBareTypingKeys: def.allowInTextInput,
+      });
+
+      if (!validation.valid) {
+        const displayCombo = formatShortcutForDisplay(recorded, isMac) || recorded;
+        if (validation.reason === "reserved") {
+          setShortcutError(
+            t.shortcuts.errorReserved.replace("{combo}", displayCombo),
+          );
+        } else if (validation.reason === "bare_key_unsafe") {
+          setShortcutError(t.shortcuts.errorBareUnsafe);
+        } else {
+          setShortcutError(displayCombo);
+        }
+        return;
+      }
+
+      const result = assignShortcutWithConflictResolution(
+        shortcutOverrides,
+        recordingActionId,
+        validation.normalized,
+      );
+      void updateConfig({ shortcuts: result.updated });
+      setRecordingActionId(null);
+      setShortcutError(null);
+
+      if (result.reassignedActionIds.length > 0) {
+        const labels = result.reassignedActionIds
+          .map((id) => t.shortcuts.actions[id])
+          .join(", ");
+        setShortcutNotice(
+          t.shortcuts.reassignedNotice
+            .replace(
+              "{combo}",
+              formatShortcutForDisplay(validation.normalized, isMac),
+            )
+            .replace("{actions}", labels),
+        );
+      } else {
+        setShortcutNotice(null);
+      }
+    };
+
+    window.addEventListener("keydown", handleKeyDown, true);
+    return () => {
+      window.removeEventListener("keydown", handleKeyDown, true);
+    };
+  }, [recordingActionId, shortcutOverrides, isMac, t.shortcuts, updateConfig]);
 
   const warningCount = useMemo(() => {
     if (!activeProject) return 0;
@@ -421,6 +782,14 @@ export function SettingsPanel() {
     setJobOptions({ glossary: next });
   };
 
+  const handleImportStarterPack = (packId: string) => {
+    if (!packId) return;
+    const pack = getGlossaryStarterPack(packId);
+    if (!pack) return;
+    const merged = mergeGlossaryPackTerms(jobOptions.glossary, pack);
+    setJobOptions({ glossary: merged });
+  };
+
   const handlePresetClick = (preset: SegmentPreset) => {
     setSegmentPreset(preset);
   };
@@ -494,45 +863,160 @@ export function SettingsPanel() {
   const handleSaveApiKey = async () => {
     const trimmed = apiKeyInput.trim();
     if (!trimmed) return;
-    const targetProvider: TranslationProviderKind =
-      effectiveProvider === "customOpenAi" ? "customOpenAi" : "deepSeek";
-    await runSetApiKey(targetProvider, trimmed);
+    await runSetApiKey(activeCloudProvider, trimmed);
     setApiKeyInput("");
   };
 
-  const commitCloudEndpoint = () => {
-    const trimmed = cloudEndpointDraft.trim();
-    if (effectiveProvider === "deepSeek") {
-      if (trimmed && trimmed !== config.translation.deepseekModel) {
-        void updateConfig({
-          translation: {
-            ...config.translation,
-            deepseekModel: trimmed,
-          },
-        });
-      }
-    } else if (effectiveProvider === "customOpenAi") {
-      if (trimmed && trimmed !== config.translation.customBaseUrl) {
-        void updateConfig({
-          translation: {
-            ...config.translation,
-            customBaseUrl: trimmed,
-          },
-        });
-      }
+  const commitProviderModel = (nextModelRaw: string) => {
+    const trimmed = nextModelRaw.trim();
+    if (!trimmed) {
+      setModelDraft(activeCloudModel);
+      return;
     }
+    const nextProviderModels = {
+      ...(config.translation.providerModels ?? {}),
+      [activeCloudProvider]: trimmed,
+    };
+    const nextTranslation = {
+      ...config.translation,
+      providerModels: nextProviderModels,
+      ...(activeCloudProvider === "deepSeek" ? { deepseekModel: trimmed } : {}),
+      ...(activeCloudProvider === "customOpenAi"
+        ? { customModel: trimmed }
+        : {}),
+    };
+    void updateConfig({ translation: nextTranslation });
   };
 
-  const commitCustomModel = () => {
-    const trimmed = customModelDraft.trim();
-    if (trimmed && trimmed !== config.translation.customModel) {
+  const commitCustomBaseUrl = () => {
+    const trimmed = customBaseUrlDraft.trim();
+    if (trimmed && trimmed !== config.translation.customBaseUrl) {
       void updateConfig({
         translation: {
           ...config.translation,
-          customModel: trimmed,
+          customBaseUrl: trimmed,
         },
       });
     }
+  };
+
+  const handleSaveCustomRate = () => {
+    const inRate = Number.parseFloat(customInputRateDraft);
+    const outRate = Number.parseFloat(customOutputRateDraft);
+    if (
+      !Number.isFinite(inRate) ||
+      inRate < 0 ||
+      !Number.isFinite(outRate) ||
+      outRate < 0
+    ) {
+      return;
+    }
+    const cachedRaw = customCachedRateDraft.trim();
+    const cachedRate = cachedRaw ? Number.parseFloat(cachedRaw) : null;
+    const nextRate: ModelPricingRate = {
+      inputUsdPer1m: inRate,
+      outputUsdPer1m: outRate,
+      ...(cachedRate !== null && Number.isFinite(cachedRate) && cachedRate >= 0
+        ? { cachedInputUsdPer1m: cachedRate }
+        : {}),
+    };
+    void updateConfig({
+      translation: {
+        ...config.translation,
+        customPricingPer1m: {
+          ...(config.translation.customPricingPer1m ?? {}),
+          [pricingKey]: nextRate,
+        },
+      },
+    });
+  };
+
+  const handleClearCustomRate = () => {
+    const nextMap = { ...(config.translation.customPricingPer1m ?? {}) };
+    delete nextMap[pricingKey];
+    void updateConfig({
+      translation: {
+        ...config.translation,
+        customPricingPer1m: nextMap,
+      },
+    });
+  };
+
+  const handleToggleHeaderMode = (mode: "local" | "api") => {
+    if (isRunningBatch) return;
+    if (mode === "local") {
+      void setEffectiveProvider("localLlama");
+      return;
+    }
+    if (!hasConfiguredCloudKey) return;
+    const target: TranslationProviderKind = hasConfiguredProviderKey(
+      apiKeyStatus,
+      lastOnlineProvider,
+    )
+      ? lastOnlineProvider
+      : configuredCloudProviders[0] ?? "deepSeek";
+    setLastOnlineProvider(target);
+    void setEffectiveProvider(target);
+  };
+
+  const handleApplyLayoutPreset = (presetId: WorkspaceLayoutPresetId) => {
+    const next = applyWorkspaceLayoutPreset(presetId, getViewportSize());
+    setWorkspaceLayout(next);
+    dispatchWorkspaceLayoutChange(next);
+  };
+
+  const handleResetLayout = () => {
+    const next = resetWorkspaceLayout(getViewportSize());
+    setWorkspaceLayout(next);
+    dispatchWorkspaceLayoutChange(next);
+  };
+
+  const handleClearSingleShortcut = (actionId: ShortcutActionId) => {
+    const result = assignShortcutWithConflictResolution(
+      shortcutOverrides,
+      actionId,
+      UNBOUND_SHORTCUT,
+    );
+    void updateConfig({ shortcuts: result.updated });
+    if (recordingActionId === actionId) {
+      setRecordingActionId(null);
+      setShortcutError(null);
+    }
+    setShortcutNotice(null);
+  };
+
+  const handleResetSingleShortcut = (actionId: ShortcutActionId) => {
+    const def = STUDIO_SHORTCUT_DEFINITIONS.find((d) => d.id === actionId);
+    if (!def) return;
+    const result = assignShortcutWithConflictResolution(
+      shortcutOverrides,
+      actionId,
+      def.defaultCombo,
+    );
+    void updateConfig({ shortcuts: result.updated });
+    if (recordingActionId === actionId) {
+      setRecordingActionId(null);
+      setShortcutError(null);
+    }
+    setShortcutNotice(
+      result.reassignedActionIds.length > 0
+        ? t.shortcuts.reassignedNotice
+            .replace("{combo}", formatShortcutForDisplay(def.defaultCombo, isMac))
+            .replace(
+              "{actions}",
+              result.reassignedActionIds
+                .map((id) => t.shortcuts.actions[id])
+                .join(", "),
+            )
+        : null,
+    );
+  };
+
+  const handleResetAllShortcuts = () => {
+    void updateConfig({ shortcuts: {} });
+    setRecordingActionId(null);
+    setShortcutError(null);
+    setShortcutNotice(null);
   };
 
   const toggleExportFormat = (fmt: ExportFormat) => {
@@ -573,20 +1057,6 @@ export function SettingsPanel() {
     }
   };
 
-  const isOnline =
-    effectiveProvider === "deepSeek" || effectiveProvider === "customOpenAi";
-  const modePillText =
-    effectiveProvider === "localLlama"
-      ? "OFFLINE"
-      : effectiveProvider === "deepSeek"
-        ? "ONLINE • DeepSeek"
-        : "ONLINE • Custom";
-
-  const hasCurrentApiKey =
-    effectiveProvider === "customOpenAi"
-      ? apiKeyStatus.hasCustomApiKey
-      : apiKeyStatus.hasDeepSeekKey;
-
   const gpuBannerLabel =
     setupStatus?.gpu.hasNvidia && setupStatus.gpu.gpuName
       ? `${setupStatus.gpu.gpuName} • ${setupStatus.gpu.vramMb} MB VRAM`
@@ -595,11 +1065,15 @@ export function SettingsPanel() {
   const storageMode = (setupStatus?.storage.mode ?? "installed").toUpperCase();
   const storageDataDir = setupStatus?.storage.dataDir ?? "./data";
 
+  const activeLayoutPreset = detectWorkspaceLayoutPreset(workspaceLayout);
+  const connectionTestResult = lastConnectionTest[activeCloudProvider] ?? null;
+
   const tabs: Array<{ id: SettingsTabId; label: string; alertDot?: boolean }> = [
-    { id: "obrada", label: lang === "en" ? "Processing" : "Obrada" },
-    { id: "titlovi", label: lang === "en" ? "Subtitles" : "Titlovi" },
+    { id: "obrada", label: t.settings.tabProcessing },
+    { id: "titlovi", label: t.settings.tabSubtitles },
     { id: "modeli", label: lang === "en" ? "Models" : "Modeli" },
-    { id: "izvoz", label: lang === "en" ? "Export" : "Izvoz" },
+    { id: "izvoz", label: t.settings.tabExport },
+    { id: "precice", label: t.settings.tabShortcuts },
     { id: "opste", label: lang === "en" ? "General" : "Opšte" },
     {
       id: "privatnost",
@@ -607,6 +1081,31 @@ export function SettingsPanel() {
       alertDot: needsUpgradeConfirmation,
     },
   ];
+
+  const normalizedShortcutQuery = shortcutSearch.trim().toLowerCase();
+  const filteredShortcutGroups = useMemo(() => {
+    return SHORTCUT_GROUPS.map((group) => {
+      const items = STUDIO_SHORTCUT_DEFINITIONS.filter((def) => {
+        if (def.group !== group) return false;
+        if (!normalizedShortcutQuery) return true;
+        const actionLabel = t.shortcuts.actions[def.id].toLowerCase();
+        const groupLabel = t.shortcuts.groups[group].toLowerCase();
+        const displayCombo = formatShortcutForDisplay(
+          effectiveShortcuts[def.id],
+          isMac,
+        ).toLowerCase();
+        return (
+          actionLabel.includes(normalizedShortcutQuery) ||
+          groupLabel.includes(normalizedShortcutQuery) ||
+          displayCombo.includes(normalizedShortcutQuery)
+        );
+      });
+      return { group, items };
+    }).filter((entry) => entry.items.length > 0);
+  }, [normalizedShortcutQuery, t.shortcuts, effectiveShortcuts, isMac]);
+
+  const usageTotalEntries =
+    (usageLedger?.entryCount ?? 0) + (usageLedger?.archivedEntryCount ?? 0);
 
   return (
     <section
@@ -642,21 +1141,88 @@ export function SettingsPanel() {
           })}
         </div>
 
-        <button
-          id="settings-mode-pill"
-          type="button"
-          className={`settings-mode-pill${isOnline ? " online" : ""}`}
-          style={{ cursor: "pointer" }}
-          title={
-            lang === "en"
-              ? "Switch Offline / Online mode in Models"
-              : "Promeni Offline / Online režim u Modelima"
-          }
-          onClick={() => setActiveTab("modeli")}
+        <div
+          style={{
+            display: "inline-flex",
+            alignItems: "center",
+            gap: "6px",
+            flexShrink: 0,
+          }}
         >
-          <span className="mode-dot" />
-          <span id="settings-mode-text">{modePillText}</span>
-        </button>
+          {/* UI-3: Lokalno | API Segmented Toggle */}
+          <div
+            id="settings-mode-toggle"
+            className="s-seg"
+            role="group"
+            aria-label={lang === "en" ? "Engine mode" : "Režim obrade"}
+            style={{ width: "auto", minWidth: "118px", height: "26px" }}
+          >
+            <button
+              type="button"
+              id="settings-mode-local-btn"
+              className={`s-seg-btn${!isOnline ? " active-accent" : ""}`}
+              style={{ padding: "0 8px", fontSize: "11px" }}
+              disabled={isRunningBatch}
+              aria-pressed={!isOnline}
+              onClick={() => handleToggleHeaderMode("local")}
+            >
+              {t.settings.modeLocal}
+            </button>
+            <button
+              type="button"
+              id="settings-mode-api-btn"
+              className={`s-seg-btn${isOnline ? " active-info" : ""}`}
+              style={{
+                padding: "0 8px",
+                fontSize: "11px",
+                opacity: !hasConfiguredCloudKey || isRunningBatch ? 0.5 : 1,
+                cursor:
+                  !hasConfiguredCloudKey || isRunningBatch
+                    ? "not-allowed"
+                    : "pointer",
+              }}
+              disabled={!hasConfiguredCloudKey || isRunningBatch}
+              aria-pressed={isOnline}
+              title={
+                !hasConfiguredCloudKey
+                  ? t.settings.apiModeRequiresKey
+                  : `${getProviderLabel(effectiveProvider)} (${activeCloudModel})`
+              }
+              onClick={() => handleToggleHeaderMode("api")}
+            >
+              {t.settings.modeApi}
+            </button>
+          </div>
+
+          {/* UI-5: Provider Quick-Picker when API active and 2+ keys configured */}
+          {isOnline && configuredCloudProviders.length >= 2 && (
+            <select
+              id="settings-provider-quick-picker"
+              className="s-select"
+              aria-label={t.settings.providerQuickPickerLabel}
+              disabled={isRunningBatch}
+              value={effectiveProvider}
+              style={{
+                height: "26px",
+                width: "auto",
+                maxWidth: "130px",
+                padding: "0 6px",
+                fontSize: "11px",
+              }}
+              onChange={(e) => {
+                const next = e.target.value as TranslationProviderKind;
+                setLastOnlineProvider(next);
+                void setEffectiveProvider(next);
+              }}
+            >
+              {configuredCloudProviders.map((prov) => (
+                <option key={prov} value={prov}>
+                  {getProviderLabel(prov)}
+                </option>
+              ))}
+            </select>
+          )}
+        </div>
       </header>
 
       <div className="settings-body">
@@ -706,6 +1272,55 @@ export function SettingsPanel() {
                 </select>
               </div>
             </div>
+
+            {/* BUG-2: SR -> SR Polish guard chip + 1-click Prevedi na EN */}
+            {showSameLangPolishAlert && (
+              <div
+                id="s-same-lang-alert"
+                role="status"
+                style={{
+                  display: "flex",
+                  flexWrap: "wrap",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: "8px",
+                  padding: "7px 10px",
+                  borderRadius: "6px",
+                  border: "1px solid rgba(245, 158, 11, 0.35)",
+                  background: "rgba(245, 158, 11, 0.08)",
+                  fontSize: "11px",
+                  color: "#fde68a",
+                }}
+              >
+                <div style={{ display: "flex", alignItems: "center", gap: "8px", minWidth: 0 }}>
+                  <span
+                    style={{
+                      fontWeight: 700,
+                      padding: "1px 6px",
+                      borderRadius: "4px",
+                      background: "rgba(245, 158, 11, 0.2)",
+                      border: "1px solid rgba(245, 158, 11, 0.35)",
+                      whiteSpace: "nowrap",
+                    }}
+                  >
+                    {t.workspace.sameLangPolishBadge
+                      .replace("{src}", (detectedLanguage ?? "sr").toUpperCase())
+                      .replace("{dst}", jobOptions.targetLanguage.toUpperCase())}
+                  </span>
+                  <span style={{ color: "rgba(254, 243, 199, 0.85)" }}>
+                    {t.workspace.sameLangPolishHint}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  id="s-btn-switch-to-en"
+                  className="s-mini-btn compact amber"
+                  onClick={() => setJobOptions({ targetLanguage: "en" })}
+                >
+                  {t.workspace.switchToEnBtn}
+                </button>
+              </div>
+            )}
 
             <div className="s-grid-2">
               <div className="s-field">
@@ -787,8 +1402,8 @@ export function SettingsPanel() {
                     className="s-probe-hint"
                     title={
                       lang === "en"
-                        ? `Auto-detected from active media probe`
-                        : `Automatski predloženo iz analize medija`
+                        ? "Auto-detected from active media probe"
+                        : "Automatski predloženo iz analize medija"
                     }
                   >
                     Probe: {probeSuggestedAddressLabel}
@@ -840,7 +1455,10 @@ export function SettingsPanel() {
             </div>
 
             <div className="s-toggle-grid">
-              <label className="s-toggle-card compact" title={t.workspace.polishSerbianHint}>
+              <label
+                className="s-toggle-card compact"
+                title={t.workspace.polishSerbianHint}
+              >
                 <span className="s-toggle-meta">
                   <span className="s-toggle-title">
                     {lang === "en" ? "LLM Polish" : "LLM poliranje"}
@@ -988,19 +1606,98 @@ export function SettingsPanel() {
                   </span>
                 </button>
 
-                {glossaryExpanded && glossaryEntries.length > 0 && (
-                  <button
-                    type="button"
-                    className="s-mini-btn compact danger"
-                    onClick={() => setJobOptions({ glossary: {} })}
-                  >
-                    {t.workspace.glossaryClear}
-                  </button>
-                )}
+                <div style={{ display: "inline-flex", alignItems: "center", gap: "6px" }}>
+                  {matchedPack && (
+                    <span
+                      id="s-glossary-global-badge"
+                      className="s-pill-green"
+                      style={{ fontSize: "10px", padding: "1px 6px" }}
+                      title={`v${matchedPack.packVersion}`}
+                    >
+                      {t.workspace.glossaryGlobalBadge
+                        .replace(
+                          "{name}",
+                          lang === "sr"
+                            ? matchedPack.packNameSr
+                            : matchedPack.packNameEn,
+                        )
+                        .replace(
+                          "{count}",
+                          String(matchedPack.appliedTermCount),
+                        )}
+                    </span>
+                  )}
+
+                  {glossaryExpanded && glossaryEntries.length > 0 && (
+                    <button
+                      type="button"
+                      className="s-mini-btn compact danger"
+                      onClick={() => setJobOptions({ glossary: {} })}
+                    >
+                      {t.workspace.glossaryClear}
+                    </button>
+                  )}
+                </div>
               </div>
 
               {glossaryExpanded && (
                 <div className="s-glossary-drawer-body">
+                  {/* Track B: Starter pack import + per-project global glossary toggle */}
+                  <div
+                    style={{
+                      display: "flex",
+                      flexWrap: "wrap",
+                      alignItems: "center",
+                      gap: "6px",
+                    }}
+                  >
+                    <select
+                      id="s-glossary-starter-select"
+                      className="s-select"
+                      aria-label={t.workspace.glossaryStarterPackPlaceholder}
+                      title={t.workspace.glossaryStarterPackHint}
+                      style={{ height: "26px", flex: "1 1 160px", minWidth: 0 }}
+                      value=""
+                      onChange={(e) => {
+                        handleImportStarterPack(e.target.value);
+                      }}
+                    >
+                      <option value="">
+                        {t.workspace.glossaryStarterPackPlaceholder}
+                      </option>
+                      {GLOSSARY_STARTER_PACKS.map((pack) => (
+                        <option key={pack.id} value={pack.id}>
+                          {lang === "sr" ? pack.nameSr : pack.nameEn} (
+                          {Object.keys(pack.terms).length})
+                        </option>
+                      ))}
+                    </select>
+
+                    <label
+                      className="s-toggle-card compact"
+                      style={{ flex: "1 1 180px", padding: "4px 8px" }}
+                      title={t.workspace.glossaryGlobalToggleHint}
+                    >
+                      <span className="s-toggle-meta">
+                        <span className="s-toggle-title" style={{ fontSize: "11px" }}>
+                          {t.workspace.glossaryGlobalToggle}
+                        </span>
+                      </span>
+                      <input
+                        id="s-glossary-use-global"
+                        type="checkbox"
+                        checked={jobOptions.useGlobalDomainGlossary !== false}
+                        onChange={(e) =>
+                          setJobOptions({
+                            useGlobalDomainGlossary: e.target.checked,
+                          })
+                        }
+                        hidden
+                      />
+                      <span className="s-switch" aria-hidden="true" />
+                    </label>
+                  </div>
+
                   <div className="s-action-row" style={{ gap: "6px" }}>
                     <select
                       id="s-glossary-profile-select"
@@ -1160,10 +1857,7 @@ export function SettingsPanel() {
                   [
                     ["standard", t.workspace.presetStandard],
                     ["reels", t.workspace.presetReels],
-                    [
-                      "custom",
-                      lang === "en" ? "Custom" : "Prilagođeno",
-                    ],
+                    ["custom", lang === "en" ? "Custom" : "Prilagođeno"],
                   ] as const
                 ).map(([presetKey, label]) => (
                   <button
@@ -1247,6 +1941,31 @@ export function SettingsPanel() {
               </div>
             </div>
 
+            {/* BUG-6: Auto-condense high CPS toggle */}
+            <label
+              className="s-toggle-card compact"
+              title={t.workspace.autoCondenseHighCpsHint}
+            >
+              <span className="s-toggle-meta">
+                <span className="s-toggle-title">
+                  {t.workspace.autoCondenseHighCps}
+                </span>
+                <span className="s-toggle-hint">
+                  {t.workspace.autoCondenseHighCpsHint}
+                </span>
+              </span>
+              <input
+                id="s-auto-condense-cps"
+                type="checkbox"
+                checked={Boolean(jobOptions.autoCondenseHighCps)}
+                onChange={(e) =>
+                  setJobOptions({ autoCondenseHighCps: e.target.checked })
+                }
+                hidden
+              />
+              <span className="s-switch" aria-hidden="true" />
+            </label>
+
             <div className="s-action-row">
               <span
                 id="s-seg-status"
@@ -1290,7 +2009,7 @@ export function SettingsPanel() {
           </div>
         )}
 
-        {/* TAB 3: MODELI (Offline lokalni modeli / Online Cloud API) */}
+        {/* TAB 3: MODELI (Offline lokalni modeli / 11-Provider Cloud API + Cost Ledger) */}
         {activeTab === "modeli" && (
           <div id="pane-modeli" className="s-pane">
             <div className="s-field">
@@ -1500,46 +2219,65 @@ export function SettingsPanel() {
               </>
             ) : (
               <>
+                {/* 11-Provider Cloud Selector with green configured-key dots */}
                 <div className="s-field">
-                  <span className="s-label">
-                    {lang === "en" ? "Cloud Provider" : "Cloud provajder"}
-                  </span>
+                  <span className="s-label">{t.settings.cloudProviderLabel}</span>
                   <div
-                    className="s-seg"
                     role="group"
                     aria-label={t.workspace.translationProvider}
+                    style={{
+                      display: "flex",
+                      flexWrap: "wrap",
+                      gap: "4px",
+                    }}
                   >
-                    <button
-                      type="button"
-                      className={`s-seg-btn js-provider-btn${
-                        effectiveProvider === "deepSeek" ? " active-info" : ""
-                      }`}
-                      data-provider="deepSeek"
-                      onClick={() => {
-                        setLastOnlineProvider("deepSeek");
-                        void setEffectiveProvider("deepSeek");
-                      }}
-                    >
-                      DeepSeek API
-                    </button>
-                    <button
-                      type="button"
-                      className={`s-seg-btn js-provider-btn${
-                        effectiveProvider === "customOpenAi"
-                          ? " active-info"
-                          : ""
-                      }`}
-                      data-provider="customOpenAi"
-                      onClick={() => {
-                        setLastOnlineProvider("customOpenAi");
-                        void setEffectiveProvider("customOpenAi");
-                      }}
-                    >
-                      Custom OpenAI
-                    </button>
+                    {CLOUD_PROVIDER_KINDS.map((prov) => {
+                      const active = activeCloudProvider === prov;
+                      const hasKey = hasConfiguredProviderKey(
+                        apiKeyStatus,
+                        prov,
+                      );
+                      return (
+                        <button
+                          key={prov}
+                          type="button"
+                          data-provider={prov}
+                          className={`s-mini-btn compact js-provider-btn${
+                            active ? " info" : ""
+                          }`}
+                          style={{
+                            display: "inline-flex",
+                            alignItems: "center",
+                            gap: "5px",
+                            borderColor: active
+                              ? "rgba(56, 189, 248, 0.55)"
+                              : "rgba(255, 255, 255, 0.08)",
+                          }}
+                          onClick={() => {
+                            setLastOnlineProvider(prov);
+                            void setEffectiveProvider(prov);
+                          }}
+                        >
+                          <span
+                            aria-hidden="true"
+                            style={{
+                              width: "6px",
+                              height: "6px",
+                              borderRadius: "999px",
+                              background: hasKey
+                                ? "#10b981"
+                                : "rgba(255, 255, 255, 0.18)",
+                              flexShrink: 0,
+                            }}
+                          />
+                          <span>{getProviderLabel(prov)}</span>
+                        </button>
+                      );
+                    })}
                   </div>
                 </div>
 
+                {/* Per-provider API Key & Base URL (CustomOpenAi) */}
                 <div className="s-grid-2">
                   <div className="s-field">
                     <div
@@ -1551,7 +2289,8 @@ export function SettingsPanel() {
                       }}
                     >
                       <label className="s-label" htmlFor="s-api-key">
-                        {t.settings.apiKeyLabel}
+                        {t.settings.apiKeyLabel} •{" "}
+                        {getProviderLabel(activeCloudProvider)}
                       </label>
                       <span
                         id="api-key-badge"
@@ -1582,7 +2321,11 @@ export function SettingsPanel() {
                             void handleSaveApiKey();
                           }
                         }}
-                        placeholder="sk-..."
+                        placeholder={
+                          KEY_PREFIX_RULES[activeCloudProvider]
+                            ? `${KEY_PREFIX_RULES[activeCloudProvider]}...`
+                            : "sk-..."
+                        }
                       />
                       <button
                         id="s-btn-save-key"
@@ -1596,78 +2339,229 @@ export function SettingsPanel() {
                       {hasCurrentApiKey && (
                         <button
                           type="button"
+                          id="s-btn-clear-key"
                           className="s-mini-btn danger"
                           title={t.settings.clearKey}
                           onClick={() =>
-                            void runClearApiKey(
-                              effectiveProvider === "customOpenAi"
-                                ? "customOpenAi"
-                                : "deepSeek",
-                            )
+                            void runClearApiKey(activeCloudProvider)
                           }
                         >
                           ×
                         </button>
                       )}
                     </div>
-                    {effectiveProvider === "deepSeek" &&
-                      apiKeyInput.trim().length > 0 &&
-                      !apiKeyInput.trim().startsWith("sk-") && (
-                        <p
-                          className="mt-1 text-[11px] text-amber-400"
-                          role="note"
-                        >
-                          {lang === "en"
-                            ? "DeepSeek API keys normally start with sk- — verify you copied the secret key."
-                            : "DeepSeek API ključevi obično počinju sa sk- — proverite da ste kopirali pravi API ključ."}
-                        </p>
-                      )}
+                    {keyPrefixWarning && (
+                      <p
+                        className="mt-1 text-[11px] text-amber-400"
+                        role="note"
+                      >
+                        {keyPrefixWarning}
+                      </p>
+                    )}
+                    {activeCloudDescriptor?.apiKeyUrl && (
+                      <span
+                        className="font-mono text-[10px]"
+                        style={{ color: "rgba(148, 163, 184, 0.8)" }}
+                      >
+                        {t.settings.apiKeyUrlHint}{" "}
+                        {activeCloudDescriptor.apiKeyUrl}
+                      </span>
+                    )}
                   </div>
 
+                  {/* Per-provider Model Combobox + Refresh + Test */}
                   <div className="s-field">
-                    <label className="s-label" htmlFor="s-cloud-endpoint">
-                      {effectiveProvider === "customOpenAi"
-                        ? "Endpoint / Model"
-                        : "Model / Endpoint"}
-                    </label>
+                    <div
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: "6px",
+                      }}
+                    >
+                      <label className="s-label" htmlFor="s-cloud-model-input">
+                        {t.settings.modelLabel}
+                      </label>
+                      {mergedModelOptions.length > 0 && (
+                        <span
+                          className="font-mono"
+                          style={{
+                            fontSize: "9.5px",
+                            color: "rgba(148, 163, 184, 0.75)",
+                          }}
+                        >
+                          {t.settings.modelsLoadedCount.replace(
+                            "{count}",
+                            String(mergedModelOptions.length),
+                          )}
+                        </span>
+                      )}
+                    </div>
                     <div className="s-input-group">
                       <input
-                        id="s-cloud-endpoint"
+                        id="s-cloud-model-input"
+                        list={`s-models-list-${activeCloudProvider}`}
                         className="s-input mono-inp"
                         type="text"
-                        value={cloudEndpointDraft}
-                        onChange={(e) => setCloudEndpointDraft(e.target.value)}
-                        onBlur={commitCloudEndpoint}
+                        value={modelDraft}
+                        onChange={(e) => setModelDraft(e.target.value)}
+                        onBlur={() => commitProviderModel(modelDraft)}
                         onKeyDown={(e) => {
                           if (e.key === "Enter") {
                             e.currentTarget.blur();
                           }
                         }}
-                        placeholder={
-                          effectiveProvider === "deepSeek"
-                            ? "deepseek-chat"
-                            : "https://api.openai.com/v1"
-                        }
+                        placeholder={t.settings.modelCustomPlaceholder}
                       />
-                      {effectiveProvider === "customOpenAi" && (
-                        <input
-                          aria-label={t.settings.customModelLabel}
-                          className="s-input mono-inp"
-                          type="text"
-                          style={{ maxWidth: "110px" }}
-                          value={customModelDraft}
-                          onChange={(e) => setCustomModelDraft(e.target.value)}
-                          onBlur={commitCustomModel}
-                          onKeyDown={(e) => {
-                            if (e.key === "Enter") {
-                              e.currentTarget.blur();
-                            }
+                      <datalist id={`s-models-list-${activeCloudProvider}`}>
+                        {mergedModelOptions.map((opt) => (
+                          <option key={opt.id} value={opt.id}>
+                            {opt.label}
+                          </option>
+                        ))}
+                      </datalist>
+                      {mergedModelOptions.length > 0 && (
+                        <select
+                          aria-label={t.settings.modelLabel}
+                          className="s-select"
+                          style={{ maxWidth: "128px" }}
+                          value={
+                            mergedModelOptions.some(
+                              (opt) => opt.id === modelDraft,
+                            )
+                              ? modelDraft
+                              : ""
+                          }
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            if (!val) return;
+                            setModelDraft(val);
+                            commitProviderModel(val);
                           }}
-                          placeholder="gpt-4o-mini"
-                        />
+                        >
+                          <option value="">▾</option>
+                          {mergedModelOptions.map((opt) => (
+                            <option key={opt.id} value={opt.id}>
+                              {opt.label}
+                              {opt.tier ? ` [${opt.tier}]` : ""}
+                            </option>
+                          ))}
+                        </select>
                       )}
                     </div>
                   </div>
+                </div>
+
+                {activeCloudProvider === "customOpenAi" && (
+                  <div className="s-field">
+                    <label className="s-label" htmlFor="s-cloud-endpoint">
+                      {t.settings.customBaseUrlLabel}
+                    </label>
+                    <input
+                      id="s-cloud-endpoint"
+                      className="s-input mono-inp"
+                      type="text"
+                      value={customBaseUrlDraft}
+                      onChange={(e) => setCustomBaseUrlDraft(e.target.value)}
+                      onBlur={commitCustomBaseUrl}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") {
+                          e.currentTarget.blur();
+                        }
+                      }}
+                      placeholder={t.settings.customEndpointPlaceholder}
+                    />
+                  </div>
+                )}
+
+                {/* Refresh models + Test connection actions */}
+                <div
+                  style={{
+                    display: "flex",
+                    flexWrap: "wrap",
+                    alignItems: "center",
+                    gap: "6px",
+                  }}
+                >
+                  <button
+                    id="s-btn-refresh-models"
+                    type="button"
+                    className="s-mini-btn compact info"
+                    disabled={
+                      fetchingModelsProvider === activeCloudProvider ||
+                      (!hasCurrentApiKey &&
+                        (activeCloudDescriptor?.requiresApiKey ?? true))
+                    }
+                    onClick={() =>
+                      void refreshProviderModels(activeCloudProvider)
+                    }
+                  >
+                    {fetchingModelsProvider === activeCloudProvider
+                      ? t.settings.refreshingModels
+                      : t.settings.refreshModelsBtn}
+                  </button>
+
+                  <button
+                    id="s-btn-test-connection"
+                    type="button"
+                    className="s-mini-btn compact accent"
+                    disabled={
+                      testingConnectionProvider === activeCloudProvider ||
+                      (!hasCurrentApiKey &&
+                        (activeCloudDescriptor?.requiresApiKey ?? true))
+                    }
+                    onClick={() =>
+                      void runTestProviderConnection(
+                        activeCloudProvider,
+                        modelDraft.trim() || null,
+                      )
+                    }
+                  >
+                    {testingConnectionProvider === activeCloudProvider
+                      ? t.settings.testingConnection
+                      : t.settings.testConnectionBtn}
+                  </button>
+
+                  {connectionTestResult && (
+                    <span
+                      id="s-connection-test-status"
+                      className={
+                        connectionTestResult.ok ? "s-pill-green" : "s-pill-amber"
+                      }
+                      style={{
+                        fontSize: "10.5px",
+                        padding: "1px 8px",
+                        color: connectionTestResult.ok ? "#6ee7b7" : "#fda4af",
+                        borderColor: connectionTestResult.ok
+                          ? "rgba(16, 185, 129, 0.35)"
+                          : "rgba(244, 63, 94, 0.35)",
+                        background: connectionTestResult.ok
+                          ? "rgba(16, 185, 129, 0.1)"
+                          : "rgba(244, 63, 94, 0.1)",
+                      }}
+                      title={connectionTestResult.error ?? undefined}
+                    >
+                      {connectionTestResult.ok
+                        ? connectionTestResult.modelCount !== null &&
+                          connectionTestResult.modelCount !== undefined
+                          ? t.settings.connectionOkWithCount
+                              .replace(
+                                "{ms}",
+                                String(connectionTestResult.latencyMs),
+                              )
+                              .replace(
+                                "{count}",
+                                String(connectionTestResult.modelCount),
+                              )
+                          : t.settings.connectionOk.replace(
+                              "{ms}",
+                              String(connectionTestResult.latencyMs),
+                            )
+                        : `${t.settings.connectionFailed}: ${
+                            connectionTestResult.error ?? ""
+                          }`}
+                    </span>
+                  )}
                 </div>
 
                 <div className="s-grid-2">
@@ -1679,8 +2573,8 @@ export function SettingsPanel() {
                     </label>
                     <NumericFieldInput
                       id="s-batch-size"
-                      min={5}
-                      max={60}
+                      min={1}
+                      max={50}
                       value={config.translation.batchSize}
                       onCommit={(batchSize) =>
                         void updateConfig({
@@ -1757,12 +2651,377 @@ export function SettingsPanel() {
                     <span className="s-switch" aria-hidden="true" />
                   </label>
                 )}
+
+                {/* Flat API Usage & Cost Card */}
+                <div id="s-usage-cost-card" style={FLAT_CARD_STYLE}>
+                  <div
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: "8px",
+                    }}
+                  >
+                    <span className="s-label">{t.settings.usageCardTitle}</span>
+                    <div style={{ display: "inline-flex", gap: "6px" }}>
+                      {confirmResetUsage ? (
+                        <>
+                          <button
+                            id="s-btn-confirm-reset-usage"
+                            type="button"
+                            className="s-mini-btn compact danger"
+                            onClick={() => {
+                              setConfirmResetUsage(false);
+                              void runResetUsageLedger();
+                            }}
+                          >
+                            {t.settings.usageResetConfirm}
+                          </button>
+                          <button
+                            type="button"
+                            className="s-mini-btn compact"
+                            onClick={() => setConfirmResetUsage(false)}
+                          >
+                            {t.settings.usageResetCancel}
+                          </button>
+                        </>
+                      ) : (
+                        <button
+                          id="s-btn-reset-usage"
+                          type="button"
+                          className="s-mini-btn compact danger"
+                          disabled={usageTotalEntries === 0}
+                          onClick={() => setConfirmResetUsage(true)}
+                        >
+                          {t.settings.usageResetBtn}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* 4 KPI tiles */}
+                  <div
+                    style={{
+                      display: "grid",
+                      gridTemplateColumns: "repeat(4, minmax(0, 1fr))",
+                      gap: "6px",
+                    }}
+                  >
+                    {[
+                      {
+                        label: t.settings.usageToday,
+                        value: formatUsd(usageLedger?.today.estimatedCostUsd ?? 0),
+                        sub: `${formatTokenCount(
+                          (usageLedger?.today.inputTokens ?? 0) +
+                            (usageLedger?.today.outputTokens ?? 0),
+                        )} tok • ${t.settings.usageJobsCount.replace(
+                          "{count}",
+                          String(usageLedger?.today.jobCount ?? 0),
+                        )}`,
+                      },
+                      {
+                        label: t.settings.usageMonth,
+                        value: formatUsd(usageLedger?.month.estimatedCostUsd ?? 0),
+                        sub: `${formatTokenCount(
+                          (usageLedger?.month.inputTokens ?? 0) +
+                            (usageLedger?.month.outputTokens ?? 0),
+                        )} tok • ${t.settings.usageJobsCount.replace(
+                          "{count}",
+                          String(usageLedger?.month.jobCount ?? 0),
+                        )}`,
+                      },
+                      {
+                        label: t.settings.usageAllTime,
+                        value: formatUsd(
+                          usageLedger?.allTime.estimatedCostUsd ?? 0,
+                        ),
+                        sub: `${formatTokenCount(
+                          (usageLedger?.allTime.inputTokens ?? 0) +
+                            (usageLedger?.allTime.outputTokens ?? 0),
+                        )} tok • ${t.settings.usageJobsCount.replace(
+                          "{count}",
+                          String(usageLedger?.allTime.jobCount ?? 0),
+                        )}`,
+                      },
+                      {
+                        label: t.settings.usageAvg10Min,
+                        value:
+                          usageLedger?.avgCostPer10MinUsd !== null &&
+                          usageLedger?.avgCostPer10MinUsd !== undefined
+                            ? formatUsd(usageLedger.avgCostPer10MinUsd)
+                            : "—",
+                        sub: formatDurationShort(
+                          usageLedger?.allTime.audioDurationMs ?? 0,
+                        ),
+                      },
+                    ].map((tile) => (
+                      <div
+                        key={tile.label}
+                        style={{
+                          border: "1px solid rgba(255, 255, 255, 0.08)",
+                          borderRadius: "6px",
+                          padding: "6px 8px",
+                          background: "rgba(6, 7, 10, 0.5)",
+                        }}
+                      >
+                        <div
+                          style={{
+                            fontSize: "9.5px",
+                            color: "rgba(148, 163, 184, 0.85)",
+                          }}
+                        >
+                          {tile.label}
+                        </div>
+                        <div
+                          className="font-mono"
+                          style={{
+                            fontSize: "13px",
+                            fontWeight: 600,
+                            color: "#e2e8f0",
+                          }}
+                        >
+                          {tile.value}
+                        </div>
+                        <div
+                          className="font-mono"
+                          style={{
+                            fontSize: "9.5px",
+                            color: "rgba(148, 163, 184, 0.65)",
+                            overflow: "hidden",
+                            textOverflow: "ellipsis",
+                            whiteSpace: "nowrap",
+                          }}
+                        >
+                          {tile.sub}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+
+                  {/* Provider / Model Breakdown Table */}
+                  {usageLedger && usageLedger.byProviderModel.length > 0 ? (
+                    <div style={{ overflowX: "auto" }}>
+                      <table
+                        style={{
+                          width: "100%",
+                          borderCollapse: "collapse",
+                          fontSize: "11px",
+                        }}
+                      >
+                        <thead>
+                          <tr
+                            style={{
+                              borderBottom:
+                                "1px solid rgba(255, 255, 255, 0.08)",
+                              color: "rgba(148, 163, 184, 0.8)",
+                              textAlign: "left",
+                            }}
+                          >
+                            <th style={{ padding: "4px 6px", fontWeight: 500 }}>
+                              {t.settings.usageColProviderModel}
+                            </th>
+                            <th
+                              style={{
+                                padding: "4px 6px",
+                                fontWeight: 500,
+                                textAlign: "right",
+                              }}
+                            >
+                              {t.settings.usageColJobs}
+                            </th>
+                            <th
+                              style={{
+                                padding: "4px 6px",
+                                fontWeight: 500,
+                                textAlign: "right",
+                              }}
+                            >
+                              {t.settings.usageColTokens}
+                            </th>
+                            <th
+                              style={{
+                                padding: "4px 6px",
+                                fontWeight: 500,
+                                textAlign: "right",
+                              }}
+                            >
+                              {t.settings.usageColCost}
+                            </th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {usageLedger.byProviderModel.map((row) => (
+                            <tr
+                              key={`${row.provider}:${row.model}`}
+                              style={{
+                                borderBottom:
+                                  "1px solid rgba(255, 255, 255, 0.04)",
+                              }}
+                            >
+                              <td
+                                className="font-mono"
+                                style={{ padding: "4px 6px", color: "#cbd5e1" }}
+                              >
+                                {getProviderLabel(row.provider)} / {row.model}
+                              </td>
+                              <td
+                                className="font-mono"
+                                style={{
+                                  padding: "4px 6px",
+                                  textAlign: "right",
+                                  color: "#94a3b8",
+                                }}
+                              >
+                                {row.jobCount}
+                              </td>
+                              <td
+                                className="font-mono"
+                                style={{
+                                  padding: "4px 6px",
+                                  textAlign: "right",
+                                  color: "#94a3b8",
+                                }}
+                              >
+                                {formatTokenCount(row.inputTokens)} /{" "}
+                                {formatTokenCount(row.outputTokens)}
+                              </td>
+                              <td
+                                className="font-mono"
+                                style={{
+                                  padding: "4px 6px",
+                                  textAlign: "right",
+                                  color: row.pricingKnown
+                                    ? "#6ee7b7"
+                                    : "#fbbf24",
+                                }}
+                              >
+                                {row.pricingKnown
+                                  ? formatUsd(row.estimatedCostUsd)
+                                  : t.settings.usageUnpriced}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  ) : (
+                    <span className="s-note">{t.settings.usageEmpty}</span>
+                  )}
+
+                  {/* Custom $/1M rate inputs for active provider:model */}
+                  <div
+                    style={{
+                      borderTop: "1px solid rgba(255, 255, 255, 0.06)",
+                      paddingTop: "8px",
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: "6px",
+                    }}
+                  >
+                    <div
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: "6px",
+                      }}
+                    >
+                      <span
+                        className="s-label"
+                        style={{ fontSize: "10px", opacity: 0.85 }}
+                      >
+                        {t.settings.usageCustomPricingTitle} •{" "}
+                        <code className="font-mono">{pricingKey}</code>
+                      </span>
+                      {existingCustomRate && (
+                        <span className="s-pill-green" style={{ fontSize: "9.5px" }}>
+                          {t.settings.usageCustomRateActive}
+                        </span>
+                      )}
+                    </div>
+                    <div
+                      style={{
+                        display: "flex",
+                        flexWrap: "wrap",
+                        alignItems: "center",
+                        gap: "6px",
+                      }}
+                    >
+                      <input
+                        id="s-rate-input"
+                        type="number"
+                        step="0.01"
+                        min="0"
+                        className="s-input mono-inp"
+                        style={{ flex: "1 1 80px", minWidth: "70px" }}
+                        placeholder={t.settings.usageInputRateLabel}
+                        aria-label={t.settings.usageInputRateLabel}
+                        value={customInputRateDraft}
+                        onChange={(e) => setCustomInputRateDraft(e.target.value)}
+                      />
+                      <input
+                        id="s-rate-cached"
+                        type="number"
+                        step="0.01"
+                        min="0"
+                        className="s-input mono-inp"
+                        style={{ flex: "1 1 80px", minWidth: "70px" }}
+                        placeholder={t.settings.usageCachedRateLabel}
+                        aria-label={t.settings.usageCachedRateLabel}
+                        value={customCachedRateDraft}
+                        onChange={(e) =>
+                          setCustomCachedRateDraft(e.target.value)
+                        }
+                      />
+                      <input
+                        id="s-rate-output"
+                        type="number"
+                        step="0.01"
+                        min="0"
+                        className="s-input mono-inp"
+                        style={{ flex: "1 1 80px", minWidth: "70px" }}
+                        placeholder={t.settings.usageOutputRateLabel}
+                        aria-label={t.settings.usageOutputRateLabel}
+                        value={customOutputRateDraft}
+                        onChange={(e) =>
+                          setCustomOutputRateDraft(e.target.value)
+                        }
+                      />
+                      <button
+                        id="s-btn-save-rate"
+                        type="button"
+                        className="s-mini-btn compact accent"
+                        disabled={
+                          !customInputRateDraft.trim() ||
+                          !customOutputRateDraft.trim()
+                        }
+                        onClick={handleSaveCustomRate}
+                      >
+                        {t.settings.usageSaveRateBtn}
+                      </button>
+                      {existingCustomRate && (
+                        <button
+                          id="s-btn-clear-rate"
+                          type="button"
+                          className="s-mini-btn compact danger"
+                          onClick={handleClearCustomRate}
+                        >
+                          {t.settings.usageClearRateBtn}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  <span className="s-note" style={{ fontSize: "10px" }}>
+                    {t.settings.usageLocalNote}
+                  </span>
+                </div>
               </>
             )}
           </div>
         )}
 
-        {/* TAB 5: IZVOZ */}
+        {/* TAB 4: IZVOZ */}
         {activeTab === "izvoz" && (
           <div id="pane-izvoz" className="s-pane">
             <div className="s-field">
@@ -1983,7 +3242,192 @@ export function SettingsPanel() {
           </div>
         )}
 
-        {/* TAB 5: OPŠTE */}
+        {/* TAB 5: PREČICE (UI-10 Interactive 22-Action Shortcut Recorder) */}
+        {activeTab === "precice" && (
+          <div id="pane-precice" className="s-pane">
+            <div
+              style={{
+                display: "flex",
+                flexWrap: "wrap",
+                alignItems: "center",
+                gap: "6px",
+              }}
+            >
+              <input
+                id="s-shortcuts-search"
+                type="search"
+                className="s-input"
+                style={{ flex: "1 1 180px", minWidth: 0 }}
+                placeholder={t.shortcuts.searchPlaceholder}
+                value={shortcutSearch}
+                onChange={(e) => setShortcutSearch(e.target.value)}
+              />
+              <button
+                id="s-shortcuts-reset-all"
+                type="button"
+                className="s-mini-btn compact danger"
+                disabled={shortcutOverrideCount === 0}
+                onClick={handleResetAllShortcuts}
+              >
+                {t.shortcuts.resetAllBtn}
+              </button>
+            </div>
+
+            <span className="s-note" style={{ fontSize: "10.5px" }}>
+              {t.shortcuts.physicalCodeNote}
+            </span>
+
+            {shortcutError && (
+              <div
+                id="s-shortcut-error"
+                role="alert"
+                style={{
+                  padding: "6px 10px",
+                  borderRadius: "6px",
+                  border: "1px solid rgba(244, 63, 94, 0.35)",
+                  background: "rgba(244, 63, 94, 0.1)",
+                  color: "#fda4af",
+                  fontSize: "11px",
+                }}
+              >
+                {shortcutError}
+              </div>
+            )}
+
+            {shortcutNotice && (
+              <div
+                id="s-shortcut-notice"
+                role="status"
+                style={{
+                  padding: "6px 10px",
+                  borderRadius: "6px",
+                  border: "1px solid rgba(245, 158, 11, 0.35)",
+                  background: "rgba(245, 158, 11, 0.1)",
+                  color: "#fde68a",
+                  fontSize: "11px",
+                }}
+              >
+                {shortcutNotice}
+              </div>
+            )}
+
+            {filteredShortcutGroups.length === 0 ? (
+              <span className="s-note">{t.shortcuts.emptySearch}</span>
+            ) : (
+              filteredShortcutGroups.map(({ group, items }) => (
+                <div key={group} style={FLAT_CARD_STYLE}>
+                  <span className="s-label" style={{ fontSize: "10px" }}>
+                    {t.shortcuts.groups[group]}
+                  </span>
+                  <div style={{ display: "flex", flexDirection: "column", gap: "4px" }}>
+                    {items.map((def) => {
+                      const combo = effectiveShortcuts[def.id];
+                      const isRecording = recordingActionId === def.id;
+                      const isUnbound = combo === UNBOUND_SHORTCUT;
+                      const isOverridden = combo !== def.defaultCombo;
+                      const displayLabel = isUnbound
+                        ? t.shortcuts.unbound
+                        : formatShortcutForDisplay(combo, isMac);
+
+                      return (
+                        <div
+                          key={def.id}
+                          data-shortcut-action={def.id}
+                          style={{
+                            display: "flex",
+                            alignItems: "center",
+                            justifyContent: "space-between",
+                            gap: "8px",
+                            padding: "4px 6px",
+                            borderRadius: "6px",
+                            background: isRecording
+                              ? "rgba(56, 189, 248, 0.1)"
+                              : "transparent",
+                            border: isRecording
+                              ? "1px solid rgba(56, 189, 248, 0.45)"
+                              : "1px solid transparent",
+                          }}
+                        >
+                          <span
+                            style={{
+                              fontSize: "11.5px",
+                              color: isOverridden ? "#f8fafc" : "#cbd5e1",
+                              minWidth: 0,
+                              overflow: "hidden",
+                              textOverflow: "ellipsis",
+                              whiteSpace: "nowrap",
+                            }}
+                          >
+                            {t.shortcuts.actions[def.id]}
+                          </span>
+
+                          <div
+                            style={{
+                              display: "inline-flex",
+                              alignItems: "center",
+                              gap: "4px",
+                              flexShrink: 0,
+                            }}
+                          >
+                            <button
+                              type="button"
+                              className={`s-mini-btn compact font-mono${
+                                isRecording ? " info" : ""
+                              }`}
+                              style={{
+                                minWidth: "96px",
+                                justifyContent: "center",
+                                opacity: isUnbound && !isRecording ? 0.6 : 1,
+                              }}
+                              aria-pressed={isRecording}
+                              onClick={() => {
+                                setShortcutError(null);
+                                setRecordingActionId(
+                                  isRecording ? null : def.id,
+                                );
+                              }}
+                            >
+                              {isRecording
+                                ? t.shortcuts.recordHint
+                                : displayLabel}
+                            </button>
+
+                            <button
+                              type="button"
+                              className="s-mini-btn compact"
+                              title={t.shortcuts.clearOneTitle}
+                              aria-label={`${t.shortcuts.clearOneTitle}: ${t.shortcuts.actions[def.id]}`}
+                              disabled={isUnbound}
+                              onClick={() => handleClearSingleShortcut(def.id)}
+                            >
+                              ×
+                            </button>
+
+                            {isOverridden && (
+                              <button
+                                type="button"
+                                className="s-mini-btn compact"
+                                title={t.shortcuts.resetOneTitle}
+                                aria-label={`${t.shortcuts.resetOneTitle}: ${t.shortcuts.actions[def.id]}`}
+                                onClick={() =>
+                                  handleResetSingleShortcut(def.id)
+                                }
+                              >
+                                ↺
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              ))
+            )}
+          </div>
+        )}
+
+        {/* TAB 6: OPŠTE */}
         {activeTab === "opste" && (
           <div id="pane-opste" className="s-pane">
             <div className="s-grid-2">
@@ -2019,9 +3463,7 @@ export function SettingsPanel() {
 
               <div className="s-field">
                 <span className="s-label">
-                  {lang === "en"
-                    ? "Default Script"
-                    : "Podrazumevano pismo"}
+                  {lang === "en" ? "Default Script" : "Podrazumevano pismo"}
                 </span>
                 <div
                   className="s-seg"
@@ -2059,6 +3501,59 @@ export function SettingsPanel() {
                     {t.workspace.scriptCyrillic}
                   </button>
                 </div>
+              </div>
+            </div>
+
+            {/* UI-9: Workspace Layout 3-way preset selector + Reset Default */}
+            <div className="s-field">
+              <div className="s-label-row">
+                <span className="s-label">{t.settings.layoutSectionTitle}</span>
+                <div style={{ display: "inline-flex", alignItems: "center", gap: "6px" }}>
+                  {activeLayoutPreset === "custom" && (
+                    <span
+                      style={{
+                        fontSize: "10px",
+                        color: "rgba(148, 163, 184, 0.8)",
+                      }}
+                    >
+                      {t.settings.layoutPresetCustom}
+                    </span>
+                  )}
+                  <button
+                    id="s-btn-reset-layout"
+                    type="button"
+                    className="s-mini-btn compact"
+                    onClick={handleResetLayout}
+                  >
+                    {t.settings.layoutResetBtn}
+                  </button>
+                </div>
+              </div>
+              <div
+                className="s-seg three"
+                role="group"
+                aria-label={t.settings.layoutSectionTitle}
+              >
+                {(
+                  [
+                    ["balanced", t.settings.layoutPresetBalanced],
+                    ["editorFocus", t.settings.layoutPresetEditorFocus],
+                    ["timelineFocus", t.settings.layoutPresetTimelineFocus],
+                  ] as const
+                ).map(([presetId, label]) => (
+                  <button
+                    key={presetId}
+                    type="button"
+                    data-layout-preset={presetId}
+                    className={`s-seg-btn${
+                      activeLayoutPreset === presetId ? " active-info" : ""
+                    }`}
+                    aria-pressed={activeLayoutPreset === presetId}
+                    onClick={() => handleApplyLayoutPreset(presetId)}
+                  >
+                    {label}
+                  </button>
+                ))}
               </div>
             </div>
 
@@ -2200,7 +3695,7 @@ export function SettingsPanel() {
           </div>
         )}
 
-        {/* TAB 6: PRIVATNOST */}
+        {/* TAB 7: PRIVATNOST (BUG-8 versionless copy + Track B Global Glossary Sync) */}
         {activeTab === "privatnost" && (
           <div id="pane-privatnost" className="s-pane">
             {needsUpgradeConfirmation && (
@@ -2234,6 +3729,110 @@ export function SettingsPanel() {
                 </div>
               </div>
             )}
+
+            {/* Track B: Global Domain Glossaries Read-Only Sync */}
+            <div id="s-global-glossaries-card" style={FLAT_CARD_STYLE}>
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: "8px",
+                }}
+              >
+                <span className="s-label">
+                  {t.privacy.globalGlossariesCount.replace(
+                    "{count}",
+                    String(globalGlossaryStatus?.cachedPackCount ?? 0),
+                  )}
+                </span>
+                <button
+                  id="s-btn-sync-glossaries"
+                  type="button"
+                  className="s-mini-btn compact info"
+                  disabled={syncingGlobalGlossaries}
+                  onClick={() => void runSyncGlobalGlossaries(true)}
+                >
+                  {syncingGlobalGlossaries
+                    ? t.privacy.globalGlossariesSyncing
+                    : t.privacy.globalGlossariesSyncNow}
+                </button>
+              </div>
+
+              <label className="s-toggle-card">
+                <span className="s-toggle-meta">
+                  <span className="s-toggle-title">
+                    {t.privacy.globalGlossariesToggle}
+                  </span>
+                  <span className="s-toggle-hint">
+                    {t.privacy.globalGlossariesToggleHint}
+                  </span>
+                </span>
+                <input
+                  id="s-auto-sync-glossaries"
+                  type="checkbox"
+                  checked={config.autoSyncGlobalGlossaries !== false}
+                  onChange={(e) =>
+                    void updateConfig({
+                      autoSyncGlobalGlossaries: e.target.checked,
+                    })
+                  }
+                  hidden
+                />
+                <span className="s-switch" aria-hidden="true" />
+              </label>
+
+              <div
+                style={{
+                  display: "flex",
+                  flexWrap: "wrap",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: "6px",
+                }}
+              >
+                <span className="s-note" style={{ fontSize: "10.5px" }}>
+                  {globalGlossaryStatus?.lastSyncedAt
+                    ? t.privacy.globalGlossariesLastSync.replace(
+                        "{time}",
+                        formatSyncTimestamp(
+                          globalGlossaryStatus.lastSyncedAt,
+                          lang,
+                        ),
+                      )
+                    : t.privacy.globalGlossariesNeverSynced}
+                </span>
+
+                {globalGlossaryStatus &&
+                  globalGlossaryStatus.packs.length > 0 && (
+                    <div
+                      style={{
+                        display: "flex",
+                        flexWrap: "wrap",
+                        gap: "4px",
+                      }}
+                    >
+                      {globalGlossaryStatus.packs.map((pack) => (
+                        <span
+                          key={pack.id}
+                          style={{
+                            fontSize: "9.5px",
+                            padding: "1px 6px",
+                            borderRadius: "4px",
+                            border: "1px solid rgba(255, 255, 255, 0.1)",
+                            color: "#cbd5e1",
+                            background: "rgba(255, 255, 255, 0.03)",
+                          }}
+                          title={`v${pack.version}`}
+                        >
+                          {lang === "sr" ? pack.nameSr : pack.nameEn} (
+                          {pack.termCount})
+                        </span>
+                      ))}
+                    </div>
+                  )}
+              </div>
+            </div>
 
             <div className="s-glossary-box s-privacy-stack">
               <div className="s-glossary-top">

@@ -12,6 +12,7 @@ import {
   computeSplitBoundaries,
   convertSerbianScriptText,
   cyrillicToLatin,
+  extractGlossaryLearningSuggestion,
   formatSrtDocument,
   formatTimestampSrt,
   formatTimestampVtt,
@@ -28,6 +29,11 @@ import {
   shouldActivateSyncedProject,
   wrapBalancedLines,
 } from "../subtitleUtils.ts";
+import {
+  GLOSSARY_STARTER_PACKS,
+  getGlossaryStarterPack,
+  mergeGlossaryPackTerms,
+} from "../glossaryTemplates.ts";
 import type {
   JobOptions,
   SegmentRules,
@@ -807,5 +813,166 @@ describe("Speaker-Change Rules & Translation Style Contracts", () => {
       providerOverride: null,
     };
     assert.equal(normalizeTranslationStyle(opts.translationStyle), "formal");
+  });
+});
+
+describe("Glossary Learning Suggestion Extractor", () => {
+  it("detects single-word and acronym replacements (e.g. FS -> Efes)", () => {
+    assert.deepEqual(
+      extractGlossaryLearningSuggestion(
+        "Igrao je za FS prošle sezone.",
+        "Igrao je za Efes prošle sezone.",
+        {},
+      ),
+      { sourceTerm: "FS", targetTerm: "Efes" },
+    );
+
+    assert.deepEqual(extractGlossaryLearningSuggestion("FS", "Efes", {}), {
+      sourceTerm: "FS",
+      targetTerm: "Efes",
+    });
+  });
+
+  it("detects multi-word and proper noun edits", () => {
+    assert.deepEqual(
+      extractGlossaryLearningSuggestion(
+        "Gledao sam Golden Stejt Voriors sinoć.",
+        "Gledao sam Golden State Warriors sinoć.",
+        {},
+      ),
+      { sourceTerm: "Stejt Voriors", targetTerm: "State Warriors" },
+    );
+
+    assert.deepEqual(
+      extractGlossaryLearningSuggestion(
+        "Nikola Joki je dao koš.",
+        "Nikola Jokić je dao koš.",
+        {},
+      ),
+      { sourceTerm: "Joki", targetTerm: "Jokić" },
+    );
+
+    assert.deepEqual(
+      extractGlossaryLearningSuggestion(
+        "Napravili su brzi prekid u poslednjem minutu.",
+        "Napravili su kontranapad u poslednjem minutu.",
+        {},
+      ),
+      { sourceTerm: "brzi prekid", targetTerm: "kontranapad" },
+    );
+  });
+
+  it("ignores punctuation, casing, whitespace, filler, pure delete/insert, and long rewrites", () => {
+    assert.equal(
+      extractGlossaryLearningSuggestion("Dobro došli", "Dobro došli!", {}),
+      null,
+    );
+    assert.equal(
+      extractGlossaryLearningSuggestion("beograd", "Beograd", {}),
+      null,
+    );
+    assert.equal(
+      extractGlossaryLearningSuggestion(
+        "Prvi red drugi red",
+        "Prvi red\ndrugi red",
+        {},
+      ),
+      null,
+    );
+    assert.equal(
+      extractGlossaryLearningSuggestion(
+        "To je, znači, dobar tim.",
+        "To je dobar tim.",
+        {},
+      ),
+      null,
+    );
+    assert.equal(
+      extractGlossaryLearningSuggestion(
+        "On je rekao pa ništa.",
+        "On je rekao dakle ništa.",
+        {},
+      ),
+      null,
+    );
+    assert.equal(
+      extractGlossaryLearningSuggestion(
+        "Imao je puno utakmice.",
+        "Imao je puno utakmica.",
+        {},
+      ),
+      null,
+    );
+    assert.equal(
+      extractGlossaryLearningSuggestion(
+        "Ovo je potpuno nova rečenica sa puno različitih reči unutra.",
+        "Sasvim drugačiji prevod koji ne deli nijednu jedinu frazu ovde.",
+        {},
+      ),
+      null,
+    );
+    assert.equal(
+      extractGlossaryLearningSuggestion("12", "15", {}),
+      null,
+    );
+  });
+
+  it("ignores keys already present in existingGlossary (case-insensitive)", () => {
+    assert.equal(
+      extractGlossaryLearningSuggestion(
+        "Igrao je za FS prošle sezone.",
+        "Igrao je za Efes prošle sezone.",
+        { fs: "Efes" },
+      ),
+      null,
+    );
+    assert.equal(
+      extractGlossaryLearningSuggestion(
+        "Igrao je za FS prošle sezone.",
+        "Igrao je za Efes prošle sezone.",
+        { FS: "Anadolu Efes" },
+      ),
+      null,
+    );
+  });
+});
+
+describe("Domain Glossary Starter Packs", () => {
+  it("provides valid basketball, medical, and tech_ai packs with 15+ Ekavian terms each", () => {
+    assert.equal(GLOSSARY_STARTER_PACKS.length, 3);
+    const forbiddenIjekavian = /\b(dvije|vrijeme|rješenje|liječenje|savjet|pogreška|sustav|tijelo|razina|tijekom|vještina|poslije|mreže?i|vještačka)\b/i;
+
+    for (const id of ["basketball", "medical", "tech_ai"]) {
+      const pack = getGlossaryStarterPack(id);
+      assert.ok(pack, `Missing starter pack: ${id}`);
+      if (!pack) continue;
+      assert.equal(pack.schemaVersion, 1);
+      assert.ok(pack.nameEn.length > 0 && pack.nameSr.length > 0);
+      assert.ok(pack.keywords.length >= 5);
+
+      const entries = Object.entries(pack.terms);
+      assert.ok(entries.length >= 15, `Pack ${id} must have >= 15 terms`);
+      for (const [k, v] of entries) {
+        assert.ok(k.trim().length > 0 && v.trim().length > 0);
+        assert.equal(
+          forbiddenIjekavian.test(v),
+          false,
+          `Unexpected Ijekavian/Croatian form in ${id}:${k} -> ${v}`,
+        );
+      }
+    }
+  });
+
+  it("merges pack terms without overwriting user entries", () => {
+    const basketball = getGlossaryStarterPack("basketball");
+    assert.ok(basketball);
+    if (!basketball) return;
+    const merged = mergeGlossaryPackTerms(
+      { "Turnover": "moja definicija" },
+      basketball,
+    );
+    assert.equal(merged.Turnover, "moja definicija");
+    assert.equal(merged.turnover, undefined);
+    assert.equal(merged["fast break"], "kontranapad");
   });
 });

@@ -211,13 +211,209 @@ pub enum AddressForm {
     InformalTi,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default,
+)]
 #[serde(rename_all = "camelCase")]
 pub enum TranslationProviderKind {
     #[default]
     LocalLlama,
     DeepSeek,
+    OpenAi,
+    Anthropic,
+    Gemini,
+    OpenRouter,
+    Groq,
+    Mistral,
+    Xai,
+    Together,
+    Fireworks,
     CustomOpenAi,
+}
+
+impl TranslationProviderKind {
+    /// All 11 cloud providers in canonical display order (excludes `LocalLlama`).
+    pub const CLOUD_PROVIDERS: [TranslationProviderKind; 11] = [
+        Self::DeepSeek,
+        Self::OpenAi,
+        Self::Anthropic,
+        Self::Gemini,
+        Self::OpenRouter,
+        Self::Groq,
+        Self::Mistral,
+        Self::Xai,
+        Self::Together,
+        Self::Fireworks,
+        Self::CustomOpenAi,
+    ];
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelPricingRate {
+    pub input_usd_per_1m: f64,
+    #[serde(default)]
+    pub cached_input_usd_per_1m: Option<f64>,
+    pub output_usd_per_1m: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderModelOption {
+    pub id: String,
+    pub label: String,
+    #[serde(default)]
+    pub tier: Option<String>, // "fast" | "balanced" | "flagship"
+    #[serde(default)]
+    pub context_window: Option<u32>,
+    #[serde(default)]
+    pub pricing: Option<ModelPricingRate>,
+    #[serde(default)]
+    pub is_curated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderDescriptorDto {
+    pub id: TranslationProviderKind,
+    pub display_name: String,
+    pub wire_protocol: String, // "openAiChatCompletions" | "anthropicMessages"
+    #[serde(default)]
+    pub default_base_url: Option<String>,
+    #[serde(default)]
+    pub default_model: Option<String>,
+    pub requires_api_key: bool,
+    pub supports_model_discovery: bool,
+    #[serde(default)]
+    pub api_key_url: Option<String>,
+    #[serde(default)]
+    pub curated_models: Vec<ProviderModelOption>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderConnectionTestResult {
+    pub ok: bool,
+    pub latency_ms: u64,
+    #[serde(default)]
+    pub model_count: Option<usize>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TokenUsage {
+    pub input_tokens: u64,
+    #[serde(default)]
+    pub cached_input_tokens: u64,
+    pub output_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reported_cost_usd: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectUsageSummary {
+    pub provider: TranslationProviderKind,
+    pub model: String,
+    pub input_tokens: u64,
+    #[serde(default)]
+    pub cached_input_tokens: u64,
+    pub output_tokens: u64,
+    pub estimated_cost_usd: f64,
+    pub pricing_known: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageLedgerEntry {
+    pub id: String,
+    pub timestamp_epoch_ms: u64,
+    pub job_id: String,
+    pub provider: TranslationProviderKind,
+    pub model: String,
+    pub audio_duration_ms: u64,
+    pub input_tokens: u64,
+    #[serde(default)]
+    pub cached_input_tokens: u64,
+    pub output_tokens: u64,
+    pub estimated_cost_usd: f64,
+    pub pricing_known: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageTotals {
+    pub job_count: u64,
+    pub audio_duration_ms: u64,
+    pub input_tokens: u64,
+    #[serde(default)]
+    pub cached_input_tokens: u64,
+    pub output_tokens: u64,
+    pub estimated_cost_usd: f64,
+    pub unpriced_job_count: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageBreakdownRow {
+    pub provider: TranslationProviderKind,
+    pub model: String,
+    pub job_count: u64,
+    pub audio_duration_ms: u64,
+    pub input_tokens: u64,
+    #[serde(default)]
+    pub cached_input_tokens: u64,
+    pub output_tokens: u64,
+    pub estimated_cost_usd: f64,
+    pub pricing_known: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageLedgerSummary {
+    pub today: UsageTotals,
+    pub month: UsageTotals,
+    pub all_time: UsageTotals,
+    #[serde(default)]
+    pub avg_cost_per_10_min_usd: Option<f64>,
+    #[serde(default)]
+    pub by_provider_model: Vec<UsageBreakdownRow>,
+    pub entry_count: usize,
+    pub archived_entry_count: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MatchedGlossaryPackMeta {
+    pub pack_id: String,
+    pub pack_name_en: String,
+    pub pack_name_sr: String,
+    pub pack_version: String,
+    pub applied_term_count: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GlobalGlossaryPackSummary {
+    pub id: String,
+    pub name_en: String,
+    pub name_sr: String,
+    pub version: String,
+    #[serde(default)]
+    pub keywords: Vec<String>,
+    pub sha256: String,
+    pub term_count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GlobalGlossarySyncStatus {
+    pub enabled: bool,
+    pub cached_pack_count: usize,
+    pub last_synced_at: Option<String>,
+    pub packs: Vec<GlobalGlossaryPackSummary>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -230,13 +426,17 @@ pub struct CustomModelEntry {
     pub size_bytes: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TranslationConfig {
     pub provider: TranslationProviderKind,
     pub deepseek_model: String,
     pub custom_base_url: String,
     pub custom_model: String,
+    #[serde(default)]
+    pub provider_models: BTreeMap<TranslationProviderKind, String>,
+    #[serde(default)]
+    pub custom_pricing_per_1m: BTreeMap<String, ModelPricingRate>,
     pub batch_size: u32,
     pub context_window: u32,
 }
@@ -248,8 +448,10 @@ impl Default for TranslationConfig {
             deepseek_model: "deepseek-chat".to_string(),
             custom_base_url: String::new(),
             custom_model: String::new(),
+            provider_models: BTreeMap::new(),
+            custom_pricing_per_1m: BTreeMap::new(),
             batch_size: 25,
-            context_window: 2048,
+            context_window: 4096,
         }
     }
 }
@@ -383,6 +585,10 @@ pub struct AppConfig {
     pub glossary_profiles: Vec<GlossaryProfile>,
     #[serde(default)]
     pub active_glossary_profile_id: Option<String>,
+    #[serde(default)]
+    pub shortcuts: BTreeMap<String, String>,
+    #[serde(default = "default_true")]
+    pub auto_sync_global_glossaries: bool,
 }
 
 impl AppConfig {
@@ -432,6 +638,8 @@ impl Default for AppConfig {
             allow_local_encrypted_vault: false,
             glossary_profiles: Vec::new(),
             active_glossary_profile_id: None,
+            shortcuts: BTreeMap::new(),
+            auto_sync_global_glossaries: true,
         }
     }
 }
@@ -460,6 +668,10 @@ pub struct SubtitleCue {
     pub translated_variants: BTreeMap<TranslationStyle, String>,
     pub cps: f64,
     pub warnings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asr_confidence: Option<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub low_confidence_words: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -479,6 +691,10 @@ pub struct JobOptions {
     pub address_form: AddressForm,
     #[serde(default = "default_remove_fillers")]
     pub remove_fillers: bool,
+    #[serde(default)]
+    pub auto_condense_high_cps: bool,
+    #[serde(default = "default_true")]
+    pub use_global_domain_glossary: bool,
     pub provider_override: Option<TranslationProviderKind>,
 }
 
@@ -495,6 +711,8 @@ impl Default for JobOptions {
             translation_style: TranslationStyle::default(),
             address_form: AddressForm::default(),
             remove_fillers: default_remove_fillers(),
+            auto_condense_high_cps: false,
+            use_global_domain_glossary: true,
             provider_override: None,
         }
     }
@@ -545,6 +763,10 @@ pub struct SubtitleProject {
     pub completed_translation_style: Option<TranslationStyle>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub timeline_clips: Vec<TimelineAudioClip>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_usage: Option<ProjectUsageSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched_global_glossary_pack: Option<MatchedGlossaryPackMeta>,
     pub error_message: Option<String>,
     pub updated_at: String,
 }
@@ -607,6 +829,8 @@ pub struct ExportResult {
 pub struct ApiKeyStatus {
     pub has_deep_seek_key: bool,
     pub has_custom_api_key: bool,
+    #[serde(default)]
+    pub provider_keys: BTreeMap<TranslationProviderKind, bool>,
     pub storage_backend: String,
 }
 
@@ -786,7 +1010,18 @@ mod tests {
 
         assert_eq!(serde_json::to_value(TranslationProviderKind::LocalLlama).unwrap(), json!("localLlama"));
         assert_eq!(serde_json::to_value(TranslationProviderKind::DeepSeek).unwrap(), json!("deepSeek"));
+        assert_eq!(serde_json::to_value(TranslationProviderKind::OpenAi).unwrap(), json!("openAi"));
+        assert_eq!(serde_json::to_value(TranslationProviderKind::Anthropic).unwrap(), json!("anthropic"));
+        assert_eq!(serde_json::to_value(TranslationProviderKind::Gemini).unwrap(), json!("gemini"));
+        assert_eq!(serde_json::to_value(TranslationProviderKind::OpenRouter).unwrap(), json!("openRouter"));
+        assert_eq!(serde_json::to_value(TranslationProviderKind::Groq).unwrap(), json!("groq"));
+        assert_eq!(serde_json::to_value(TranslationProviderKind::Mistral).unwrap(), json!("mistral"));
+        assert_eq!(serde_json::to_value(TranslationProviderKind::Xai).unwrap(), json!("xai"));
+        assert_eq!(serde_json::to_value(TranslationProviderKind::Together).unwrap(), json!("together"));
+        assert_eq!(serde_json::to_value(TranslationProviderKind::Fireworks).unwrap(), json!("fireworks"));
         assert_eq!(serde_json::to_value(TranslationProviderKind::CustomOpenAi).unwrap(), json!("customOpenAi"));
+        assert_eq!(TranslationProviderKind::CLOUD_PROVIDERS.len(), 11);
+        assert!(!TranslationProviderKind::CLOUD_PROVIDERS.contains(&TranslationProviderKind::LocalLlama));
 
         assert_eq!(serde_json::to_value(ExportFormat::Srt).unwrap(), json!("srt"));
         assert_eq!(serde_json::to_value(ExportFormat::Vtt).unwrap(), json!("vtt"));
@@ -812,14 +1047,19 @@ mod tests {
         assert!(cfg.get("batchSize").is_some());
         assert!(cfg.get("contextWindow").is_some());
 
+        let mut provider_keys = BTreeMap::new();
+        provider_keys.insert(TranslationProviderKind::DeepSeek, true);
+        provider_keys.insert(TranslationProviderKind::CustomOpenAi, false);
         let keys = serde_json::to_value(ApiKeyStatus {
             has_deep_seek_key: true,
             has_custom_api_key: false,
+            provider_keys,
             storage_backend: "keyring".to_string(),
         })
         .unwrap();
         assert!(keys.get("hasDeepSeekKey").is_some());
         assert!(keys.get("hasCustomApiKey").is_some());
+        assert!(keys.get("providerKeys").is_some());
         assert!(keys.get("storageBackend").is_some());
 
         let opts = serde_json::to_value(JobOptions::default()).unwrap();
@@ -1432,5 +1672,271 @@ mod tests {
             roundtripped.active_glossary_profile_id,
             Some("prof-1".to_string())
         );
+    }
+
+    #[test]
+    fn v060_contracts_and_v051_backward_compat() {
+        // 1. Default TranslationConfig uses context_window = 4096 and empty maps
+        let default_tr = TranslationConfig::default();
+        assert_eq!(default_tr.context_window, 4096);
+        assert!(default_tr.provider_models.is_empty());
+        assert!(default_tr.custom_pricing_per_1m.is_empty());
+
+        // 2. v0.5.1 AppConfig JSON without shortcuts, autoSyncGlobalGlossaries, providerModels, customPricingPer1m
+        let v051_cfg: AppConfig = serde_json::from_value(json!({
+            "uiLanguage": "sr",
+            "modelsDirOverride": null,
+            "activeWhisperModelId": "whisper-large-v3-turbo",
+            "activeLlmModelId": "llm-gemma3-4b-q8",
+            "customModels": [],
+            "translation": {
+                "provider": "deepSeek",
+                "deepseekModel": "deepseek-chat",
+                "customBaseUrl": "",
+                "customModel": "",
+                "batchSize": 25,
+                "contextWindow": 2048
+            },
+            "defaultSegmentRules": SegmentRules::default(),
+            "defaultScript": "latin",
+            "export": ExportOptions::default(),
+            "hasCompletedSetup": true,
+            "privacyConsentVersion": 1,
+            "autoSendCrashReports": false,
+            "shareAnonymousUsageMetrics": false,
+            "shareAnonymizedTranslationEdits": false,
+            "autoCheckUpdates": true,
+            "lastUpdateCheckEpochSec": 100,
+            "telemetryCohortSalt": "",
+            "telemetryCohortMonth": "",
+            "editorSourceFontSize": 19,
+            "editorTranslatedFontSize": 22,
+            "autoProbeOnImport": true,
+            "autoCheckpoints": true,
+            "followPlayhead": true,
+            "allowLocalEncryptedVault": false,
+            "glossaryProfiles": [],
+            "activeGlossaryProfileId": null
+        }))
+        .unwrap();
+        assert!(v051_cfg.shortcuts.is_empty());
+        assert!(v051_cfg.auto_sync_global_glossaries);
+        assert!(v051_cfg.translation.provider_models.is_empty());
+        assert!(v051_cfg.translation.custom_pricing_per_1m.is_empty());
+        assert_eq!(v051_cfg.translation.context_window, 2048);
+
+        // 3. v0.5.1 SubtitleProject checkpoint JSON without v0.6.0 fields
+        let v051_project: SubtitleProject = serde_json::from_value(json!({
+            "jobId": "v051-job-1",
+            "audioPath": "/tmp/sample.mp3",
+            "audioFileName": "sample.mp3",
+            "durationMs": 4000,
+            "detectedLanguage": "en",
+            "options": {
+                "sourceLanguage": "en",
+                "targetLanguage": "sr",
+                "script": "latin",
+                "segmentRules": SegmentRules::default(),
+                "glossary": {},
+                "polishSerbian": true,
+                "correctSourceAsr": false,
+                "translationStyle": "natural",
+                "addressForm": "auto",
+                "removeFillers": true,
+                "providerOverride": null
+            },
+            "words": [],
+            "cues": [{
+                "id": 1,
+                "startMs": 0,
+                "endMs": 2000,
+                "sourceText": "Testing one two.",
+                "translatedText": "Testiram jedan dva.",
+                "cps": 9.5,
+                "warnings": []
+            }],
+            "phase": "completed",
+            "completedTranslationBatches": 1,
+            "topicContext": "Test",
+            "completedTranslationStyle": "natural",
+            "errorMessage": null,
+            "updatedAt": "2026-12-01T10:00:00Z"
+        }))
+        .unwrap();
+        assert!(!v051_project.options.auto_condense_high_cps);
+        assert!(v051_project.options.use_global_domain_glossary);
+        assert_eq!(v051_project.last_usage, None);
+        assert_eq!(v051_project.matched_global_glossary_pack, None);
+        assert_eq!(v051_project.cues[0].asr_confidence, None);
+        assert!(v051_project.cues[0].low_confidence_words.is_empty());
+
+        // Optional empty fields are omitted on serialization
+        let serialized_proj = serde_json::to_value(&v051_project).unwrap();
+        assert!(serialized_proj.get("lastUsage").is_none());
+        assert!(serialized_proj.get("matchedGlobalGlossaryPack").is_none());
+        assert!(serialized_proj["cues"][0].get("asrConfidence").is_none());
+        assert!(serialized_proj["cues"][0].get("lowConfidenceWords").is_none());
+
+        // 4. Legacy ApiKeyStatus JSON without providerKeys deserializes cleanly
+        let legacy_key_status: ApiKeyStatus = serde_json::from_value(json!({
+            "hasDeepSeekKey": true,
+            "hasCustomApiKey": false,
+            "storageBackend": "keyring"
+        }))
+        .unwrap();
+        assert!(legacy_key_status.has_deep_seek_key);
+        assert!(legacy_key_status.provider_keys.is_empty());
+
+        // 5. Round-trip new DTOs checking camelCase keys
+        let rate = ModelPricingRate {
+            input_usd_per_1m: 0.27,
+            cached_input_usd_per_1m: Some(0.07),
+            output_usd_per_1m: 1.10,
+        };
+        let model_opt = ProviderModelOption {
+            id: "claude-sonnet-4-5".to_string(),
+            label: "Claude Sonnet 4.5".to_string(),
+            tier: Some("balanced".to_string()),
+            context_window: Some(200_000),
+            pricing: Some(rate),
+            is_curated: true,
+        };
+        let desc = ProviderDescriptorDto {
+            id: TranslationProviderKind::Anthropic,
+            display_name: "Anthropic".to_string(),
+            wire_protocol: "anthropicMessages".to_string(),
+            default_base_url: Some("https://api.anthropic.com/v1".to_string()),
+            default_model: Some("claude-sonnet-4-5".to_string()),
+            requires_api_key: true,
+            supports_model_discovery: true,
+            api_key_url: Some("https://console.anthropic.com/".to_string()),
+            curated_models: vec![model_opt.clone()],
+        };
+        let desc_val = serde_json::to_value(&desc).unwrap();
+        assert_eq!(desc_val.get("id"), Some(&json!("anthropic")));
+        assert_eq!(desc_val.get("displayName"), Some(&json!("Anthropic")));
+        assert_eq!(desc_val.get("wireProtocol"), Some(&json!("anthropicMessages")));
+        assert_eq!(
+            desc_val["curatedModels"][0]["pricing"].get("cachedInputUsdPer1m"),
+            Some(&json!(0.07))
+        );
+        assert_eq!(serde_json::from_value::<ProviderDescriptorDto>(desc_val).unwrap(), desc);
+
+        let conn = ProviderConnectionTestResult {
+            ok: true,
+            latency_ms: 142,
+            model_count: Some(42),
+            error: None,
+        };
+        let conn_val = serde_json::to_value(&conn).unwrap();
+        assert_eq!(conn_val.get("latencyMs"), Some(&json!(142)));
+        assert_eq!(conn_val.get("modelCount"), Some(&json!(42)));
+        assert_eq!(serde_json::from_value::<ProviderConnectionTestResult>(conn_val).unwrap(), conn);
+
+        let tok = TokenUsage {
+            input_tokens: 1000,
+            cached_input_tokens: 250,
+            output_tokens: 400,
+            reported_cost_usd: None,
+        };
+        let tok_val = serde_json::to_value(&tok).unwrap();
+        assert_eq!(tok_val.get("inputTokens"), Some(&json!(1000)));
+        assert_eq!(tok_val.get("cachedInputTokens"), Some(&json!(250)));
+        assert_eq!(tok_val.get("outputTokens"), Some(&json!(400)));
+        assert!(tok_val.get("reportedCostUsd").is_none());
+        assert_eq!(serde_json::from_value::<TokenUsage>(tok_val).unwrap(), tok);
+
+        let proj_usage = ProjectUsageSummary {
+            provider: TranslationProviderKind::OpenRouter,
+            model: "google/gemini-2.5-flash".to_string(),
+            input_tokens: 12000,
+            cached_input_tokens: 1000,
+            output_tokens: 3400,
+            estimated_cost_usd: 0.0042,
+            pricing_known: true,
+        };
+        let usage_val = serde_json::to_value(&proj_usage).unwrap();
+        assert_eq!(usage_val.get("provider"), Some(&json!("openRouter")));
+        assert_eq!(usage_val.get("estimatedCostUsd"), Some(&json!(0.0042)));
+        assert_eq!(serde_json::from_value::<ProjectUsageSummary>(usage_val).unwrap(), proj_usage);
+
+        let entry = UsageLedgerEntry {
+            id: "entry-1".to_string(),
+            timestamp_epoch_ms: 1_700_000_000_000,
+            job_id: "job-1".to_string(),
+            provider: TranslationProviderKind::Groq,
+            model: "llama-3.3-70b-versatile".to_string(),
+            audio_duration_ms: 600_000,
+            input_tokens: 5000,
+            cached_input_tokens: 0,
+            output_tokens: 1500,
+            estimated_cost_usd: 0.0041,
+            pricing_known: true,
+        };
+        let entry_val = serde_json::to_value(&entry).unwrap();
+        assert_eq!(entry_val.get("timestampEpochMs"), Some(&json!(1_700_000_000_000u64)));
+        assert_eq!(serde_json::from_value::<UsageLedgerEntry>(entry_val).unwrap(), entry);
+
+        let ledger_summary = UsageLedgerSummary {
+            today: UsageTotals {
+                job_count: 1,
+                audio_duration_ms: 600_000,
+                input_tokens: 5000,
+                cached_input_tokens: 0,
+                output_tokens: 1500,
+                estimated_cost_usd: 0.0041,
+                unpriced_job_count: 0,
+            },
+            month: UsageTotals::default(),
+            all_time: UsageTotals::default(),
+            avg_cost_per_10_min_usd: Some(0.0041),
+            by_provider_model: vec![UsageBreakdownRow {
+                provider: TranslationProviderKind::Groq,
+                model: "llama-3.3-70b-versatile".to_string(),
+                job_count: 1,
+                audio_duration_ms: 600_000,
+                input_tokens: 5000,
+                cached_input_tokens: 0,
+                output_tokens: 1500,
+                estimated_cost_usd: 0.0041,
+                pricing_known: true,
+            }],
+            entry_count: 1,
+            archived_entry_count: 0,
+        };
+        let summary_val = serde_json::to_value(&ledger_summary).unwrap();
+        assert_eq!(summary_val.get("avgCostPer10MinUsd"), Some(&json!(0.0041)));
+        assert_eq!(summary_val.get("archivedEntryCount"), Some(&json!(0)));
+        assert_eq!(serde_json::from_value::<UsageLedgerSummary>(summary_val).unwrap(), ledger_summary);
+
+        let matched = MatchedGlossaryPackMeta {
+            pack_id: "basketball".to_string(),
+            pack_name_en: "Basketball".to_string(),
+            pack_name_sr: "Košarka".to_string(),
+            pack_version: "1.0.0".to_string(),
+            applied_term_count: 8,
+        };
+        let matched_val = serde_json::to_value(&matched).unwrap();
+        assert_eq!(matched_val.get("appliedTermCount"), Some(&json!(8)));
+        assert_eq!(serde_json::from_value::<MatchedGlossaryPackMeta>(matched_val).unwrap(), matched);
+
+        let sync_status = GlobalGlossarySyncStatus {
+            enabled: true,
+            cached_pack_count: 1,
+            last_synced_at: Some("2026-12-26T20:00:00Z".to_string()),
+            packs: vec![GlobalGlossaryPackSummary {
+                id: "basketball".to_string(),
+                name_en: "Basketball".to_string(),
+                name_sr: "Košarka".to_string(),
+                version: "1.0.0".to_string(),
+                keywords: vec!["nba".to_string()],
+                sha256: "abc123".to_string(),
+                term_count: 15,
+            }],
+        };
+        let sync_val = serde_json::to_value(&sync_status).unwrap();
+        assert_eq!(sync_val.get("cachedPackCount"), Some(&json!(1)));
+        assert_eq!(sync_val["packs"][0].get("termCount"), Some(&json!(15)));
+        assert_eq!(serde_json::from_value::<GlobalGlossarySyncStatus>(sync_val).unwrap(), sync_status);
     }
 }

@@ -13,10 +13,15 @@ import type {
   DownloadProgressEvent,
   ExportOptions,
   ExportResult,
+  GlobalGlossaryPackSummary,
+  GlobalGlossarySyncStatus,
   InstalledComponentStatus,
   JobOptions,
   JobProgressEvent,
   MediaProbeResult,
+  ProviderConnectionTestResult,
+  ProviderDescriptorDto,
+  ProviderModelOption,
   ReportSubmitResult,
   SegmentRules,
   SerbianScript,
@@ -28,6 +33,8 @@ import type {
   TranslationProviderKind,
   TranslationStyle,
   UpdateCheckResult,
+  UsageLedgerSummary,
+  UsageTotals,
   WaveformPreviewData,
 } from "../types/models.ts";
 import {
@@ -256,6 +263,500 @@ let mockInstalledIds = new Set<string>([
   "llm-gemma4-e4b-qat",
 ]);
 
+const CLOUD_PROVIDER_IDS: TranslationProviderKind[] = [
+  "deepSeek",
+  "openAi",
+  "anthropic",
+  "gemini",
+  "openRouter",
+  "groq",
+  "mistral",
+  "xai",
+  "together",
+  "fireworks",
+  "customOpenAi",
+];
+
+function createEmptyProviderKeys(): Partial<Record<TranslationProviderKind, boolean>> {
+  const keys: Partial<Record<TranslationProviderKind, boolean>> = {};
+  for (const id of CLOUD_PROVIDER_IDS) {
+    keys[id] = false;
+  }
+  return keys;
+}
+
+const FALLBACK_PROVIDER_DESCRIPTORS: ProviderDescriptorDto[] = [
+  {
+    id: "localLlama",
+    displayName: "Local (llama.cpp)",
+    wireProtocol: "openAiChatCompletions",
+    defaultBaseUrl: null,
+    defaultModel: null,
+    requiresApiKey: false,
+    supportsModelDiscovery: false,
+    apiKeyUrl: null,
+    curatedModels: [],
+  },
+  {
+    id: "deepSeek",
+    displayName: "DeepSeek",
+    wireProtocol: "openAiChatCompletions",
+    defaultBaseUrl: "https://api.deepseek.com/v1",
+    defaultModel: "deepseek-chat",
+    requiresApiKey: true,
+    supportsModelDiscovery: true,
+    apiKeyUrl: "https://platform.deepseek.com/api_keys",
+    curatedModels: [
+      {
+        id: "deepseek-chat",
+        label: "DeepSeek V3 (Chat)",
+        tier: "balanced",
+        contextWindow: 64_000,
+        pricing: { inputUsdPer1m: 0.27, cachedInputUsdPer1m: 0.07, outputUsdPer1m: 1.1 },
+        isCurated: true,
+      },
+      {
+        id: "deepseek-reasoner",
+        label: "DeepSeek R1 (Reasoner)",
+        tier: "flagship",
+        contextWindow: 64_000,
+        pricing: { inputUsdPer1m: 0.55, cachedInputUsdPer1m: 0.14, outputUsdPer1m: 2.19 },
+        isCurated: true,
+      },
+    ],
+  },
+  {
+    id: "openAi",
+    displayName: "OpenAI",
+    wireProtocol: "openAiChatCompletions",
+    defaultBaseUrl: "https://api.openai.com/v1",
+    defaultModel: "gpt-4.1-mini",
+    requiresApiKey: true,
+    supportsModelDiscovery: true,
+    apiKeyUrl: "https://platform.openai.com/api-keys",
+    curatedModels: [
+      {
+        id: "gpt-4.1-mini",
+        label: "GPT-4.1 mini",
+        tier: "balanced",
+        contextWindow: 1_047_576,
+        pricing: { inputUsdPer1m: 0.4, cachedInputUsdPer1m: 0.1, outputUsdPer1m: 1.6 },
+        isCurated: true,
+      },
+      {
+        id: "gpt-4.1-nano",
+        label: "GPT-4.1 nano",
+        tier: "fast",
+        contextWindow: 1_047_576,
+        pricing: { inputUsdPer1m: 0.1, cachedInputUsdPer1m: 0.025, outputUsdPer1m: 0.4 },
+        isCurated: true,
+      },
+      {
+        id: "gpt-4.1",
+        label: "GPT-4.1",
+        tier: "flagship",
+        contextWindow: 1_047_576,
+        pricing: { inputUsdPer1m: 2.0, cachedInputUsdPer1m: 0.5, outputUsdPer1m: 8.0 },
+        isCurated: true,
+      },
+      {
+        id: "gpt-4o-mini",
+        label: "GPT-4o mini",
+        tier: "fast",
+        contextWindow: 128_000,
+        pricing: { inputUsdPer1m: 0.15, cachedInputUsdPer1m: 0.075, outputUsdPer1m: 0.6 },
+        isCurated: true,
+      },
+      {
+        id: "gpt-4o",
+        label: "GPT-4o",
+        tier: "flagship",
+        contextWindow: 128_000,
+        pricing: { inputUsdPer1m: 2.5, cachedInputUsdPer1m: 1.25, outputUsdPer1m: 10.0 },
+        isCurated: true,
+      },
+    ],
+  },
+  {
+    id: "anthropic",
+    displayName: "Anthropic (Claude)",
+    wireProtocol: "anthropicMessages",
+    defaultBaseUrl: "https://api.anthropic.com/v1",
+    defaultModel: "claude-sonnet-4-5",
+    requiresApiKey: true,
+    supportsModelDiscovery: true,
+    apiKeyUrl: "https://console.anthropic.com/settings/keys",
+    curatedModels: [
+      {
+        id: "claude-sonnet-4-5",
+        label: "Claude Sonnet 4.5",
+        tier: "balanced",
+        contextWindow: 200_000,
+        pricing: { inputUsdPer1m: 3.0, cachedInputUsdPer1m: 0.3, outputUsdPer1m: 15.0 },
+        isCurated: true,
+      },
+      {
+        id: "claude-haiku-4-5",
+        label: "Claude Haiku 4.5",
+        tier: "fast",
+        contextWindow: 200_000,
+        pricing: { inputUsdPer1m: 1.0, cachedInputUsdPer1m: 0.1, outputUsdPer1m: 5.0 },
+        isCurated: true,
+      },
+      {
+        id: "claude-opus-4-1",
+        label: "Claude Opus 4.1",
+        tier: "flagship",
+        contextWindow: 200_000,
+        pricing: { inputUsdPer1m: 15.0, cachedInputUsdPer1m: 1.5, outputUsdPer1m: 75.0 },
+        isCurated: true,
+      },
+      {
+        id: "claude-3-5-haiku-latest",
+        label: "Claude 3.5 Haiku",
+        tier: "fast",
+        contextWindow: 200_000,
+        pricing: { inputUsdPer1m: 0.8, cachedInputUsdPer1m: 0.08, outputUsdPer1m: 4.0 },
+        isCurated: true,
+      },
+    ],
+  },
+  {
+    id: "gemini",
+    displayName: "Google Gemini",
+    wireProtocol: "openAiChatCompletions",
+    defaultBaseUrl: "https://generativelanguage.googleapis.com/v1beta/openai",
+    defaultModel: "gemini-2.5-flash",
+    requiresApiKey: true,
+    supportsModelDiscovery: true,
+    apiKeyUrl: "https://aistudio.google.com/app/apikey",
+    curatedModels: [
+      {
+        id: "gemini-2.5-flash",
+        label: "Gemini 2.5 Flash",
+        tier: "fast",
+        contextWindow: 1_048_576,
+        pricing: { inputUsdPer1m: 0.3, cachedInputUsdPer1m: 0.075, outputUsdPer1m: 2.5 },
+        isCurated: true,
+      },
+      {
+        id: "gemini-2.5-flash-lite",
+        label: "Gemini 2.5 Flash-Lite",
+        tier: "fast",
+        contextWindow: 1_048_576,
+        pricing: { inputUsdPer1m: 0.1, cachedInputUsdPer1m: 0.025, outputUsdPer1m: 0.4 },
+        isCurated: true,
+      },
+      {
+        id: "gemini-2.5-pro",
+        label: "Gemini 2.5 Pro",
+        tier: "flagship",
+        contextWindow: 1_048_576,
+        pricing: { inputUsdPer1m: 1.25, cachedInputUsdPer1m: 0.3125, outputUsdPer1m: 10.0 },
+        isCurated: true,
+      },
+    ],
+  },
+  {
+    id: "openRouter",
+    displayName: "OpenRouter",
+    wireProtocol: "openAiChatCompletions",
+    defaultBaseUrl: "https://openrouter.ai/api/v1",
+    defaultModel: "google/gemini-2.5-flash",
+    requiresApiKey: true,
+    supportsModelDiscovery: true,
+    apiKeyUrl: "https://openrouter.ai/keys",
+    curatedModels: [
+      {
+        id: "google/gemini-2.5-flash",
+        label: "Gemini 2.5 Flash (OpenRouter)",
+        tier: "fast",
+        contextWindow: 1_048_576,
+        pricing: { inputUsdPer1m: 0.3, cachedInputUsdPer1m: null, outputUsdPer1m: 2.5 },
+        isCurated: true,
+      },
+      {
+        id: "deepseek/deepseek-chat-v3-0324",
+        label: "DeepSeek V3 0324 (OpenRouter)",
+        tier: "balanced",
+        contextWindow: 128_000,
+        pricing: { inputUsdPer1m: 0.28, cachedInputUsdPer1m: null, outputUsdPer1m: 0.88 },
+        isCurated: true,
+      },
+      {
+        id: "anthropic/claude-sonnet-4.5",
+        label: "Claude Sonnet 4.5 (OpenRouter)",
+        tier: "flagship",
+        contextWindow: 200_000,
+        pricing: { inputUsdPer1m: 3.0, cachedInputUsdPer1m: null, outputUsdPer1m: 15.0 },
+        isCurated: true,
+      },
+      {
+        id: "openai/gpt-4.1-mini",
+        label: "GPT-4.1 mini (OpenRouter)",
+        tier: "balanced",
+        contextWindow: 1_047_576,
+        pricing: { inputUsdPer1m: 0.4, cachedInputUsdPer1m: null, outputUsdPer1m: 1.6 },
+        isCurated: true,
+      },
+    ],
+  },
+  {
+    id: "groq",
+    displayName: "Groq",
+    wireProtocol: "openAiChatCompletions",
+    defaultBaseUrl: "https://api.groq.com/openai/v1",
+    defaultModel: "llama-3.3-70b-versatile",
+    requiresApiKey: true,
+    supportsModelDiscovery: true,
+    apiKeyUrl: "https://console.groq.com/keys",
+    curatedModels: [
+      {
+        id: "llama-3.3-70b-versatile",
+        label: "Llama 3.3 70B Versatile",
+        tier: "balanced",
+        contextWindow: 128_000,
+        pricing: { inputUsdPer1m: 0.59, cachedInputUsdPer1m: null, outputUsdPer1m: 0.79 },
+        isCurated: true,
+      },
+      {
+        id: "llama-3.1-8b-instant",
+        label: "Llama 3.1 8B Instant",
+        tier: "fast",
+        contextWindow: 128_000,
+        pricing: { inputUsdPer1m: 0.05, cachedInputUsdPer1m: null, outputUsdPer1m: 0.08 },
+        isCurated: true,
+      },
+      {
+        id: "meta-llama/llama-4-scout-17b-16e-instruct",
+        label: "Llama 4 Scout 17B",
+        tier: "fast",
+        contextWindow: 128_000,
+        pricing: { inputUsdPer1m: 0.11, cachedInputUsdPer1m: null, outputUsdPer1m: 0.34 },
+        isCurated: true,
+      },
+      {
+        id: "qwen/qwen3-32b",
+        label: "Qwen 3 32B",
+        tier: "balanced",
+        contextWindow: 128_000,
+        pricing: { inputUsdPer1m: 0.29, cachedInputUsdPer1m: null, outputUsdPer1m: 0.59 },
+        isCurated: true,
+      },
+    ],
+  },
+  {
+    id: "mistral",
+    displayName: "Mistral",
+    wireProtocol: "openAiChatCompletions",
+    defaultBaseUrl: "https://api.mistral.ai/v1",
+    defaultModel: "mistral-medium-latest",
+    requiresApiKey: true,
+    supportsModelDiscovery: true,
+    apiKeyUrl: "https://console.mistral.ai/api-keys",
+    curatedModels: [
+      {
+        id: "mistral-medium-latest",
+        label: "Mistral Medium",
+        tier: "balanced",
+        contextWindow: 128_000,
+        pricing: { inputUsdPer1m: 0.4, cachedInputUsdPer1m: null, outputUsdPer1m: 2.0 },
+        isCurated: true,
+      },
+      {
+        id: "mistral-small-latest",
+        label: "Mistral Small",
+        tier: "fast",
+        contextWindow: 128_000,
+        pricing: { inputUsdPer1m: 0.1, cachedInputUsdPer1m: null, outputUsdPer1m: 0.3 },
+        isCurated: true,
+      },
+      {
+        id: "mistral-large-latest",
+        label: "Mistral Large",
+        tier: "flagship",
+        contextWindow: 128_000,
+        pricing: { inputUsdPer1m: 2.0, cachedInputUsdPer1m: null, outputUsdPer1m: 6.0 },
+        isCurated: true,
+      },
+    ],
+  },
+  {
+    id: "xai",
+    displayName: "xAI (Grok)",
+    wireProtocol: "openAiChatCompletions",
+    defaultBaseUrl: "https://api.x.ai/v1",
+    defaultModel: "grok-3-mini",
+    requiresApiKey: true,
+    supportsModelDiscovery: true,
+    apiKeyUrl: "https://console.x.ai",
+    curatedModels: [
+      {
+        id: "grok-3-mini",
+        label: "Grok 3 mini",
+        tier: "fast",
+        contextWindow: 131_072,
+        pricing: { inputUsdPer1m: 0.3, cachedInputUsdPer1m: 0.075, outputUsdPer1m: 0.5 },
+        isCurated: true,
+      },
+      {
+        id: "grok-3",
+        label: "Grok 3",
+        tier: "flagship",
+        contextWindow: 131_072,
+        pricing: { inputUsdPer1m: 3.0, cachedInputUsdPer1m: 0.75, outputUsdPer1m: 15.0 },
+        isCurated: true,
+      },
+    ],
+  },
+  {
+    id: "together",
+    displayName: "Together AI",
+    wireProtocol: "openAiChatCompletions",
+    defaultBaseUrl: "https://api.together.xyz/v1",
+    defaultModel: "meta-llama/Llama-3.3-70B-Instruct-Turbo",
+    requiresApiKey: true,
+    supportsModelDiscovery: true,
+    apiKeyUrl: "https://api.together.ai/settings/api-keys",
+    curatedModels: [
+      {
+        id: "meta-llama/Llama-3.3-70B-Instruct-Turbo",
+        label: "Llama 3.3 70B Turbo",
+        tier: "balanced",
+        contextWindow: 128_000,
+        pricing: { inputUsdPer1m: 0.88, cachedInputUsdPer1m: null, outputUsdPer1m: 0.88 },
+        isCurated: true,
+      },
+      {
+        id: "meta-llama/Meta-Llama-3.1-8B-Instruct-Turbo",
+        label: "Llama 3.1 8B Turbo",
+        tier: "fast",
+        contextWindow: 128_000,
+        pricing: { inputUsdPer1m: 0.18, cachedInputUsdPer1m: null, outputUsdPer1m: 0.18 },
+        isCurated: true,
+      },
+      {
+        id: "deepseek-ai/DeepSeek-V3",
+        label: "DeepSeek V3",
+        tier: "flagship",
+        contextWindow: 128_000,
+        pricing: { inputUsdPer1m: 1.25, cachedInputUsdPer1m: null, outputUsdPer1m: 1.25 },
+        isCurated: true,
+      },
+    ],
+  },
+  {
+    id: "fireworks",
+    displayName: "Fireworks AI",
+    wireProtocol: "openAiChatCompletions",
+    defaultBaseUrl: "https://api.fireworks.ai/inference/v1",
+    defaultModel: "accounts/fireworks/models/deepseek-v3",
+    requiresApiKey: true,
+    supportsModelDiscovery: true,
+    apiKeyUrl: "https://fireworks.ai/account/api-keys",
+    curatedModels: [
+      {
+        id: "accounts/fireworks/models/deepseek-v3",
+        label: "DeepSeek V3",
+        tier: "balanced",
+        contextWindow: 128_000,
+        pricing: { inputUsdPer1m: 0.9, cachedInputUsdPer1m: 0.45, outputUsdPer1m: 0.9 },
+        isCurated: true,
+      },
+      {
+        id: "accounts/fireworks/models/llama-v3p3-70b-instruct",
+        label: "Llama 3.3 70B Instruct",
+        tier: "balanced",
+        contextWindow: 128_000,
+        pricing: { inputUsdPer1m: 0.9, cachedInputUsdPer1m: null, outputUsdPer1m: 0.9 },
+        isCurated: true,
+      },
+      {
+        id: "accounts/fireworks/models/llama-v3p1-8b-instruct",
+        label: "Llama 3.1 8B Instruct",
+        tier: "fast",
+        contextWindow: 128_000,
+        pricing: { inputUsdPer1m: 0.2, cachedInputUsdPer1m: null, outputUsdPer1m: 0.2 },
+        isCurated: true,
+      },
+    ],
+  },
+  {
+    id: "customOpenAi",
+    displayName: "Custom OpenAI-Compatible",
+    wireProtocol: "openAiChatCompletions",
+    defaultBaseUrl: null,
+    defaultModel: null,
+    requiresApiKey: false,
+    supportsModelDiscovery: true,
+    apiKeyUrl: null,
+    curatedModels: [],
+  },
+];
+
+function emptyUsageTotals(): UsageTotals {
+  return {
+    jobCount: 0,
+    audioDurationMs: 0,
+    inputTokens: 0,
+    cachedInputTokens: 0,
+    outputTokens: 0,
+    estimatedCostUsd: 0,
+    unpricedJobCount: 0,
+  };
+}
+
+function createEmptyUsageLedger(): UsageLedgerSummary {
+  return {
+    today: emptyUsageTotals(),
+    month: emptyUsageTotals(),
+    allTime: emptyUsageTotals(),
+    avgCostPer10MinUsd: null,
+    byProviderModel: [],
+    entryCount: 0,
+    archivedEntryCount: 0,
+  };
+}
+
+const FALLBACK_SEED_GLOSSARY_PACKS: GlobalGlossaryPackSummary[] = [
+  {
+    id: "basketball",
+    nameEn: "Basketball & Sports Interviews",
+    nameSr: "Košarka i sportski intervjui",
+    version: "1.0.0",
+    keywords: ["basketball", "nba", "euroleague", "coach", "rebound", "košarka"],
+    sha256: "0".repeat(64),
+    termCount: 15,
+  },
+  {
+    id: "medical",
+    nameEn: "Medical, Rehab & Fitness",
+    nameSr: "Medicina, rehabilitacija i fitnes",
+    version: "1.0.0",
+    keywords: ["medical", "injury", "rehab", "health", "medicina", "povreda"],
+    sha256: "0".repeat(64),
+    termCount: 12,
+  },
+  {
+    id: "tech_ai",
+    nameEn: "Tech, Software & AI",
+    nameSr: "Tehnologija, softver i AI",
+    version: "1.0.0",
+    keywords: ["software", "ai", "llm", "model", "gpu", "softver"],
+    sha256: "0".repeat(64),
+    termCount: 12,
+  },
+];
+
+let mockUsageLedger: UsageLedgerSummary = createEmptyUsageLedger();
+
+let mockGlobalGlossaryStatus: GlobalGlossarySyncStatus = {
+  enabled: true,
+  cachedPackCount: FALLBACK_SEED_GLOSSARY_PACKS.length,
+  lastSyncedAt: null,
+  packs: FALLBACK_SEED_GLOSSARY_PACKS.map((p) => ({ ...p })),
+};
+
 let mockConfig: AppConfig = {
   uiLanguage: "en",
   modelsDirOverride: null,
@@ -267,6 +768,8 @@ let mockConfig: AppConfig = {
     deepseekModel: "deepseek-chat",
     customBaseUrl: "https://api.openai.com/v1",
     customModel: "gpt-4o-mini",
+    providerModels: {},
+    customPricingPer1m: {},
     batchSize: 20,
     contextWindow: 4096,
   },
@@ -297,11 +800,14 @@ let mockConfig: AppConfig = {
   allowLocalEncryptedVault: false,
   glossaryProfiles: [],
   activeGlossaryProfileId: null,
+  shortcuts: {},
+  autoSyncGlobalGlossaries: true,
 };
 
 let mockApiKeyStatus: ApiKeyStatus = {
   hasDeepSeekKey: false,
   hasCustomApiKey: false,
+  providerKeys: createEmptyProviderKeys(),
   storageBackend: "memory-session",
 };
 
@@ -337,6 +843,8 @@ export function createDemoProject(
         correctSourceAsr: options.correctSourceAsr ?? false,
         translationStyle: normalizeTranslationStyle(options.translationStyle),
         removeFillers: options.removeFillers ?? true,
+        autoCondenseHighCps: options.autoCondenseHighCps ?? false,
+        useGlobalDomainGlossary: options.useGlobalDomainGlossary ?? true,
       }
     : {
         sourceLanguage: "en",
@@ -352,6 +860,8 @@ export function createDemoProject(
         correctSourceAsr: false,
         translationStyle: "natural",
         removeFillers: true,
+        autoCondenseHighCps: false,
+        useGlobalDomainGlossary: true,
         providerOverride: null,
       };
 
@@ -636,6 +1146,11 @@ export const browserFallback = {
   async saveConfig(config: AppConfig): Promise<AppConfig> {
     mockConfig = {
       ...config,
+      translation: {
+        ...config.translation,
+        providerModels: { ...(config.translation.providerModels ?? {}) },
+        customPricingPer1m: { ...(config.translation.customPricingPer1m ?? {}) },
+      },
       defaultSegmentRules: {
         ...normalizeSegmentRules(config.defaultSegmentRules),
         dialogueDashes: config.defaultSegmentRules?.dialogueDashes ?? true,
@@ -648,6 +1163,8 @@ export const browserFallback = {
         ? config.glossaryProfiles
         : [],
       activeGlossaryProfileId: config.activeGlossaryProfileId ?? null,
+      shortcuts: { ...(config.shortcuts ?? {}) },
+      autoSyncGlobalGlossaries: config.autoSyncGlobalGlossaries ?? true,
     };
     mockApiKeyStatus = {
       ...mockApiKeyStatus,
@@ -655,11 +1172,23 @@ export const browserFallback = {
         ? "local-vault"
         : "memory-session",
     };
+    mockGlobalGlossaryStatus = {
+      ...mockGlobalGlossaryStatus,
+      enabled: mockConfig.autoSyncGlobalGlossaries !== false,
+    };
     return mockConfig;
   },
 
   async getApiKeyStatus(): Promise<ApiKeyStatus> {
-    return mockApiKeyStatus;
+    return {
+      ...mockApiKeyStatus,
+      providerKeys: {
+        ...createEmptyProviderKeys(),
+        ...(mockApiKeyStatus.providerKeys ?? {}),
+        deepSeek: mockApiKeyStatus.hasDeepSeekKey,
+        customOpenAi: mockApiKeyStatus.hasCustomApiKey,
+      },
+    };
   },
 
   async setApiKey(
@@ -667,23 +1196,53 @@ export const browserFallback = {
     apiKey: string,
   ): Promise<ApiKeyStatus> {
     const hasKey = apiKey.trim().length > 0;
-    if (provider === "deepSeek") {
-      mockApiKeyStatus = { ...mockApiKeyStatus, hasDeepSeekKey: hasKey };
-    } else if (provider === "customOpenAi") {
-      mockApiKeyStatus = { ...mockApiKeyStatus, hasCustomApiKey: hasKey };
+    const nextProviderKeys = {
+      ...createEmptyProviderKeys(),
+      ...(mockApiKeyStatus.providerKeys ?? {}),
+    };
+    if (provider !== "localLlama") {
+      nextProviderKeys[provider] = hasKey;
     }
-    return mockApiKeyStatus;
+    mockApiKeyStatus = {
+      ...mockApiKeyStatus,
+      hasDeepSeekKey:
+        provider === "deepSeek" ? hasKey : Boolean(nextProviderKeys.deepSeek),
+      hasCustomApiKey:
+        provider === "customOpenAi"
+          ? hasKey
+          : Boolean(nextProviderKeys.customOpenAi),
+      providerKeys: nextProviderKeys,
+    };
+    return {
+      ...mockApiKeyStatus,
+      providerKeys: { ...nextProviderKeys },
+    };
   },
 
   async clearApiKey(
     provider: TranslationProviderKind,
   ): Promise<ApiKeyStatus> {
-    if (provider === "deepSeek") {
-      mockApiKeyStatus = { ...mockApiKeyStatus, hasDeepSeekKey: false };
-    } else if (provider === "customOpenAi") {
-      mockApiKeyStatus = { ...mockApiKeyStatus, hasCustomApiKey: false };
+    const nextProviderKeys = {
+      ...createEmptyProviderKeys(),
+      ...(mockApiKeyStatus.providerKeys ?? {}),
+    };
+    if (provider !== "localLlama") {
+      nextProviderKeys[provider] = false;
     }
-    return mockApiKeyStatus;
+    mockApiKeyStatus = {
+      ...mockApiKeyStatus,
+      hasDeepSeekKey:
+        provider === "deepSeek" ? false : Boolean(nextProviderKeys.deepSeek),
+      hasCustomApiKey:
+        provider === "customOpenAi"
+          ? false
+          : Boolean(nextProviderKeys.customOpenAi),
+      providerKeys: nextProviderKeys,
+    };
+    return {
+      ...mockApiKeyStatus,
+      providerKeys: { ...nextProviderKeys },
+    };
   },
 
   async listCheckpoints(): Promise<SubtitleProject[]> {
@@ -1496,6 +2055,100 @@ export const browserFallback = {
     ).length > 0
       ? 2
       : 0;
+  },
+
+  async listProviderDescriptors(): Promise<ProviderDescriptorDto[]> {
+    return FALLBACK_PROVIDER_DESCRIPTORS.map((desc) => ({
+      ...desc,
+      curatedModels: desc.curatedModels.map((m) => ({
+        ...m,
+        pricing: m.pricing ? { ...m.pricing } : null,
+      })),
+    }));
+  },
+
+  async fetchProviderModels(
+    provider: TranslationProviderKind,
+  ): Promise<ProviderModelOption[]> {
+    const desc = FALLBACK_PROVIDER_DESCRIPTORS.find((d) => d.id === provider);
+    if (!desc) return [];
+    return desc.curatedModels.map((m) => ({
+      ...m,
+      pricing: m.pricing ? { ...m.pricing } : null,
+    }));
+  },
+
+  async testProviderConnection(
+    provider: TranslationProviderKind,
+    _modelOverride?: string | null,
+  ): Promise<ProviderConnectionTestResult> {
+    const desc = FALLBACK_PROVIDER_DESCRIPTORS.find((d) => d.id === provider);
+    if (!desc) {
+      return {
+        ok: false,
+        latencyMs: 0,
+        modelCount: null,
+        error: `Unknown provider: ${provider}`,
+      };
+    }
+    if (desc.requiresApiKey && !mockApiKeyStatus.providerKeys?.[provider]) {
+      return {
+        ok: false,
+        latencyMs: 32,
+        modelCount: null,
+        error: `${desc.displayName} API key is not configured.`,
+      };
+    }
+    return {
+      ok: true,
+      latencyMs: 118,
+      modelCount: desc.curatedModels.length || null,
+      error: null,
+    };
+  },
+
+  async getUsageLedgerSummary(): Promise<UsageLedgerSummary> {
+    return {
+      ...mockUsageLedger,
+      today: { ...mockUsageLedger.today },
+      month: { ...mockUsageLedger.month },
+      allTime: { ...mockUsageLedger.allTime },
+      byProviderModel: mockUsageLedger.byProviderModel.map((r) => ({ ...r })),
+    };
+  },
+
+  async resetUsageLedger(): Promise<void> {
+    mockUsageLedger = createEmptyUsageLedger();
+  },
+
+  async getGlobalGlossaryStatus(): Promise<GlobalGlossarySyncStatus> {
+    return {
+      ...mockGlobalGlossaryStatus,
+      enabled: mockConfig.autoSyncGlobalGlossaries !== false,
+      packs: mockGlobalGlossaryStatus.packs.map((p) => ({ ...p })),
+    };
+  },
+
+  async syncGlobalGlossaries(force: boolean): Promise<GlobalGlossarySyncStatus> {
+    const enabled = mockConfig.autoSyncGlobalGlossaries !== false;
+    if (force || enabled) {
+      mockGlobalGlossaryStatus = {
+        ...mockGlobalGlossaryStatus,
+        enabled,
+        cachedPackCount: FALLBACK_SEED_GLOSSARY_PACKS.length,
+        lastSyncedAt: new Date().toISOString(),
+        packs: FALLBACK_SEED_GLOSSARY_PACKS.map((p) => ({ ...p })),
+      };
+    } else {
+      mockGlobalGlossaryStatus = {
+        ...mockGlobalGlossaryStatus,
+        enabled,
+      };
+    }
+    return {
+      ...mockGlobalGlossaryStatus,
+      packs: mockGlobalGlossaryStatus.packs.map((p) => ({ ...p })),
+    };
   },
 
   async onDownloadProgress(

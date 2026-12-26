@@ -4,10 +4,11 @@ use crate::media_server::MediaServerState;
 use crate::models::{
     AddressForm, ApiKeyStatus, AppConfig, BugReportRequest, CatalogItemKind, CatalogManifest,
     CrashReportRequest, CustomModelEntry, DiagnosticsPreview, ExportOptions, ExportResult,
-    InstalledComponentStatus, JobOptions, MediaProbeResult, PlaybackMediaSource,
+    GlobalGlossarySyncStatus, InstalledComponentStatus, JobOptions, MediaProbeResult,
+    PlaybackMediaSource, ProviderConnectionTestResult, ProviderDescriptorDto, ProviderModelOption,
     ReportSubmitResult, SegmentRules, SerbianScript, SetupStatus, SubtitleCue, SubtitleProject,
     TelemetrySamplePayloads, TimelineAudioClip, TranslationProviderKind, UpdateCheckResult,
-    WaveformPreviewData,
+    UsageLedgerSummary, WaveformPreviewData,
 };
 use crate::pipeline::{self, PipelineState};
 use crate::{diagnostics, setup_manager, storage};
@@ -128,6 +129,89 @@ pub async fn clear_api_key(
     provider: TranslationProviderKind,
 ) -> Result<ApiKeyStatus, String> {
     run_blocking(move || storage::clear_api_key(&app, provider)).await
+}
+
+// ---------------------------------------------------------------------------
+// Multi-Provider Registry, Usage Ledger & Global Domain Glossary Commands
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+pub fn list_provider_descriptors() -> Vec<ProviderDescriptorDto> {
+    pipeline::providers::list_provider_descriptors()
+}
+
+#[tauri::command]
+pub async fn fetch_provider_models(
+    app: AppHandle,
+    provider: TranslationProviderKind,
+) -> Result<Vec<ProviderModelOption>, String> {
+    pipeline::providers::fetch_provider_models(&app, provider)
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn test_provider_connection(
+    app: AppHandle,
+    provider: TranslationProviderKind,
+    model_override: Option<String>,
+) -> Result<ProviderConnectionTestResult, String> {
+    pipeline::providers::test_provider_connection(&app, provider, model_override)
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn get_usage_ledger_summary(app: AppHandle) -> Result<UsageLedgerSummary, String> {
+    run_blocking(move || {
+        let cfg = storage::load_config(&app)?;
+        let paths = storage::resolve_storage_paths(&app, cfg.models_dir_override.as_deref())?;
+        pipeline::usage_ledger::get_usage_ledger_summary_for_paths(&paths)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn reset_usage_ledger(app: AppHandle) -> Result<(), String> {
+    run_blocking(move || {
+        let cfg = storage::load_config(&app)?;
+        let paths = storage::resolve_storage_paths(&app, cfg.models_dir_override.as_deref())?;
+        pipeline::usage_ledger::reset_usage_ledger_for_paths(&paths)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn get_global_glossary_status(
+    app: AppHandle,
+) -> Result<GlobalGlossarySyncStatus, String> {
+    run_blocking(move || {
+        let cfg = storage::load_config(&app)?;
+        let paths = storage::resolve_storage_paths(&app, cfg.models_dir_override.as_deref())?;
+        Ok(pipeline::global_glossary::get_global_glossary_status_for_paths(
+            &paths,
+            cfg.auto_sync_global_glossaries,
+        ))
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn sync_global_glossaries(
+    app: AppHandle,
+    force: bool,
+) -> Result<GlobalGlossarySyncStatus, String> {
+    let app_for_cfg = app.clone();
+    let (paths, auto_sync) = run_blocking(move || {
+        let cfg = storage::load_config(&app_for_cfg)?;
+        let paths = storage::resolve_storage_paths(&app_for_cfg, cfg.models_dir_override.as_deref())?;
+        Ok((paths, cfg.auto_sync_global_glossaries))
+    })
+    .await?;
+
+    pipeline::global_glossary::sync_global_glossaries_for_paths(&paths, auto_sync, force)
+        .await
+        .map_err(map_err)
 }
 
 // ---------------------------------------------------------------------------
@@ -306,9 +390,49 @@ pub async fn probe_media_file(
     job_id: String,
     audio_path: String,
 ) -> Result<MediaProbeResult, String> {
-    pipeline::probe::probe_media_file(&app, state.inner(), &job_id, &audio_path)
+    let out = pipeline::probe::probe_media_file_with_usage(&app, state.inner(), &job_id, &audio_path)
         .await
-        .map_err(map_err)
+        .map_err(map_err)?;
+
+    if let (Some(usage), Some(provider), Some(model)) =
+        (out.topic_usage, out.topic_provider, out.topic_model)
+    {
+        if usage.input_tokens > 0
+            || usage.cached_input_tokens > 0
+            || usage.output_tokens > 0
+            || usage.reported_cost_usd.is_some()
+        {
+            let app_for_ledger = app.clone();
+            let job_id_for_ledger = job_id.clone();
+            let duration_ms = out.result.duration_ms.unwrap_or(0);
+            if let Err(err) = run_blocking(move || {
+                let cfg = storage::load_config(&app_for_ledger)?;
+                let paths = storage::resolve_storage_paths(
+                    &app_for_ledger,
+                    cfg.models_dir_override.as_deref(),
+                )?;
+                let _ = pipeline::usage_ledger::record_usage_for_paths(
+                    &paths,
+                    &job_id_for_ledger,
+                    provider,
+                    &model,
+                    duration_ms,
+                    &usage,
+                    &cfg.translation.custom_pricing_per_1m,
+                )?;
+                Ok(())
+            })
+            .await
+            {
+                tracing::warn!(
+                    job_id = %job_id,
+                    "Failed to record Stage 3 probe usage in ledger: {err}"
+                );
+            }
+        }
+    }
+
+    Ok(out.result)
 }
 
 #[tauri::command]

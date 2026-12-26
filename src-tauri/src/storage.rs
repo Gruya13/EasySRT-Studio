@@ -19,6 +19,15 @@ use tauri::{AppHandle, Manager};
 
 pub const KEYRING_SERVICE: &str = "com.easysrt.studio";
 pub const KEYRING_USER_DEEPSEEK: &str = "deepseek";
+pub const KEYRING_USER_OPENAI: &str = "easysrt_api_key_openai";
+pub const KEYRING_USER_ANTHROPIC: &str = "easysrt_api_key_anthropic";
+pub const KEYRING_USER_GEMINI: &str = "easysrt_api_key_gemini";
+pub const KEYRING_USER_OPENROUTER: &str = "easysrt_api_key_openrouter";
+pub const KEYRING_USER_GROQ: &str = "easysrt_api_key_groq";
+pub const KEYRING_USER_MISTRAL: &str = "easysrt_api_key_mistral";
+pub const KEYRING_USER_XAI: &str = "easysrt_api_key_xai";
+pub const KEYRING_USER_TOGETHER: &str = "easysrt_api_key_together";
+pub const KEYRING_USER_FIREWORKS: &str = "easysrt_api_key_fireworks";
 pub const KEYRING_USER_CUSTOM_OPENAI: &str = "custom_openai";
 pub const CREDENTIALS_FILE_NAME: &str = ".credentials.json";
 pub const VAULT_KEY_FILE_NAME: &str = ".vault.key";
@@ -94,7 +103,10 @@ pub fn resolve_storage_paths_from_root(
             if config_path.is_file() {
                 fs::read_to_string(&config_path)
                     .ok()
-                    .and_then(|raw| serde_json::from_str::<AppConfig>(&raw).ok())
+                    .and_then(|raw| {
+                        let stripped = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+                        serde_json::from_str::<AppConfig>(stripped).ok()
+                    })
                     .and_then(|cfg| cfg.models_dir_override)
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty())
@@ -232,7 +244,8 @@ fn load_config_from_path_unlocked(config_path: &Path) -> Result<AppConfig> {
 
     let raw = fs::read_to_string(config_path)
         .with_context(|| format!("Failed to read config file: {}", config_path.display()))?;
-    let mut cfg: AppConfig = serde_json::from_str(&raw)
+    let stripped = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+    let mut cfg: AppConfig = serde_json::from_str(stripped)
         .with_context(|| format!("Failed to parse config JSON: {}", config_path.display()))?;
 
     if cfg.ui_language.trim().is_empty() {
@@ -379,9 +392,18 @@ struct CredentialsFile {
 
 fn provider_user_key(provider: TranslationProviderKind) -> Option<&'static str> {
     match provider {
-        TranslationProviderKind::DeepSeek => Some(KEYRING_USER_DEEPSEEK),
-        TranslationProviderKind::CustomOpenAi => Some(KEYRING_USER_CUSTOM_OPENAI),
         TranslationProviderKind::LocalLlama => None,
+        TranslationProviderKind::DeepSeek => Some(KEYRING_USER_DEEPSEEK),
+        TranslationProviderKind::OpenAi => Some(KEYRING_USER_OPENAI),
+        TranslationProviderKind::Anthropic => Some(KEYRING_USER_ANTHROPIC),
+        TranslationProviderKind::Gemini => Some(KEYRING_USER_GEMINI),
+        TranslationProviderKind::OpenRouter => Some(KEYRING_USER_OPENROUTER),
+        TranslationProviderKind::Groq => Some(KEYRING_USER_GROQ),
+        TranslationProviderKind::Mistral => Some(KEYRING_USER_MISTRAL),
+        TranslationProviderKind::Xai => Some(KEYRING_USER_XAI),
+        TranslationProviderKind::Together => Some(KEYRING_USER_TOGETHER),
+        TranslationProviderKind::Fireworks => Some(KEYRING_USER_FIREWORKS),
+        TranslationProviderKind::CustomOpenAi => Some(KEYRING_USER_CUSTOM_OPENAI),
     }
 }
 
@@ -870,52 +892,67 @@ pub fn get_api_key_status_for_paths_with_opt_in(
     allow_local_vault: bool,
 ) -> Result<ApiKeyStatus> {
     let mut keyring_available = use_keyring;
-    let mut kr_deepseek = None;
-    let mut kr_custom = None;
+    let mut kr_present: BTreeMap<TranslationProviderKind, bool> = BTreeMap::new();
 
     if keyring_available {
-        match (
-            try_keyring_get(KEYRING_USER_DEEPSEEK),
-            try_keyring_get(KEYRING_USER_CUSTOM_OPENAI),
-        ) {
-            (Ok(ds), Ok(cu)) => {
-                kr_deepseek = ds;
-                kr_custom = cu;
-            }
-            _ => {
-                keyring_available = false;
+        for provider in TranslationProviderKind::CLOUD_PROVIDERS {
+            let Some(user) = provider_user_key(provider) else {
+                continue;
+            };
+            match try_keyring_get(user) {
+                Ok(val) => {
+                    kr_present.insert(provider, val.is_some());
+                }
+                Err(_) => {
+                    keyring_available = false;
+                    kr_present.clear();
+                    break;
+                }
             }
         }
     }
 
-    let mem_deepseek = session_vault_get(paths, KEYRING_USER_DEEPSEEK);
-    let mem_custom = session_vault_get(paths, KEYRING_USER_CUSTOM_OPENAI);
-
-    let (vault_deepseek, vault_custom) = if allow_local_vault {
+    let file_creds = if allow_local_vault {
         let _cred_guard = lock_credentials_io();
         let cred_path = credentials_file_path(paths);
-        let file_creds = read_credentials_file(&cred_path);
-        let ds = file_creds
-            .entries
-            .get(KEYRING_USER_DEEPSEEK)
-            .and_then(|s| decrypt_vault_secret(paths, KEYRING_USER_DEEPSEEK, s));
-        let cu = file_creds
-            .entries
-            .get(KEYRING_USER_CUSTOM_OPENAI)
-            .and_then(|s| decrypt_vault_secret(paths, KEYRING_USER_CUSTOM_OPENAI, s));
-        (ds, cu)
+        Some(read_credentials_file(&cred_path))
     } else {
-        (None, None)
+        None
     };
 
-    let has_deep_seek_key =
-        kr_deepseek.is_some() || mem_deepseek.is_some() || vault_deepseek.is_some();
-    let has_custom_api_key = kr_custom.is_some() || mem_custom.is_some() || vault_custom.is_some();
+    let mut provider_keys: BTreeMap<TranslationProviderKind, bool> = BTreeMap::new();
+    let mut using_memory = false;
+    let mut using_local_vault = false;
 
-    let using_memory = (kr_deepseek.is_none() && mem_deepseek.is_some())
-        || (kr_custom.is_none() && mem_custom.is_some());
-    let using_local_vault = (kr_deepseek.is_none() && mem_deepseek.is_none() && vault_deepseek.is_some())
-        || (kr_custom.is_none() && mem_custom.is_none() && vault_custom.is_some());
+    for provider in TranslationProviderKind::CLOUD_PROVIDERS {
+        let Some(user) = provider_user_key(provider) else {
+            continue;
+        };
+        let has_kr = *kr_present.get(&provider).unwrap_or(&false);
+        let has_mem = session_vault_get(paths, user).is_some();
+        let has_vault = file_creds
+            .as_ref()
+            .and_then(|fc| fc.entries.get(user))
+            .and_then(|s| decrypt_vault_secret(paths, user, s))
+            .is_some();
+
+        let has_key = has_kr || has_mem || has_vault;
+        provider_keys.insert(provider, has_key);
+
+        if !has_kr && has_mem {
+            using_memory = true;
+        }
+        if !has_kr && !has_mem && has_vault {
+            using_local_vault = true;
+        }
+    }
+
+    let has_deep_seek_key = *provider_keys
+        .get(&TranslationProviderKind::DeepSeek)
+        .unwrap_or(&false);
+    let has_custom_api_key = *provider_keys
+        .get(&TranslationProviderKind::CustomOpenAi)
+        .unwrap_or(&false);
 
     let storage_backend = if keyring_available && !using_memory && !using_local_vault {
         "keyring".to_string()
@@ -928,6 +965,7 @@ pub fn get_api_key_status_for_paths_with_opt_in(
     Ok(ApiKeyStatus {
         has_deep_seek_key,
         has_custom_api_key,
+        provider_keys,
         storage_backend,
     })
 }
@@ -1104,11 +1142,14 @@ pub fn sync_local_vault_opt_in_for_paths(
     allow_local_vault: bool,
 ) -> Result<()> {
     let cred_path = credentials_file_path(paths);
-    let users = [KEYRING_USER_DEEPSEEK, KEYRING_USER_CUSTOM_OPENAI];
+    let users: Vec<&'static str> = TranslationProviderKind::CLOUD_PROVIDERS
+        .iter()
+        .filter_map(|p| provider_user_key(*p))
+        .collect();
 
     if allow_local_vault {
         let mut to_migrate: Vec<(&str, String)> = Vec::new();
-        for user in users {
+        for &user in &users {
             if let Some(secret) = session_vault_get(paths, user) {
                 to_migrate.push((user, secret));
             }
@@ -1130,7 +1171,7 @@ pub fn sync_local_vault_opt_in_for_paths(
         let _cred_guard = lock_credentials_io();
         if cred_path.is_file() {
             let creds = read_credentials_file(&cred_path);
-            for user in users {
+            for &user in &users {
                 if session_vault_get(paths, user).is_none() {
                     if let Some(plain) = creds
                         .entries
@@ -1179,7 +1220,7 @@ fn load_allow_local_vault_flag(paths: &StoragePaths) -> bool {
         .unwrap_or(false)
 }
 
-/// Retrieve an API key for `DeepSeek` or `CustomOpenAi` (honoring `AppConfig.allow_local_encrypted_vault`).
+/// Retrieve an API key for any cloud provider (honoring `AppConfig.allow_local_encrypted_vault`).
 pub fn get_api_key(app: &AppHandle, provider: TranslationProviderKind) -> Result<Option<String>> {
     let paths = resolve_storage_paths(app, None)?;
     let allow = load_allow_local_vault_flag(&paths);
@@ -1194,7 +1235,7 @@ pub fn get_api_key_status(app: &AppHandle) -> Result<ApiKeyStatus> {
     get_api_key_status_for_paths_with_opt_in(&paths, true, allow)
 }
 
-/// Save an API key for `DeepSeek` or `CustomOpenAi` (honoring `AppConfig.allow_local_encrypted_vault`).
+/// Save an API key for any cloud provider (honoring `AppConfig.allow_local_encrypted_vault`).
 pub fn set_api_key(
     app: &AppHandle,
     provider: TranslationProviderKind,
@@ -1205,7 +1246,7 @@ pub fn set_api_key(
     set_api_key_for_paths_with_opt_in(&paths, provider, api_key, true, allow)
 }
 
-/// Clear an API key for `DeepSeek` or `CustomOpenAi` (honoring `AppConfig.allow_local_encrypted_vault`).
+/// Clear an API key for any cloud provider (honoring `AppConfig.allow_local_encrypted_vault`).
 pub fn clear_api_key(app: &AppHandle, provider: TranslationProviderKind) -> Result<ApiKeyStatus> {
     let paths = resolve_storage_paths(app, None)?;
     let allow = load_allow_local_vault_flag(&paths);
@@ -1598,12 +1639,16 @@ mod tests {
                 translated_variants: variants,
                 cps: 8.0,
                 warnings: vec![],
+                asr_confidence: None,
+                low_confidence_words: Vec::new(),
             }],
             phase: JobPhase::Completed,
             completed_translation_batches: 1,
             topic_context: None,
             completed_translation_style: Some(crate::models::TranslationStyle::Natural),
             timeline_clips: Vec::new(),
+            last_usage: None,
+            matched_global_glossary_pack: None,
             error_message: None,
             updated_at: "2026-11-22T10:00:00Z".to_string(),
         }
@@ -2370,6 +2415,174 @@ mod tests {
         assert!(!stale_wav.exists());
         assert!(keep_log.is_file());
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn load_config_strips_utf8_bom() {
+        let base = make_temp_dir("config_bom");
+        let config_path = base.join("config.json");
+        let models_override = base.join("bom_models");
+
+        let mut cfg = default_app_config();
+        cfg.ui_language = "sr".to_string();
+        cfg.has_completed_setup = true;
+        cfg.models_dir_override = Some(models_override.to_string_lossy().into_owned());
+
+        let mut bom_bytes = vec![0xEF, 0xBB, 0xBF];
+        bom_bytes.extend_from_slice(&serde_json::to_vec_pretty(&cfg).unwrap());
+        fs::write(&config_path, &bom_bytes).unwrap();
+
+        let loaded = load_config_from_path(&config_path).unwrap();
+        assert_eq!(loaded.ui_language, "sr");
+        assert!(loaded.has_completed_setup);
+        assert_eq!(loaded.models_dir_override, cfg.models_dir_override);
+
+        // Storage path peek must also handle UTF-8 BOM cleanly
+        let paths = resolve_storage_paths_from_root(&base, StorageMode::Installed, None).unwrap();
+        assert_eq!(
+            Path::new(&paths.models_dir),
+            models_override.as_path()
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn multi_provider_key_isolation_and_legacy_names() {
+        assert_eq!(provider_user_key(TranslationProviderKind::LocalLlama), None);
+        assert_eq!(
+            provider_user_key(TranslationProviderKind::DeepSeek),
+            Some("deepseek")
+        );
+        assert_eq!(
+            provider_user_key(TranslationProviderKind::CustomOpenAi),
+            Some("custom_openai")
+        );
+        assert_eq!(
+            provider_user_key(TranslationProviderKind::OpenAi),
+            Some("easysrt_api_key_openai")
+        );
+        assert_eq!(
+            provider_user_key(TranslationProviderKind::Anthropic),
+            Some("easysrt_api_key_anthropic")
+        );
+        assert_eq!(
+            provider_user_key(TranslationProviderKind::Gemini),
+            Some("easysrt_api_key_gemini")
+        );
+        assert_eq!(
+            provider_user_key(TranslationProviderKind::OpenRouter),
+            Some("easysrt_api_key_openrouter")
+        );
+        assert_eq!(
+            provider_user_key(TranslationProviderKind::Groq),
+            Some("easysrt_api_key_groq")
+        );
+        assert_eq!(
+            provider_user_key(TranslationProviderKind::Mistral),
+            Some("easysrt_api_key_mistral")
+        );
+        assert_eq!(
+            provider_user_key(TranslationProviderKind::Xai),
+            Some("easysrt_api_key_xai")
+        );
+        assert_eq!(
+            provider_user_key(TranslationProviderKind::Together),
+            Some("easysrt_api_key_together")
+        );
+        assert_eq!(
+            provider_user_key(TranslationProviderKind::Fireworks),
+            Some("easysrt_api_key_fireworks")
+        );
+
+        // Verify all 11 cloud provider keys are unique
+        let unique_keys: std::collections::BTreeSet<&str> = TranslationProviderKind::CLOUD_PROVIDERS
+            .iter()
+            .filter_map(|p| provider_user_key(*p))
+            .collect();
+        assert_eq!(unique_keys.len(), 11);
+
+        let base = make_temp_dir("multi_provider_keys");
+        let paths = resolve_storage_paths_from_root(&base, StorageMode::Installed, None).unwrap();
+
+        // Store unique keys across all 11 cloud providers in RAM session
+        for (idx, provider) in TranslationProviderKind::CLOUD_PROVIDERS.iter().enumerate() {
+            let secret = format!("test-secret-{idx:02}-value");
+            let status = set_api_key_for_paths_with_opt_in(&paths, *provider, &secret, false, false)
+                .unwrap();
+            assert_eq!(status.provider_keys.get(provider), Some(&true));
+            assert_eq!(status.storage_backend, "memory-session");
+        }
+
+        // Verify isolation and legacy boolean sync
+        let full_status = get_api_key_status_for_paths_with_opt_in(&paths, false, false).unwrap();
+        assert!(full_status.has_deep_seek_key);
+        assert!(full_status.has_custom_api_key);
+        assert_eq!(full_status.provider_keys.len(), 11);
+        for (idx, provider) in TranslationProviderKind::CLOUD_PROVIDERS.iter().enumerate() {
+            assert_eq!(full_status.provider_keys.get(provider), Some(&true));
+            assert_eq!(
+                get_api_key_for_paths_with_opt_in(&paths, *provider, false, false)
+                    .unwrap()
+                    .as_deref(),
+                Some(format!("test-secret-{idx:02}-value").as_str())
+            );
+        }
+
+        // Clearing Anthropic leaves all other 10 cloud providers untouched
+        let after_clear = clear_api_key_for_paths_with_opt_in(
+            &paths,
+            TranslationProviderKind::Anthropic,
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            after_clear.provider_keys.get(&TranslationProviderKind::Anthropic),
+            Some(&false)
+        );
+        assert_eq!(
+            after_clear.provider_keys.get(&TranslationProviderKind::OpenAi),
+            Some(&true)
+        );
+        assert!(after_clear.has_deep_seek_key);
+        assert!(after_clear.has_custom_api_key);
+
+        // Migrate remaining 10 RAM keys into local encrypted vault and verify migration
+        let mut cfg = default_app_config();
+        cfg.allow_local_encrypted_vault = true;
+        save_config_for_paths(&paths, &cfg).unwrap();
+        let disk_status = get_api_key_status_for_paths_with_opt_in(&paths, false, true).unwrap();
+        assert_eq!(disk_status.storage_backend, "local-vault");
+        assert_eq!(
+            disk_status.provider_keys.get(&TranslationProviderKind::Anthropic),
+            Some(&false)
+        );
+        assert_eq!(
+            disk_status.provider_keys.get(&TranslationProviderKind::Fireworks),
+            Some(&true)
+        );
+
+        // Disable vault -> deletes disk files and preserves RAM session for all remaining providers
+        cfg.allow_local_encrypted_vault = false;
+        save_config_for_paths(&paths, &cfg).unwrap();
+        assert!(!credentials_file_path(&paths).exists());
+        assert_eq!(
+            get_api_key_for_paths_with_opt_in(
+                &paths,
+                TranslationProviderKind::Fireworks,
+                false,
+                false,
+            )
+            .unwrap()
+            .as_deref(),
+            Some("test-secret-09-value")
+        );
+
+        for provider in TranslationProviderKind::CLOUD_PROVIDERS {
+            let _ = clear_api_key_for_paths_with_opt_in(&paths, provider, false, false);
+        }
         let _ = fs::remove_dir_all(&base);
     }
 }

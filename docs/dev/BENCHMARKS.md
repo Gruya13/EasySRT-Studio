@@ -108,3 +108,52 @@ Reference human subtitles and multi-genre test recordings are stored strictly ou
 | **4. Enclitic Placement & Segmentation Integrity** | Wackernagel second-slot enclitic fidelity, micro-cue coalescence (`coalesce_same_speaker_micro_cues`), bound-prefix protection (`is_bound_prefix_token`), dangling function-word shifting, and zero ASR echo duplicates. |
 | **5. Serbian Orthography & Punctuation** | Clean Serbian punctuation with zero English initial-conjunction commas (`I,`, `Tako da,`), accurate cross-cue sentence capitalization (`fix_cross_cue_sentence_capitalization`), and consistent direct-speech quotes / optional dialogue dashes (`- `). |
 | **6. Subtitle Readability & CPS Compliance** | Balanced `1–4` line wrapping (`<= 42` chars Standard / `<= 20` chars Reels), `>= 80 ms` inter-cue breathing gaps, and comfortable reading speed within target CPS budgets. |
+
+---
+
+## 6. `v0.6.0` Production Telemetry Findings & 14-Metric Regression Harness
+
+### 6.1 Empirical Production Telemetry Baseline (`easysrt-telemetry-db`: `v0.5.0` / `v0.5.1`)
+Before `v0.6.0` implementation, analysis of **`44` completed jobs**, **`25` exports**, and **`9` DAU days** surfaced concrete reliability, UX, and measurement gaps (zero fabricated estimates — exact observed counts from production telemetry and user reports):
+
+| Finding | Observed Evidence | `v0.6.0` Engineering Response |
+| :--- | :--- | :--- |
+| **2-Hour Local LLM Truncation** | `job id: 69` (Windows `vram8Gb`, `llm-gemma3-4b-q8`, `2:04:15`, `2,003` cues) aborted at cue `#494–497` with truncated JSON under hardcoded `-c 2048 -fitc 2048` and `batch_size = 25`. | GPU-tier context scaling (`4096` / `-fitc 4096` on `8 GB+`, `3072` / `-fitc 2048` floor on `4 GB`/CPU), `localLlama` `batch_size.clamp(1, 12)`, `salvage_truncated_json_map()`, and single-cue plain-text / `"translation_fallback"` recovery. |
+| **Same-Language `SR → SR` Trap** | `job id: 69` left `Auto-detect (EN / SR)` + default `Target: sr`, silently running `PolishSerbian` (`SR → SR`) instead of `SR → EN`. | Inline **`SR → SR • Polishing`** badge in Media Bin & `SettingsPanel → Processing` + 1-click **`Translate to EN`** action. |
+| **High CPS Leakage** | **`27.3%`** (`1,836 / 6,731`) of exported `en → sr` cues and **`45.7%`** of `sr → sr` cues carried `high_cps` warnings, while `condense_used == 0` across all `25` exports. On `sr → sr`, mean CPS was **`24.49`** and **`40%` (`14/35`)** of cues required manual edits (primarily corrupted Whisper inflections/case endings). | Selective `auto_condense_high_cps` option, non-blocking amber `high_cps` banner with 1-click `Fit CPS` in `ExportModal`, and strengthened `PolishSerbian` grammatical agreement rules. |
+| **Telemetry Blind Spots** | All **`33` Linux CUDA runs** (`asr_rtf = 0.05`) logged `whisper_backend = "cpu"` because `detect_whisper_backend()` omitted `libggml-cuda.so*`. `oom_cpu_fallback` (`false`) and `batch_subdivision_retries` (`0`) were hardcoded literals; 2-stage frontend runs emitted before LLM (`llm_elapsed_ms = 0`, `llm_rtf = 0`); `resolve_whisper_model_label()` logged `"unknown"` when `active_whisper_model_id` was `None`. | Check `libggml-cuda.so` / `libggml-cuda.so.*` & `libggml-vulkan.so*`, plumb real `used_cpu_fallback` & `subdivision_retries`, cache `WhisperStageStats` for merged 2-stage emission, and derive model label from resolved file stem. |
+
+### 6.2 `v0.5.1` 10-File Linguistic Benchmark Baseline (`170` min)
+On the local gitignored 10-file corpus (`3,149` AI cues vs. `1,529` human reference cues):
+- **Passed with near-zero regressions:** `0` Ekavian/Ijekavian leaks, `0` `Tako da da`, `0` personal *trebati*, `0` wrong *Trenere* vocatives, `1` stutter across `3,149` cues, and `0.5%` lines `> 42` chars.
+- **Targeted gaps driving `v0.6.0`:** Empty glossaries (`glossary = 0`) and non-native English accent Whisper homophones, intro-biased `AddressForm::Auto` on long podcasts, **`487` cues `> 20 CPS`** (vs. `190` human), and slow manual review of `1,000+`-cue files where only ~`1–3%` of cues contain low-probability Whisper tokens.
+
+*(Post-`v0.6.0` re-run delta numbers against the local gitignored corpus are not recorded here until measured empirically via `scripts/linguistic-eval.mjs`.)*
+
+### 6.3 Local 14-Metric Linguistic Evaluation Harness (`scripts/linguistic-eval.mjs`)
+To prevent regressions across prompt, glossary, segmenter, and model updates without storing copyrighted media or verbatim transcripts in Git, `v0.6.0` ships a zero-dependency Node CLI (`scripts/linguistic-eval.mjs`, covered by `scripts/__tests__/linguistic-eval.test.mjs`):
+
+```bash
+node scripts/linguistic-eval.mjs \
+  --input <output-dir-or-file> \
+  --baseline <optional-baseline-dir> \
+  --reference <optional-human-ref-dir> \
+  --format markdown   # or: json
+```
+
+Supported inputs: `.sr.srt`, `.easysrt.json`, and `.srt` files (all test corpora stay strictly inside gitignored `test/`). The harness transliterates Serbian Cyrillic → Latin uniformly and reports **14 deterministic metrics**:
+
+1. `cueCount` (total cues)
+2. `totalWordCount` (total words)
+3. `medianDurationMs` (median cue duration)
+4. `shortCuesUnder1s` / `shortCuesUnder1sPct` (cues `< 1.0 s`)
+5. `oneWordCues` / `oneWordCuesPct` (1-word cues)
+6. `maxLineLength` (maximum line character count)
+7. `linesOver42` / `linesOver42Pct` (lines `> 42` chars)
+8. `cpsOver20` / `cpsOver20Pct` (cues `> 20 CPS`)
+9. `gapsUnder80ms` (inter-cue gaps `< 80 ms`)
+10. `addressFormDistribution` (`vi`, `ti`, `dominant`, `viRatio`)
+11. `midSentenceLowercaseDialogueDashes` (lines starting with a dash + lowercase letter)
+12. `fillerDensity` (`count`, `per100Words` across Serbian & English spoken fillers)
+13. `linguisticDefects` (`stutters`, `takoDaDa`, `personalTrebati`, `hangingTails`, `total`)
+14. `ekavianPurity` (`nonEkavianCount`, `isPure` against unambiguous Ijekavian/Croatian terms)

@@ -17,7 +17,11 @@ import {
 import { getDictionary, normalizeUiLanguage } from "../i18n";
 import { formatBytes } from "../lib/subtitleUtils";
 import { getTelemetrySamplePayloads } from "../lib/tauri";
-import { useAppStore } from "../stores/appStore";
+import {
+  CLOUD_PROVIDER_KINDS,
+  hasConfiguredProviderKey,
+  useAppStore,
+} from "../stores/appStore";
 import {
   CURRENT_PRIVACY_CONSENT_VERSION,
   type CatalogItem,
@@ -33,6 +37,8 @@ export function SetupWizard() {
   const catalog = useAppStore((s) => s.catalog);
   const config = useAppStore((s) => s.config);
   const apiKeyStatus = useAppStore((s) => s.apiKeyStatus);
+  const hasConfiguredCloudKey = useAppStore((s) => s.hasConfiguredCloudKey);
+  const providerDescriptors = useAppStore((s) => s.providerDescriptors);
   const downloadProgress = useAppStore((s) => s.downloadProgress);
   const installingBundle = useAppStore((s) => s.installingBundle);
   const installingItemIds = useAppStore((s) => s.installingItemIds);
@@ -43,13 +49,12 @@ export function SetupWizard() {
   const updateConfig = useAppStore((s) => s.updateConfig);
 
   const [showAdvanced, setShowAdvanced] = useState(false);
-  const [cloudProviderDraft, setCloudProviderDraft] = useState<
-    "deepSeek" | "customOpenAi"
-  >(
-    config.translation.provider === "customOpenAi"
-      ? "customOpenAi"
-      : "deepSeek",
-  );
+  const [cloudProviderDraft, setCloudProviderDraft] =
+    useState<TranslationProviderKind>(
+      config.translation.provider !== "localLlama"
+        ? config.translation.provider
+        : "deepSeek",
+    );
   const [apiKeyDraft, setApiKeyDraft] = useState("");
   const [customBaseUrlDraft, setCustomBaseUrlDraft] = useState(
     config.translation.customBaseUrl,
@@ -135,12 +140,54 @@ export function SetupWizard() {
   ).length;
   const isAdvancedExpanded = showAdvanced || !coreReady;
 
-  const hasSavedSelectedKey =
-    cloudProviderDraft === "customOpenAi"
-      ? apiKeyStatus.hasCustomApiKey
-      : apiKeyStatus.hasDeepSeekKey;
+  const hasSavedSelectedKey = hasConfiguredProviderKey(
+    apiKeyStatus,
+    cloudProviderDraft,
+  );
   const isSelectedCloudActive =
     config.translation.provider === cloudProviderDraft;
+  const selectedDescriptor = providerDescriptors.find(
+    (d) => d.id === cloudProviderDraft,
+  );
+  const FALLBACK_PROVIDER_NAMES: Partial<
+    Record<TranslationProviderKind, string>
+  > = {
+    deepSeek: "DeepSeek",
+    openAi: "OpenAI",
+    anthropic: "Anthropic",
+    gemini: "Gemini",
+    openRouter: "OpenRouter",
+    groq: "Groq",
+    mistral: "Mistral",
+    xai: "xAI",
+    together: "Together",
+    fireworks: "Fireworks",
+    customOpenAi: "Custom OpenAI",
+  };
+  const getProviderLabel = (id: TranslationProviderKind) =>
+    providerDescriptors.find((d) => d.id === id)?.displayName ??
+    FALLBACK_PROVIDER_NAMES[id] ??
+    id;
+  const keyPrefixHint = (() => {
+    const trimmed = apiKeyDraft.trim();
+    if (!trimmed) return null;
+    const rules: Partial<Record<TranslationProviderKind, string>> = {
+      deepSeek: "sk-",
+      anthropic: "sk-ant-",
+      groq: "gsk_",
+      xai: "xai-",
+      fireworks: "fw_",
+      together: "tgp_v1_",
+      gemini: "AIza",
+    };
+    const expected = rules[cloudProviderDraft];
+    if (expected && !trimmed.startsWith(expected)) {
+      return lang === "en"
+        ? `${getProviderLabel(cloudProviderDraft)} API keys normally start with ${expected} — verify you copied the secret key.`
+        : `${getProviderLabel(cloudProviderDraft)} API ključevi obično počinju sa ${expected} — proverite da ste kopirali pravi API ključ.`;
+    }
+    return null;
+  })();
 
   const handleClose = () => {
     void updateConfig({ hasCompletedSetup: true });
@@ -423,8 +470,7 @@ export function SetupWizard() {
                 <div className="rounded-xl border border-emerald-500/25 bg-emerald-950/30 px-4 py-3 text-center text-xs font-medium text-emerald-200">
                   {setupStatus?.hasLlmModel ||
                   (config.translation.provider !== "localLlama" &&
-                    (apiKeyStatus.hasDeepSeekKey ||
-                      apiKeyStatus.hasCustomApiKey))
+                    hasConfiguredCloudKey)
                     ? t.setup.allRequiredReady
                     : t.setup.missingRequiredWarn}
                 </div>
@@ -486,19 +532,28 @@ export function SetupWizard() {
               )}
             </div>
 
-            <div className="flex flex-wrap items-center gap-2">
-              {(["deepSeek", "customOpenAi"] as const).map((prov) => (
-                <button
-                  key={prov}
-                  type="button"
-                  onClick={() => setCloudProviderDraft(prov)}
-                  className={`studio-modal-seg-btn px-3 py-1.5 ${
-                    cloudProviderDraft === prov ? "active-cyan" : ""
-                  }`}
-                >
-                  {prov === "deepSeek" ? "DeepSeek API" : "Custom OpenAI API"}
-                </button>
-              ))}
+            <div className="flex flex-wrap items-center gap-1.5">
+              {CLOUD_PROVIDER_KINDS.map((prov) => {
+                const hasKey = hasConfiguredProviderKey(apiKeyStatus, prov);
+                return (
+                  <button
+                    key={prov}
+                    type="button"
+                    onClick={() => setCloudProviderDraft(prov)}
+                    className={`studio-modal-seg-btn inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] ${
+                      cloudProviderDraft === prov ? "active-cyan" : ""
+                    }`}
+                  >
+                    <span
+                      aria-hidden="true"
+                      className={`h-1.5 w-1.5 rounded-full ${
+                        hasKey ? "bg-emerald-400" : "bg-white/20"
+                      }`}
+                    />
+                    <span>{getProviderLabel(prov)}</span>
+                  </button>
+                );
+              })}
               <span
                 className={`ml-auto rounded-full border px-2.5 py-0.5 text-[11px] font-medium ${
                   hasSavedSelectedKey
@@ -511,6 +566,24 @@ export function SetupWizard() {
                   : t.settings.apiKeyMissing}
               </span>
             </div>
+
+            {selectedDescriptor?.defaultModel &&
+              cloudProviderDraft !== "customOpenAi" && (
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400">
+                  <span>
+                    {t.settings.modelLabel}:{" "}
+                    <code className="font-mono text-slate-200">
+                      {config.translation.providerModels?.[cloudProviderDraft] ??
+                        selectedDescriptor.defaultModel}
+                    </code>
+                  </span>
+                  {selectedDescriptor.apiKeyUrl && (
+                    <span className="font-mono text-[10px] text-slate-500">
+                      {t.settings.apiKeyUrlHint} {selectedDescriptor.apiKeyUrl}
+                    </span>
+                  )}
+                </div>
+              )}
 
             {cloudProviderDraft === "customOpenAi" && (
               <div className="grid gap-3 md:grid-cols-2">
@@ -550,22 +623,22 @@ export function SetupWizard() {
               </div>
               <button
                 type="button"
-                disabled={!apiKeyDraft.trim() && !hasSavedSelectedKey}
+                disabled={
+                  !apiKeyDraft.trim() &&
+                  !hasSavedSelectedKey &&
+                  (selectedDescriptor?.requiresApiKey ?? true)
+                }
                 onClick={() => void handleSaveCloudProvider()}
                 className="studio-modal-btn-info px-4 py-2"
               >
                 {t.setup.cloudActivateBtn}
               </button>
             </div>
-            {cloudProviderDraft === "deepSeek" &&
-              apiKeyDraft.trim().length > 0 &&
-              !apiKeyDraft.trim().startsWith("sk-") && (
-                <p className="text-[11px] text-amber-400" role="note">
-                  {lang === "en"
-                    ? "DeepSeek API keys normally start with sk- — verify you copied the secret key."
-                    : "DeepSeek API ključevi obično počinju sa sk- — proverite da ste kopirali pravi API ključ."}
-                </p>
-              )}
+            {keyPrefixHint && (
+              <p className="text-[11px] text-amber-400" role="note">
+                {keyPrefixHint}
+              </p>
+            )}
           </section>
 
           {/* Collapsible Advanced Section: Platform Core Binaries & Whisper ASR Models */}

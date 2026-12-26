@@ -1465,6 +1465,298 @@ export function parseBulkGlossary(raw: string): Record<string, string> {
   return result;
 }
 
+export interface GlossaryLearningSuggestion {
+  sourceTerm: string;
+  targetTerm: string;
+}
+
+const LEARNING_IGNORED_WORDS = new Set([
+  // Serbian fillers & stopwords (Latin + Cyrillic)
+  "znači",
+  "znaci",
+  "ovaj",
+  "ova",
+  "ovo",
+  "onaj",
+  "ona",
+  "ono",
+  "taj",
+  "ta",
+  "to",
+  "dakle",
+  "pa",
+  "da",
+  "ne",
+  "i",
+  "a",
+  "u",
+  "na",
+  "sa",
+  "s",
+  "od",
+  "do",
+  "iz",
+  "o",
+  "po",
+  "za",
+  "ka",
+  "k",
+  "je",
+  "su",
+  "sam",
+  "si",
+  "smo",
+  "ste",
+  "se",
+  "li",
+  "bi",
+  "bih",
+  "ali",
+  "ili",
+  "jer",
+  "što",
+  "sto",
+  "ako",
+  "kad",
+  "kada",
+  "kako",
+  "prosto",
+  "nekako",
+  "zapravo",
+  "mislim",
+  "znate",
+  "znaš",
+  "znas",
+  "значи",
+  "овај",
+  "ова",
+  "ово",
+  "онај",
+  "она",
+  "оно",
+  "тај",
+  "та",
+  "то",
+  "дакле",
+  "па",
+  "да",
+  "не",
+  "и",
+  "а",
+  "у",
+  "на",
+  "са",
+  "од",
+  "до",
+  "из",
+  "о",
+  "по",
+  "за",
+  "је",
+  "су",
+  "сам",
+  "си",
+  "смо",
+  "сте",
+  "се",
+  "ли",
+  "би",
+  "бих",
+  "али",
+  "или",
+  "јер",
+  "што",
+  "ако",
+  "кад",
+  "када",
+  "како",
+  "просто",
+  "некако",
+  "заправо",
+  "мислим",
+  "знате",
+  // English fillers & stopwords
+  "um",
+  "uh",
+  "er",
+  "ah",
+  "eh",
+  "oh",
+  "like",
+  "well",
+  "so",
+  "basically",
+  "actually",
+  "literally",
+  "the",
+  "a",
+  "an",
+  "and",
+  "or",
+  "but",
+  "in",
+  "on",
+  "at",
+  "to",
+  "of",
+  "for",
+  "with",
+  "is",
+  "are",
+  "was",
+  "were",
+  "be",
+  "been",
+  "it",
+  "this",
+  "that",
+]);
+
+function stripOuterTokenPunct(token: string): string {
+  return token.replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, "");
+}
+
+function normalizeLearningTerm(term: string): string {
+  return stripOuterTokenPunct(term)
+    .replace(/\s+/g, " ")
+    .trim()
+    .toLowerCase();
+}
+
+function isSimpleLowercaseVowelInflection(a: string, b: string): boolean {
+  if (a.length < 5 || b.length < 5 || a.length !== b.length) {
+    return false;
+  }
+  const firstA = [...a][0];
+  const firstB = [...b][0];
+  if (isUppercaseChar(firstA) || isUppercaseChar(firstB)) {
+    return false;
+  }
+  const charsA = [...a];
+  const charsB = [...b];
+  if (charsA.length !== charsB.length || charsA.length < 5) {
+    return false;
+  }
+  const stemA = charsA.slice(0, -1).join("");
+  const stemB = charsB.slice(0, -1).join("");
+  if (stemA !== stemB) {
+    return false;
+  }
+  const lastA = charsA[charsA.length - 1].toLowerCase();
+  const lastB = charsB[charsB.length - 1].toLowerCase();
+  return /[aeiou]/i.test(lastA) && /[aeiou]/i.test(lastB);
+}
+
+/**
+ * Detects a meaningful single- or multi-word manual edit suitable for suggesting a
+ * 1-click glossary addition (e.g. `"FS" -> "Efes"`), while ignoring trivial casing,
+ * punctuation, whitespace/line-wrap, filler/stopword, pure-insertion/deletion, overly
+ * long rewrite diffs, and keys already present in `existingGlossary`.
+ */
+export function extractGlossaryLearningSuggestion(
+  before: string,
+  after: string,
+  existingGlossary: Record<string, string>,
+): GlossaryLearningSuggestion | null {
+  const beforeTokens = before
+    .trim()
+    .split(/\s+/)
+    .map(stripOuterTokenPunct)
+    .filter(Boolean);
+  const afterTokens = after
+    .trim()
+    .split(/\s+/)
+    .map(stripOuterTokenPunct)
+    .filter(Boolean);
+
+  if (beforeTokens.length === 0 || afterTokens.length === 0) {
+    return null;
+  }
+
+  let prefix = 0;
+  const maxPrefix = Math.min(beforeTokens.length, afterTokens.length);
+  while (
+    prefix < maxPrefix &&
+    beforeTokens[prefix].toLowerCase() === afterTokens[prefix].toLowerCase()
+  ) {
+    prefix += 1;
+  }
+
+  let suffix = 0;
+  const maxSuffix = Math.min(
+    beforeTokens.length - prefix,
+    afterTokens.length - prefix,
+  );
+  while (
+    suffix < maxSuffix &&
+    beforeTokens[beforeTokens.length - 1 - suffix].toLowerCase() ===
+      afterTokens[afterTokens.length - 1 - suffix].toLowerCase()
+  ) {
+    suffix += 1;
+  }
+
+  const beforeSpan = beforeTokens.slice(prefix, beforeTokens.length - suffix);
+  const afterSpan = afterTokens.slice(prefix, afterTokens.length - suffix);
+
+  // Require both sides non-empty and compact (1..=4 tokens) to avoid full rewrites or filler cuts.
+  if (
+    beforeSpan.length === 0 ||
+    afterSpan.length === 0 ||
+    beforeSpan.length > 4 ||
+    afterSpan.length > 4
+  ) {
+    return null;
+  }
+
+  const sourceTerm = beforeSpan.join(" ").trim();
+  const targetTerm = afterSpan.join(" ").trim();
+
+  if (
+    sourceTerm.length < 2 ||
+    targetTerm.length < 2 ||
+    sourceTerm.length > 50 ||
+    targetTerm.length > 50
+  ) {
+    return null;
+  }
+
+  if (!/\p{L}/u.test(sourceTerm) || !/\p{L}/u.test(targetTerm)) {
+    return null;
+  }
+
+  const sourceNorm = normalizeLearningTerm(sourceTerm);
+  const targetNorm = normalizeLearningTerm(targetTerm);
+  if (!sourceNorm || !targetNorm || sourceNorm === targetNorm) {
+    return null;
+  }
+
+  const allBeforeIgnored = beforeSpan.every((tok) =>
+    LEARNING_IGNORED_WORDS.has(tok.toLowerCase()),
+  );
+  const allAfterIgnored = afterSpan.every((tok) =>
+    LEARNING_IGNORED_WORDS.has(tok.toLowerCase()),
+  );
+  if (allBeforeIgnored && allAfterIgnored) {
+    return null;
+  }
+
+  if (
+    beforeSpan.length === 1 &&
+    afterSpan.length === 1 &&
+    isSimpleLowercaseVowelInflection(beforeSpan[0], afterSpan[0])
+  ) {
+    return null;
+  }
+
+  for (const existingKey of Object.keys(existingGlossary)) {
+    if (normalizeLearningTerm(existingKey) === sourceNorm) {
+      return null;
+    }
+  }
+
+  return { sourceTerm, targetTerm };
+}
+
 // ---------------------------------------------------------------------------
 // .SRT / .VTT Subtitle File Parser & Exporters
 // ---------------------------------------------------------------------------

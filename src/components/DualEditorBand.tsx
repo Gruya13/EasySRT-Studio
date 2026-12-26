@@ -1,8 +1,15 @@
+import { AlertTriangle, Check, ChevronLeft, ChevronRight, X } from "lucide-react";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { getDictionary, normalizeUiLanguage } from "../i18n";
 import {
+  formatShortcutForDisplay,
+  resolveEffectiveShortcuts,
+} from "../lib/shortcuts";
+import {
+  extractGlossaryLearningSuggestion,
   formatTimestampSrt,
   normalizeTranslationStyle,
+  type GlossaryLearningSuggestion,
 } from "../lib/subtitleUtils";
 import {
   EDITOR_SOURCE_FONT_DEFAULT,
@@ -12,10 +19,30 @@ import {
   EDITOR_TRANSLATED_FONT_MAX,
   EDITOR_TRANSLATED_FONT_MIN,
   clampEditorFontSize,
+  getFlaggedCueIds,
   getTranslationStyleCacheStatus,
+  normalizeAddressForm,
   useAppStore,
 } from "../stores/appStore";
-import type { TranslationStyle } from "../types/models";
+import type { AddressForm, TranslationStyle } from "../types/models";
+
+function readEditorText(
+  section: Record<string, unknown>,
+  key: string,
+  fallbackEn: string,
+  fallbackSr: string,
+  lang: "en" | "sr",
+): string {
+  const val = section[key];
+  if (typeof val === "string" && val.length > 0) {
+    return val;
+  }
+  return lang === "en" ? fallbackEn : fallbackSr;
+}
+
+function appendShortcutHint(base: string, formatted: string): string {
+  return formatted ? `${base} (${formatted})` : base;
+}
 
 interface DraftSessionSnapshot {
   cueKey: string;
@@ -33,8 +60,10 @@ export function DualEditorBand() {
   const activeCueId = useAppStore((s) => s.activeCueId);
   const jobOptions = useAppStore((s) => s.jobOptions);
   const isRunningBatch = useAppStore((s) => s.isRunningBatch);
+  const probeResults = useAppStore((s) => s.probeResults);
 
   const updateCue = useAppStore((s) => s.updateCue);
+  const setJobOptions = useAppStore((s) => s.setJobOptions);
   const switchTranslationStyle = useAppStore((s) => s.switchTranslationStyle);
   const setEditorFontSize = useAppStore((s) => s.setEditorFontSize);
   const translateActiveProject = useAppStore((s) => s.translateActiveProject);
@@ -42,9 +71,23 @@ export function DualEditorBand() {
   const condenseActiveProjectCps = useAppStore(
     (s) => s.condenseActiveProjectCps,
   );
+  const prevFlaggedCue = useAppStore((s) => s.prevFlaggedCue);
+  const nextFlaggedCue = useAppStore((s) => s.nextFlaggedCue);
+  const markCueReviewed = useAppStore((s) => s.markCueReviewed);
+  const addGlossaryTermToActiveProject = useAppStore(
+    (s) => s.addGlossaryTermToActiveProject,
+  );
 
   const lang = normalizeUiLanguage(config.uiLanguage);
   const t = getDictionary(lang);
+  const editorDict = t.editor as unknown as Record<string, unknown>;
+  const isMac =
+    typeof navigator !== "undefined" &&
+    /mac/i.test(navigator.platform || navigator.userAgent || "");
+  const effectiveShortcuts = useMemo(
+    () => resolveEffectiveShortcuts(config.shortcuts),
+    [config.shortcuts],
+  );
 
   const sourceFontSize = clampEditorFontSize(
     "source",
@@ -93,6 +136,9 @@ export function DualEditorBand() {
   const [prevDraft, setPrevDraft] = useState(activeCue?.translatedText ?? "");
   const [origSavedFlash, setOrigSavedFlash] = useState(false);
   const [prevSavedFlash, setPrevSavedFlash] = useState(false);
+  const [glossarySuggestion, setGlossarySuggestion] =
+    useState<GlossaryLearningSuggestion | null>(null);
+  const [isAddingGlossary, setIsAddingGlossary] = useState(false);
 
   const origCardRef = useRef<HTMLElement | null>(null);
   const prevCardRef = useRef<HTMLElement | null>(null);
@@ -313,11 +359,37 @@ export function DualEditorBand() {
     activeCue && prevDraft !== activeCue.translatedText,
   );
 
+  // Clear stale glossary suggestion when switching projects
+  useEffect(() => {
+    setGlossarySuggestion(null);
+  }, [activeProject?.jobId]);
+
+  const maybeSuggestGlossaryTerm = useCallback(
+    (beforeText: string, afterText: string) => {
+      const existingGlossary = {
+        ...jobOptions.glossary,
+        ...(activeProject?.options.glossary ?? {}),
+      };
+      const suggestion = extractGlossaryLearningSuggestion(
+        beforeText,
+        afterText,
+        existingGlossary,
+      );
+      if (suggestion) {
+        setGlossarySuggestion(suggestion);
+      }
+    },
+    [jobOptions.glossary, activeProject?.options.glossary],
+  );
+
   const saveOriginal = () => {
     if (!activeCue || !origDirty) return;
-    draftSessionRef.current.sourceText = origDraft;
-    draftSessionRef.current.origDraft = origDraft;
-    updateCue(activeCue.id, { sourceText: origDraft });
+    const beforeText = activeCue.sourceText;
+    const afterText = origDraft;
+    draftSessionRef.current.sourceText = afterText;
+    draftSessionRef.current.origDraft = afterText;
+    updateCue(activeCue.id, { sourceText: afterText });
+    maybeSuggestGlossaryTerm(beforeText, afterText);
     setOrigSavedFlash(true);
     if (origFlashTimerRef.current !== null) {
       window.clearTimeout(origFlashTimerRef.current);
@@ -336,9 +408,12 @@ export function DualEditorBand() {
 
   const savePrevod = () => {
     if (!activeCue || !prevDirty) return;
-    draftSessionRef.current.translatedText = prevDraft;
-    draftSessionRef.current.prevDraft = prevDraft;
-    updateCue(activeCue.id, { translatedText: prevDraft });
+    const beforeText = activeCue.translatedText;
+    const afterText = prevDraft;
+    draftSessionRef.current.translatedText = afterText;
+    draftSessionRef.current.prevDraft = afterText;
+    updateCue(activeCue.id, { translatedText: afterText });
+    maybeSuggestGlossaryTerm(beforeText, afterText);
     setPrevSavedFlash(true);
     if (prevFlashTimerRef.current !== null) {
       window.clearTimeout(prevFlashTimerRef.current);
@@ -418,16 +493,103 @@ export function DualEditorBand() {
     !styleCache[activeStyle] &&
     (styleCache.natural || styleCache.formal);
 
+  const flaggedCueIds = useMemo(
+    () => getFlaggedCueIds(activeProject),
+    [activeProject],
+  );
+  const activeCueLowConfidence = Boolean(
+    activeCue && activeCue.warnings.includes("low_asr_confidence"),
+  );
+  const activeCueSuspectWords = activeCue?.lowConfidenceWords ?? [];
+  const activeAddressForm: AddressForm = normalizeAddressForm(
+    jobOptions.addressForm,
+  );
+  const activeProbeAddress = activeProject
+    ? probeResults[activeProject.jobId]?.suggestedAddress
+    : null;
+  const autoAddressLabel =
+    activeProbeAddress === "politeVi"
+      ? `${readEditorText(editorDict, "addressAutoShort", "Auto", "Auto", lang)} (Vi)`
+      : activeProbeAddress === "informalTi"
+        ? `${readEditorText(editorDict, "addressAutoShort", "Auto", "Auto", lang)} (ti)`
+        : readEditorText(editorDict, "addressAutoShort", "Auto", "Auto", lang);
+
+  const reviewPillText = readEditorText(
+    editorDict,
+    "reviewPill",
+    "Review: {count}",
+    "Proveri: {count}",
+    lang,
+  ).replace("{count}", String(flaggedCueIds.length));
+
+  const prevFlaggedTooltip = appendShortcutHint(
+    readEditorText(
+      editorDict,
+      "reviewPrevTooltip",
+      "Previous flagged cue",
+      "Prethodni označeni titl",
+      lang,
+    ),
+    formatShortcutForDisplay(effectiveShortcuts.prevFlaggedCue, isMac),
+  );
+  const nextFlaggedTooltip = appendShortcutHint(
+    readEditorText(
+      editorDict,
+      "reviewNextTooltip",
+      "Next flagged cue",
+      "Sledeći označeni titl",
+      lang,
+    ),
+    formatShortcutForDisplay(effectiveShortcuts.nextFlaggedCue, isMac),
+  );
+  const markOkTooltip = appendShortcutHint(
+    readEditorText(
+      editorDict,
+      "markOkTooltip",
+      "Clear low-confidence ASR warning for this cue",
+      "Ukloni upozorenje niske ASR pouzdanosti za ovaj titl",
+      lang,
+    ),
+    formatShortcutForDisplay(effectiveShortcuts.markCueReviewed, isMac),
+  );
+  const translateTooltip = appendShortcutHint(
+    lang === "en" ? "Translate active project" : "Prevedi aktivni projekat",
+    formatShortcutForDisplay(effectiveShortcuts.translateProject, isMac),
+  );
+  const fitCpsTooltip = appendShortcutHint(
+    t.table.condenseCpsTitle,
+    formatShortcutForDisplay(effectiveShortcuts.fitCps, isMac),
+  );
+  const saveEditTooltip = appendShortcutHint(
+    t.editor.saveEdit,
+    formatShortcutForDisplay(effectiveShortcuts.saveProject, isMac),
+  );
+
+  const handleConfirmGlossarySuggestion = async () => {
+    if (!glossarySuggestion || isAddingGlossary) return;
+    setIsAddingGlossary(true);
+    try {
+      await addGlossaryTermToActiveProject(
+        glossarySuggestion.sourceTerm,
+        glossarySuggestion.targetTerm,
+      );
+      setGlossarySuggestion(null);
+    } finally {
+      setIsAddingGlossary(false);
+    }
+  };
+
   return (
     <section id="editor-band" aria-label={t.table.title}>
-      {/* Left Card: Original transcript (Indigo glow #818cf8) */}
+      {/* Left Card: Original transcript (Indigo accent #818cf8) */}
       <article
         ref={origCardRef}
         id="card-original"
         className="editor-card original"
+        style={{ minWidth: 0 }}
       >
-        <header className="editor-card-head">
-          <div className="ec-head-left">
+        <header className="editor-card-head" style={{ flexWrap: "wrap", rowGap: "4px" }}>
+          <div className="ec-head-left" style={{ minWidth: 0 }}>
             <span className="ec-icon" aria-hidden="true">
               <svg
                 width="13"
@@ -450,7 +612,74 @@ export function DualEditorBand() {
             </span>
           </div>
 
-          <div className="ec-head-right">
+          <div className="ec-head-right" style={{ flexWrap: "wrap" }}>
+            {flaggedCueIds.length > 0 && (
+              <div
+                className="ec-review-pill"
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: "2px",
+                  height: "22px",
+                  padding: "0 4px 0 6px",
+                  borderRadius: "5px",
+                  border: "1px solid rgba(245, 158, 11, 0.45)",
+                  background: "rgba(245, 158, 11, 0.12)",
+                  color: "#fbbf24",
+                  fontSize: "10.5px",
+                  fontWeight: 600,
+                  whiteSpace: "nowrap",
+                }}
+              >
+                <AlertTriangle size={11} style={{ marginRight: "2px" }} />
+                <span>{reviewPillText}</span>
+                <button
+                  id="btn-prev-flagged"
+                  type="button"
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => prevFlaggedCue()}
+                  title={prevFlaggedTooltip}
+                  aria-label={prevFlaggedTooltip}
+                  style={{
+                    display: "inline-flex",
+                    alignItems: "center",
+                    justifyContent: "center",
+                    width: "16px",
+                    height: "16px",
+                    border: "none",
+                    borderRadius: "3px",
+                    background: "transparent",
+                    color: "#fde68a",
+                    cursor: "pointer",
+                  }}
+                >
+                  <ChevronLeft size={12} />
+                </button>
+                <button
+                  id="btn-next-flagged"
+                  type="button"
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => nextFlaggedCue()}
+                  title={nextFlaggedTooltip}
+                  aria-label={nextFlaggedTooltip}
+                  style={{
+                    display: "inline-flex",
+                    alignItems: "center",
+                    justifyContent: "center",
+                    width: "16px",
+                    height: "16px",
+                    border: "none",
+                    borderRadius: "3px",
+                    background: "transparent",
+                    color: "#fde68a",
+                    cursor: "pointer",
+                  }}
+                >
+                  <ChevronRight size={12} />
+                </button>
+              </div>
+            )}
+
             <div
               className="ec-font-stepper"
               role="group"
@@ -508,6 +737,78 @@ export function DualEditorBand() {
             }
           }}
         >
+          {(activeCueLowConfidence || activeCueSuspectWords.length > 0) &&
+            activeCue && (
+              <div
+                className="ec-low-conf-banner"
+                onClick={(e) => e.stopPropagation()}
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  flexWrap: "wrap",
+                  gap: "6px",
+                  maxWidth: "100%",
+                  marginBottom: "6px",
+                  padding: "3px 8px",
+                  borderRadius: "5px",
+                  border: "1px solid rgba(245, 158, 11, 0.36)",
+                  background: "rgba(245, 158, 11, 0.1)",
+                  color: "#fde68a",
+                  fontSize: "10.5px",
+                }}
+              >
+                <AlertTriangle size={11} style={{ color: "#f59e0b", flexShrink: 0 }} />
+                {activeCueSuspectWords.length > 0 && (
+                  <span style={{ fontWeight: 500 }}>
+                    {readEditorText(
+                      editorDict,
+                      "suspectWordsLabel",
+                      "Low confidence:",
+                      "Niska pouzdanost:",
+                      lang,
+                    )}{" "}
+                    <span style={{ color: "#fbbf24", fontWeight: 600 }}>
+                      {activeCueSuspectWords.join(", ")}
+                    </span>
+                  </span>
+                )}
+                <button
+                  id="btn-mark-cue-ok"
+                  type="button"
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => markCueReviewed(activeCue.id)}
+                  title={markOkTooltip}
+                  style={{
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: "3px",
+                    height: "18px",
+                    padding: "0 6px",
+                    borderRadius: "4px",
+                    border: "1px solid rgba(16, 185, 129, 0.45)",
+                    background: "rgba(16, 185, 129, 0.16)",
+                    color: "#6ee7b7",
+                    fontSize: "10px",
+                    fontWeight: 600,
+                    cursor: "pointer",
+                    whiteSpace: "nowrap",
+                    marginLeft: "auto",
+                  }}
+                >
+                  <Check size={10} />
+                  <span>
+                    {readEditorText(
+                      editorDict,
+                      "markOk",
+                      "Mark OK",
+                      "Potvrdi OK",
+                      lang,
+                    )}
+                  </span>
+                </button>
+              </div>
+            )}
+
           <textarea
             ref={origTextareaRef}
             id="textarea-original"
@@ -574,6 +875,7 @@ export function DualEditorBand() {
               className="ec-btn-save orig"
               type="button"
               disabled={!origDirty}
+              title={saveEditTooltip}
               onMouseDown={(e) => e.preventDefault()}
               onClick={saveOriginal}
             >
@@ -583,14 +885,15 @@ export function DualEditorBand() {
         </footer>
       </article>
 
-      {/* Right Card: Prevod (Emerald glow #10b981) */}
+      {/* Right Card: Prevod (Emerald accent #10b981) */}
       <article
         ref={prevCardRef}
         id="card-prevod"
         className="editor-card prevod"
+        style={{ minWidth: 0 }}
       >
-        <header className="editor-card-head">
-          <div className="ec-head-left">
+        <header className="editor-card-head" style={{ flexWrap: "wrap", rowGap: "4px" }}>
+          <div className="ec-head-left" style={{ minWidth: 0 }}>
             <span className="ec-icon" aria-hidden="true">
               <svg
                 width="13"
@@ -615,7 +918,7 @@ export function DualEditorBand() {
             </span>
           </div>
 
-          <div className="ec-head-right">
+          <div className="ec-head-right" style={{ flexWrap: "wrap" }}>
             <div
               className="ec-style-seg"
               role="group"
@@ -647,6 +950,42 @@ export function DualEditorBand() {
                 {t.editor.styleFormalShort}
                 {styleCache.formal ? " ✓" : ""}
               </button>
+            </div>
+
+            <div
+              className="ec-style-seg ec-address-seg"
+              role="group"
+              aria-label={t.workspace.addressForm}
+            >
+              {(
+                [
+                  ["auto", autoAddressLabel, t.workspace.addressFormAutoHint],
+                  [
+                    "politeVi",
+                    readEditorText(editorDict, "addressViShort", "Vi", "Vi", lang),
+                    t.workspace.addressFormViHint,
+                  ],
+                  [
+                    "informalTi",
+                    readEditorText(editorDict, "addressTiShort", "ti", "ti", lang),
+                    t.workspace.addressFormTiHint,
+                  ],
+                ] as const
+              ).map(([value, label, tooltip]) => (
+                <button
+                  key={value}
+                  id={`btn-address-${value}`}
+                  type="button"
+                  className={`ec-style-btn${activeAddressForm === value ? " active" : ""}`}
+                  disabled={isRunningBatch}
+                  aria-pressed={activeAddressForm === value}
+                  title={tooltip}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => setJobOptions({ addressForm: value })}
+                >
+                  {label}
+                </button>
+              ))}
             </div>
 
             <div
@@ -766,9 +1105,102 @@ export function DualEditorBand() {
               }
             }}
           />
+          {glossarySuggestion && (
+            <div
+              className="ec-glossary-suggest-pill"
+              onClick={(e) => e.stopPropagation()}
+              style={{
+                display: "inline-flex",
+                alignItems: "center",
+                flexWrap: "wrap",
+                gap: "6px",
+                marginTop: "6px",
+                padding: "3px 8px",
+                borderRadius: "6px",
+                border: "1px solid rgba(56, 189, 248, 0.38)",
+                background: "rgba(12, 24, 38, 0.92)",
+                color: "#e2e8f0",
+                fontSize: "10.5px",
+              }}
+            >
+              <span style={{ color: "#7dd3fc", fontWeight: 600 }}>
+                {readEditorText(
+                  editorDict,
+                  "glossarySuggestPrefix",
+                  "+ Glossary:",
+                  "+ Pojmovnik:",
+                  lang,
+                )}
+              </span>
+              <span style={{ fontWeight: 500 }}>
+                &ldquo;{glossarySuggestion.sourceTerm}&rdquo; → &ldquo;
+                {glossarySuggestion.targetTerm}&rdquo;
+              </span>
+              <button
+                id="btn-glossary-suggest-add"
+                type="button"
+                disabled={isAddingGlossary}
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => void handleConfirmGlossarySuggestion()}
+                style={{
+                  height: "18px",
+                  padding: "0 7px",
+                  borderRadius: "4px",
+                  border: "1px solid rgba(16, 185, 129, 0.45)",
+                  background: "rgba(16, 185, 129, 0.16)",
+                  color: "#6ee7b7",
+                  fontSize: "10px",
+                  fontWeight: 600,
+                  cursor: isAddingGlossary ? "not-allowed" : "pointer",
+                }}
+              >
+                {readEditorText(
+                  editorDict,
+                  "glossarySuggestAdd",
+                  "Add",
+                  "Dodaj",
+                  lang,
+                )}
+              </button>
+              <button
+                id="btn-glossary-suggest-dismiss"
+                type="button"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => setGlossarySuggestion(null)}
+                title={readEditorText(
+                  editorDict,
+                  "glossarySuggestDismiss",
+                  "Dismiss suggestion",
+                  "Odbaci predlog",
+                  lang,
+                )}
+                aria-label={readEditorText(
+                  editorDict,
+                  "glossarySuggestDismiss",
+                  "Dismiss suggestion",
+                  "Odbaci predlog",
+                  lang,
+                )}
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  justifyContent: "center",
+                  width: "16px",
+                  height: "16px",
+                  borderRadius: "3px",
+                  border: "none",
+                  background: "transparent",
+                  color: "#94a3b8",
+                  cursor: "pointer",
+                }}
+              >
+                <X size={11} />
+              </button>
+            </div>
+          )}
         </div>
 
-        <footer className="editor-card-foot">
+        <footer className="editor-card-foot" style={{ flexWrap: "wrap", rowGap: "4px" }}>
           <span
             id="prev-metrics"
             className="ec-metrics"
@@ -777,18 +1209,14 @@ export function DualEditorBand() {
             {prevMetrics.label}
           </span>
 
-          <div className="ec-actions">
+          <div className="ec-actions" style={{ flexWrap: "wrap" }}>
             <div className="ec-ai-group">
               <button
                 type="button"
                 className="ec-ai-btn"
                 disabled={!hasCues || isRunningBatch}
                 onClick={translateActiveProject}
-                title={
-                  lang === "en"
-                    ? "Translate active project"
-                    : "Prevedi aktivni projekat"
-                }
+                title={translateTooltip}
               >
                 {lang === "en" ? "Translate" : "Prevedi"}
               </button>
@@ -810,7 +1238,7 @@ export function DualEditorBand() {
                 className="ec-ai-btn cps"
                 disabled={!hasCues || isRunningBatch}
                 onClick={condenseActiveProjectCps}
-                title={t.table.condenseCpsTitle}
+                title={fitCpsTooltip}
                 style={
                   hasAnyWarnings
                     ? {
@@ -841,6 +1269,7 @@ export function DualEditorBand() {
               className="ec-btn-save prev"
               type="button"
               disabled={!prevDirty}
+              title={saveEditTooltip}
               onMouseDown={(e) => e.preventDefault()}
               onClick={savePrevod}
             >

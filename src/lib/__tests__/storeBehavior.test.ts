@@ -6,11 +6,18 @@ import { readFileSync } from "node:fs";
 import { describe, it } from "node:test";
 import {
   CHECKPOINT_AUTOSAVE_DEBOUNCE_MS,
+  CLOUD_PROVIDER_KINDS,
   DEFAULT_SEGMENT_RULES,
   createAppStore,
   getTranslationStyleCacheStatus,
+  hasAnyConfiguredCloudKey,
+  hasConfiguredProviderKey,
+  isCloudTranslationProvider,
+  isSameLanguagePolish,
+  sanitizeGlossaryTermInput,
   type AppStoreDeps,
 } from "../../stores/appStore.ts";
+import { browserFallback } from "../browserFallback.ts";
 import {
   MIN_INTER_CUE_GAP_MS,
   convertSerbianScriptText,
@@ -18,9 +25,12 @@ import {
 } from "../subtitleUtils.ts";
 import type {
   AppConfig,
+  GlobalGlossarySyncStatus,
   MediaProbeResult,
+  ProviderDescriptorDto,
   SetupStatus,
   SubtitleProject,
+  UsageLedgerSummary,
 } from "../../types/models.ts";
 
 function delay(ms: number): Promise<void> {
@@ -1581,5 +1591,432 @@ describe("appStore v0.4.0 behaviors", () => {
     // Delete remaining non-active profile
     await store.getState().deleteGlossaryProfile(firstId);
     assert.deepEqual(store.getState().config.glossaryProfiles, []);
+  });
+});
+
+describe("appStore v0.6.0 features", () => {
+  it("evaluates isSameLanguagePolish accurately for BUG-2", () => {
+    assert.equal(isSameLanguagePolish("sr", "sr"), true);
+    assert.equal(isSameLanguagePolish("SR", "sr"), true);
+    assert.equal(isSameLanguagePolish("hr", "sr"), true);
+    assert.equal(isSameLanguagePolish("bs", "sr"), true);
+    assert.equal(isSameLanguagePolish("en", "en"), true);
+    assert.equal(isSameLanguagePolish("sr", "en"), false);
+    assert.equal(isSameLanguagePolish("en", "sr"), false);
+    assert.equal(isSameLanguagePolish("auto", "sr"), false);
+    assert.equal(isSameLanguagePolish("sr", "none"), false);
+    assert.equal(isSameLanguagePolish(null, "sr"), false);
+    assert.equal(isSameLanguagePolish("sr", null), false);
+  });
+
+  it("clearCompletedQueueItems removes only completed items without affecting active/queued/failed/cancelled", () => {
+    const store = createAppStore(makeNoopDeps());
+    const activeProject = makeSampleProject({ jobId: "job-done-1" });
+    store.setState({
+      activeJobId: "job-done-1",
+      activeProject,
+      batchQueue: [
+        {
+          jobId: "job-done-1",
+          audioPath: "/a.mp3",
+          audioFileName: "a.mp3",
+          phase: "completed",
+          percent: 100,
+          detail: "done",
+          project: activeProject,
+          errorMessage: null,
+        },
+        {
+          jobId: "job-queued",
+          audioPath: "/b.mp3",
+          audioFileName: "b.mp3",
+          phase: "queued",
+          percent: 0,
+          detail: "queued",
+          project: null,
+          errorMessage: null,
+        },
+        {
+          jobId: "job-running",
+          audioPath: "/c.mp3",
+          audioFileName: "c.mp3",
+          phase: "translating",
+          percent: 45,
+          detail: "running",
+          project: null,
+          errorMessage: null,
+        },
+        {
+          jobId: "job-failed",
+          audioPath: "/d.mp3",
+          audioFileName: "d.mp3",
+          phase: "failed",
+          percent: 20,
+          detail: "err",
+          project: null,
+          errorMessage: "boom",
+        },
+        {
+          jobId: "job-cancelled",
+          audioPath: "/e.mp3",
+          audioFileName: "e.mp3",
+          phase: "cancelled",
+          percent: 10,
+          detail: "cancelled",
+          project: null,
+          errorMessage: null,
+        },
+      ],
+    });
+
+    store.getState().clearCompletedQueueItems();
+    const remainingIds = store.getState().batchQueue.map((q) => q.jobId);
+    assert.deepEqual(remainingIds, [
+      "job-queued",
+      "job-running",
+      "job-failed",
+      "job-cancelled",
+    ]);
+    assert.equal(store.getState().activeProject?.jobId, "job-done-1");
+  });
+
+  it("navigates flagged ASR cues, clears flags on markCueReviewed & text edit, preserves flags on timing edit, and supports undo", async () => {
+    const saved: SubtitleProject[] = [];
+    const store = createAppStore(
+      makeNoopDeps({
+        autosaveDebounceMs: 25,
+        saveProjectCheckpoint: async (proj) => {
+          saved.push(proj);
+        },
+      }),
+    );
+
+    const project = makeSampleProject({
+      cues: [
+        {
+          id: 1,
+          startMs: 500,
+          endMs: 2500,
+          sourceText: "Clean cue",
+          translatedText: "Čist titl",
+          cps: 4,
+          warnings: [],
+          asrConfidence: 0.96,
+          lowConfidenceWords: [],
+        },
+        {
+          id: 2,
+          startMs: 3000,
+          endMs: 5500,
+          sourceText: "Low prob cue two",
+          translatedText: "Drugi sumnjiv titl",
+          cps: 7.2,
+          warnings: ["low_asr_confidence", "translation_fallback"],
+          asrConfidence: 0.51,
+          lowConfidenceWords: ["prob"],
+        },
+        {
+          id: 3,
+          startMs: 6000,
+          endMs: 8500,
+          sourceText: "Low prob cue three",
+          translatedText: "Treći sumnjiv titl",
+          cps: 7.2,
+          warnings: ["low_asr_confidence"],
+          asrConfidence: 0.6,
+          lowConfidenceWords: ["three"],
+        },
+      ],
+    });
+
+    store.setState({
+      activeJobId: project.jobId,
+      activeProject: project,
+      flaggedCueIds: [2, 3],
+      activeCueId: 1,
+    });
+
+    // Forward & backward wrap-around navigation
+    assert.equal(store.getState().nextFlaggedCue(), 2);
+    assert.equal(store.getState().activeCueId, 2);
+    assert.equal(store.getState().nextFlaggedCue(), 3);
+    assert.equal(store.getState().nextFlaggedCue(), 2);
+    assert.equal(store.getState().prevFlaggedCue(), 3);
+    assert.equal(store.getState().prevFlaggedCue(), 2);
+
+    // Timing-only edit MUST preserve low_asr_confidence + translation_fallback + lowConfidenceWords
+    store.getState().updateCue(2, { startMs: 3100 });
+    const afterTiming = store.getState().activeProject!.cues[1];
+    assert.ok(afterTiming.warnings.includes("low_asr_confidence"));
+    assert.ok(afterTiming.warnings.includes("translation_fallback"));
+    assert.deepEqual(afterTiming.lowConfidenceWords, ["prob"]);
+    assert.deepEqual(store.getState().flaggedCueIds, [2, 3]);
+
+    // markCueReviewed clears low_asr_confidence & lowConfidenceWords while keeping translation_fallback
+    store.getState().markCueReviewed(2);
+    const afterReview = store.getState().activeProject!.cues[1];
+    assert.equal(afterReview.warnings.includes("low_asr_confidence"), false);
+    assert.ok(afterReview.warnings.includes("translation_fallback"));
+    assert.deepEqual(afterReview.lowConfidenceWords, []);
+    assert.deepEqual(store.getState().flaggedCueIds, [3]);
+
+    // Undo restores low_asr_confidence + lowConfidenceWords
+    store.getState().undoCueEdit();
+    const afterUndo = store.getState().activeProject!.cues[1];
+    assert.ok(afterUndo.warnings.includes("low_asr_confidence"));
+    assert.deepEqual(afterUndo.lowConfidenceWords, ["prob"]);
+    assert.deepEqual(store.getState().flaggedCueIds, [2, 3]);
+
+    // Manual text edit clears low_asr_confidence & lowConfidenceWords and schedules checkpoint save
+    store.getState().updateCue(3, { translatedText: "Ispravljen treći titl" });
+    const afterTextEdit = store.getState().activeProject!.cues[2];
+    assert.equal(afterTextEdit.warnings.includes("low_asr_confidence"), false);
+    assert.deepEqual(afterTextEdit.lowConfidenceWords, []);
+    assert.deepEqual(store.getState().flaggedCueIds, [2]);
+
+    await delay(60);
+    assert.ok(saved.length >= 1, "Expected debounced checkpoint save after review/edit");
+  });
+
+  it("addGlossaryTermToActiveProject sanitizes input and updates jobOptions, activeProject, and active profile", async () => {
+    let persisted = makeBaseConfig({
+      glossaryProfiles: [
+        { id: "prof-1", name: "Sports", terms: { rebound: "skok" } },
+      ],
+      activeGlossaryProfileId: "prof-1",
+    });
+    const store = createAppStore(
+      makeNoopDeps({
+        getConfig: async () => persisted,
+        saveConfig: async (cfg) => {
+          persisted = cfg;
+          return cfg;
+        },
+        autosaveDebounceMs: 20,
+      }),
+    );
+    await store.getState().initApp();
+    const project = makeSampleProject({
+      options: {
+        ...makeSampleProject().options,
+        glossary: { rebound: "skok" },
+      },
+    });
+    store.setState({
+      activeJobId: project.jobId,
+      activeProject: project,
+    });
+
+    assert.equal(
+      sanitizeGlossaryTermInput("  FS =>\n\tinject\u0007  "),
+      "FS inject",
+    );
+    assert.equal(await store.getState().addGlossaryTermToActiveProject("  ", "Efes"), false);
+
+    const added = await store
+      .getState()
+      .addGlossaryTermToActiveProject("FS\n", "Efes => Pilsen");
+    assert.equal(added, true);
+    assert.equal(store.getState().jobOptions.glossary.FS, "Efes Pilsen");
+    assert.equal(
+      store.getState().activeProject?.options.glossary.FS,
+      "Efes Pilsen",
+    );
+    assert.equal(
+      persisted.glossaryProfiles?.[0].terms.FS,
+      "Efes Pilsen",
+    );
+  });
+
+  it("manages 12 providers, live model discovery, connection tests, online guard, usage ledger, and global glossaries", async () => {
+    const mockLedgerV1: UsageLedgerSummary = {
+      today: {
+        jobCount: 1,
+        audioDurationMs: 60_000,
+        inputTokens: 1000,
+        cachedInputTokens: 200,
+        outputTokens: 500,
+        estimatedCostUsd: 0.0042,
+        unpricedJobCount: 0,
+      },
+      month: {
+        jobCount: 1,
+        audioDurationMs: 60_000,
+        inputTokens: 1000,
+        cachedInputTokens: 200,
+        outputTokens: 500,
+        estimatedCostUsd: 0.0042,
+        unpricedJobCount: 0,
+      },
+      allTime: {
+        jobCount: 1,
+        audioDurationMs: 60_000,
+        inputTokens: 1000,
+        cachedInputTokens: 200,
+        outputTokens: 500,
+        estimatedCostUsd: 0.0042,
+        unpricedJobCount: 0,
+      },
+      avgCostPer10MinUsd: 0.042,
+      byProviderModel: [],
+      entryCount: 1,
+      archivedEntryCount: 0,
+    };
+    const mockEmptyLedger: UsageLedgerSummary = {
+      ...mockLedgerV1,
+      today: { ...mockLedgerV1.today, jobCount: 0, estimatedCostUsd: 0 },
+      month: { ...mockLedgerV1.month, jobCount: 0, estimatedCostUsd: 0 },
+      allTime: { ...mockLedgerV1.allTime, jobCount: 0, estimatedCostUsd: 0 },
+      avgCostPer10MinUsd: null,
+      entryCount: 0,
+    };
+
+    let ledgerCalls = 0;
+    let currentLedger = mockEmptyLedger;
+    const mockDescriptors: ProviderDescriptorDto[] =
+      await browserFallback.listProviderDescriptors();
+    assert.equal(mockDescriptors.length, 12);
+
+    const mockGlossary: GlobalGlossarySyncStatus = {
+      enabled: true,
+      cachedPackCount: 8,
+      lastSyncedAt: "2026-12-26T20:30:00Z",
+      packs: [],
+    };
+
+    const store = createAppStore(
+      makeNoopDeps({
+        listProviderDescriptors: async () => mockDescriptors,
+        fetchProviderModels: async (provider) => [
+          { id: `${provider}-live-1`, label: "Live Model 1", isCurated: false },
+        ],
+        testProviderConnection: async (provider, modelOverride) => {
+          if (provider === "groq") {
+            throw new Error("HTTP 401 unauthorized");
+          }
+          return {
+            ok: true,
+            latencyMs: 88,
+            modelCount: modelOverride ? 1 : 4,
+            error: null,
+          };
+        },
+        getUsageLedgerSummary: async () => {
+          ledgerCalls += 1;
+          return currentLedger;
+        },
+        resetUsageLedger: async () => {
+          currentLedger = mockEmptyLedger;
+        },
+        getGlobalGlossaryStatus: async () => mockGlossary,
+        syncGlobalGlossaries: async (force) => ({
+          ...mockGlossary,
+          lastSyncedAt: force ? "2026-12-26T21:00:00Z" : mockGlossary.lastSyncedAt,
+        }),
+        translateProject: async (project) => {
+          currentLedger = mockLedgerV1;
+          return { ...project, phase: "completed" };
+        },
+        polishProject: async (project) => {
+          currentLedger = mockLedgerV1;
+          return { ...project, phase: "completed" };
+        },
+        condenseProjectCps: async (project) => {
+          currentLedger = mockLedgerV1;
+          return { ...project, phase: "completed" };
+        },
+      }),
+    );
+
+    assert.equal(isCloudTranslationProvider("localLlama"), false);
+    for (const p of CLOUD_PROVIDER_KINDS) {
+      assert.equal(isCloudTranslationProvider(p), true);
+    }
+    assert.equal(
+      hasConfiguredProviderKey(
+        {
+          hasDeepSeekKey: false,
+          hasCustomApiKey: false,
+          providerKeys: { anthropic: true },
+          storageBackend: "keyring",
+        },
+        "anthropic",
+      ),
+      true,
+    );
+    assert.equal(
+      hasAnyConfiguredCloudKey({
+        hasDeepSeekKey: false,
+        hasCustomApiKey: false,
+        providerKeys: { anthropic: true },
+        storageBackend: "keyring",
+      }),
+      true,
+    );
+
+    await store.getState().initApp();
+    assert.equal(store.getState().providerDescriptors.length, 12);
+    assert.equal(store.getState().hasConfiguredCloudKey, false);
+    assert.equal(store.getState().globalGlossaryStatus?.cachedPackCount, 8);
+
+    // refreshProviderModels caches live models
+    const liveModels = await store.getState().refreshProviderModels("anthropic");
+    assert.equal(liveModels[0].id, "anthropic-live-1");
+    assert.equal(
+      store.getState().providerModelsCache.anthropic?.[0].id,
+      "anthropic-live-1",
+    );
+    assert.equal(store.getState().fetchingModelsProvider, null);
+
+    // runTestProviderConnection handles success and sanitized error
+    const okRes = await store
+      .getState()
+      .runTestProviderConnection("anthropic", "claude-sonnet-4-5");
+    assert.equal(okRes?.ok, true);
+    assert.equal(store.getState().lastConnectionTest.anthropic?.latencyMs, 88);
+
+    const errRes = await store.getState().runTestProviderConnection("groq");
+    assert.equal(errRes?.ok, false);
+    assert.match(errRes?.error ?? "", /401/);
+
+    // Switching local -> cloud auto-enables autoCondenseHighCps and triggers onlineConfirm on translate
+    await store.getState().setEffectiveProvider("anthropic");
+    assert.equal(store.getState().jobOptions.autoCondenseHighCps, true);
+    assert.equal(store.getState().jobOptions.correctSourceAsr, true);
+
+    const project = makeSampleProject();
+    store.setState({
+      activeJobId: project.jobId,
+      activeProject: project,
+    });
+    const beforeCalls = ledgerCalls;
+    await store.getState().translateActiveProject();
+    assert.equal(store.getState().onlineConfirm.open, true);
+    assert.equal(store.getState().onlineConfirm.provider, "anthropic");
+
+    // Confirm online & verify usage ledger refreshes
+    store.getState().confirmOnlineAction(true);
+    await delay(30);
+    assert.ok(ledgerCalls > beforeCalls);
+    assert.equal(store.getState().usageLedger?.today.jobCount, 1);
+
+    // Reset usage ledger
+    await store.getState().runResetUsageLedger();
+    assert.equal(store.getState().usageLedger?.today.jobCount, 0);
+
+    // Force sync global glossaries
+    const synced = await store.getState().runSyncGlobalGlossaries(true);
+    assert.equal(synced?.lastSyncedAt, "2026-12-26T21:00:00Z");
+
+    // Switching cloud -> local sets autoCondenseHighCps back to false
+    await store.getState().setEffectiveProvider("localLlama");
+    assert.equal(store.getState().jobOptions.autoCondenseHighCps, false);
+
+    // browserFallback multi-provider key status parity
+    const setAnthropic = await browserFallback.setApiKey("anthropic", "sk-ant-test-key");
+    assert.equal(setAnthropic.providerKeys?.anthropic, true);
+    assert.equal(setAnthropic.hasDeepSeekKey, false);
+    const clearedAnthropic = await browserFallback.clearApiKey("anthropic");
+    assert.equal(clearedAnthropic.providerKeys?.anthropic, false);
   });
 });

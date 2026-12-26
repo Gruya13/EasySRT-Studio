@@ -10,7 +10,9 @@
 //! normalizes Serbian script (Latin/Cyrillic), wraps balanced lines, updates CPS/warnings,
 //! and checkpoints after every batch.
 
-use crate::models::{AddressForm, SegmentRules, SubtitleCue, SubtitleProject, TranslationStyle};
+use crate::models::{
+    AddressForm, SegmentRules, SubtitleCue, SubtitleProject, TokenUsage, TranslationStyle,
+};
 use crate::pipeline::{segmenter, sr_script};
 use anyhow::{anyhow, Context, Result};
 use regex::Regex;
@@ -34,6 +36,12 @@ const MAX_AUTO_DOMAIN_GLOSSARY_ENTRIES: usize = 15;
 const MAX_ESTABLISHED_ENTITIES: usize = 25;
 const LONG_PODCAST_THRESHOLD_MS: u64 = 20 * 60 * 1000;
 const AWS_IMDS_V6: Ipv6Addr = Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254);
+const ANTHROPIC_VERSION: &str = "2023-06-01";
+const ANTHROPIC_MAX_TOKENS: u32 = 4096;
+const MAX_LOCAL_BATCH_SIZE: u32 = 12;
+const MAX_CLOUD_BATCH_SIZE: u32 = 50;
+const MAX_COMPLETION_RESPONSE_BYTES: usize = 1024 * 1024;
+const TRANSLATION_FALLBACK_WARNING: &str = "translation_fallback";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PromptOptions<'a> {
@@ -246,12 +254,70 @@ fn build_http_client(timeout: Duration) -> Result<reqwest::Client> {
         .context("Failed to initialize translation HTTP client")
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LlmWireProtocol {
+    #[default]
+    OpenAiChatCompletions,
+    AnthropicMessages,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct LlmRunStats {
+    pub usage: TokenUsage,
+    pub subdivision_retries: u32,
+}
+
+/// Accumulates token usage and optional provider-reported cost across multiple LLM calls.
+pub fn accumulate_token_usage(total: &mut TokenUsage, delta: &TokenUsage) {
+    total.input_tokens = total.input_tokens.saturating_add(delta.input_tokens);
+    total.cached_input_tokens = total
+        .cached_input_tokens
+        .saturating_add(delta.cached_input_tokens);
+    total.output_tokens = total.output_tokens.saturating_add(delta.output_tokens);
+    if let Some(cost) = delta
+        .reported_cost_usd
+        .filter(|c| c.is_finite() && *c >= 0.0)
+    {
+        total.reported_cost_usd = Some(total.reported_cost_usd.unwrap_or(0.0) + cost);
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct LlmEndpointConfig {
     pub base_url: String,
     pub model: String,
     pub api_key: Option<String>,
     pub batch_size: u32,
+    pub protocol: LlmWireProtocol,
+    pub extra_headers: Vec<(String, String)>,
+}
+
+impl Default for LlmEndpointConfig {
+    fn default() -> Self {
+        Self {
+            base_url: String::new(),
+            model: String::new(),
+            api_key: None,
+            batch_size: 25,
+            protocol: LlmWireProtocol::OpenAiChatCompletions,
+            extra_headers: Vec::new(),
+        }
+    }
+}
+
+/// Computes the effective batch size for an endpoint, capping loopback `localLlama` endpoints
+/// to `1..=12` to prevent local context truncation while keeping `1..=50` for cloud providers.
+pub fn effective_batch_size(endpoint: &LlmEndpointConfig) -> usize {
+    let is_local = reqwest::Url::parse(endpoint.base_url.trim())
+        .map(|u| is_loopback_endpoint(&u))
+        .unwrap_or(false);
+    let max_batch = if is_local {
+        MAX_LOCAL_BATCH_SIZE
+    } else {
+        MAX_CLOUD_BATCH_SIZE
+    };
+    endpoint.batch_size.clamp(1, max_batch) as usize
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -279,11 +345,147 @@ struct ChatMessage {
 #[derive(Debug, Deserialize)]
 struct ChatCompletionResponse {
     choices: Vec<ChatChoice>,
+    #[serde(default)]
+    usage: Option<OpenAiUsage>,
 }
 
 #[derive(Debug, Deserialize)]
 struct ChatChoice {
     message: ChatMessage,
+}
+
+#[derive(Debug, Deserialize)]
+struct OpenAiUsage {
+    #[serde(default)]
+    prompt_tokens: u64,
+    #[serde(default)]
+    completion_tokens: u64,
+    #[serde(default)]
+    prompt_tokens_details: Option<OpenAiPromptTokensDetails>,
+    #[serde(default)]
+    prompt_cache_hit_tokens: Option<u64>,
+    #[serde(default)]
+    cost: Option<f64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OpenAiPromptTokensDetails {
+    #[serde(default)]
+    cached_tokens: u64,
+}
+
+#[derive(Debug, Serialize)]
+struct AnthropicMessagesRequest {
+    model: String,
+    max_tokens: u32,
+    temperature: f32,
+    system: String,
+    messages: Vec<ChatMessage>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AnthropicMessagesResponse {
+    #[serde(default)]
+    content: Vec<AnthropicContentBlock>,
+    #[serde(default)]
+    usage: Option<AnthropicUsage>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AnthropicContentBlock {
+    #[serde(rename = "type")]
+    block_type: String,
+    #[serde(default)]
+    text: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct AnthropicUsage {
+    #[serde(default)]
+    input_tokens: u64,
+    #[serde(default)]
+    output_tokens: u64,
+    #[serde(default)]
+    cache_read_input_tokens: u64,
+}
+
+/// Parses an OpenAI-compatible `/chat/completions` JSON response into `(text, TokenUsage)`.
+pub fn parse_openai_chat_response(body_text: &str) -> Result<(String, TokenUsage)> {
+    let parsed: ChatCompletionResponse = serde_json::from_str(body_text).with_context(|| {
+        format!(
+            "Failed to deserialize OpenAI chat completions response: {}",
+            sanitize_error_preview(body_text, 240)
+        )
+    })?;
+
+    let content = parsed
+        .choices
+        .into_iter()
+        .next()
+        .map(|c| c.message.content)
+        .ok_or_else(|| anyhow!("Chat completions response contained no choices"))?;
+
+    let usage = parsed
+        .usage
+        .map(|u| {
+            let cached_input_tokens = u
+                .prompt_tokens_details
+                .map(|d| d.cached_tokens)
+                .filter(|&n| n > 0)
+                .or(u.prompt_cache_hit_tokens)
+                .unwrap_or(0);
+            let reported_cost_usd = u.cost.filter(|c| c.is_finite() && *c >= 0.0);
+            TokenUsage {
+                input_tokens: u.prompt_tokens,
+                cached_input_tokens,
+                output_tokens: u.completion_tokens,
+                reported_cost_usd,
+            }
+        })
+        .unwrap_or_default();
+
+    Ok((content, usage))
+}
+
+/// Parses a native Anthropic `/messages` JSON response by joining all `type == "text"` blocks
+/// and normalizing `usage.{input_tokens, output_tokens, cache_read_input_tokens}` into `TokenUsage`.
+///
+/// Anthropic reports `input_tokens` excluding `cache_read_input_tokens`, so `TokenUsage.input_tokens`
+/// stores `input_tokens + cache_read_input_tokens` to match OpenAI total-input accounting used by
+/// `usage_ledger` (`uncached = input_tokens.saturating_sub(cached_input_tokens)`).
+pub fn parse_anthropic_messages_response(body_text: &str) -> Result<(String, TokenUsage)> {
+    let parsed: AnthropicMessagesResponse = serde_json::from_str(body_text).with_context(|| {
+        format!(
+            "Failed to deserialize Anthropic messages response: {}",
+            sanitize_error_preview(body_text, 240)
+        )
+    })?;
+
+    let mut joined = String::new();
+    let mut saw_text_block = false;
+    for block in parsed.content {
+        if block.block_type == "text" {
+            saw_text_block = true;
+            joined.push_str(&block.text);
+        }
+    }
+    if !saw_text_block {
+        return Err(anyhow!(
+            "Anthropic messages response contained no text blocks"
+        ));
+    }
+
+    let usage = parsed
+        .usage
+        .map(|u| TokenUsage {
+            input_tokens: u.input_tokens.saturating_add(u.cache_read_input_tokens),
+            cached_input_tokens: u.cache_read_input_tokens,
+            output_tokens: u.output_tokens,
+            reported_cost_usd: None,
+        })
+        .unwrap_or_default();
+
+    Ok((joined, usage))
 }
 
 #[derive(Debug, Serialize)]
@@ -502,20 +704,28 @@ fn is_known_filler_token(token: &str) -> bool {
 
 const KNOWN_FILLER_PHRASES: &[&[&str]] = &[
     &["kako", "se", "zove"],
+    &["како", "се", "зове"],
     &["kako", "da", "kažem"],
     &["kako", "da", "kazem"],
+    &["како", "да", "кажем"],
     &["hoću", "da", "kažem"],
     &["hocu", "da", "kazem"],
+    &["хоћу", "да", "кажем"],
     &["mislim", "da", "kažem"],
     &["mislim", "da", "kazem"],
+    &["мислим", "да", "кажем"],
     &["na", "neki", "način"],
     &["na", "neki", "nacin"],
+    &["на", "неки", "начин"],
     &["u", "suštini"],
     &["u", "sustini"],
+    &["у", "суштини"],
     &["da", "kažem"],
     &["da", "kazem"],
+    &["да", "кажем"],
     &["da", "kažemo"],
     &["da", "kazemo"],
+    &["да", "кажемо"],
     &["you", "know"],
     &["i", "mean"],
     &["kind", "of"],
@@ -687,6 +897,212 @@ pub fn parse_and_validate_batch_response(
     Ok(map)
 }
 
+fn strip_think_and_fence_prefix(raw: &str) -> String {
+    let without_think = think_tag_regex().replace_all(raw, "");
+    let trimmed = without_think.trim_start();
+    if let Some(rest) = trimmed.strip_prefix("```") {
+        if let Some(nl_pos) = rest.find('\n') {
+            return rest[nl_pos + 1..].to_string();
+        }
+        return rest.to_string();
+    }
+    trimmed.to_string()
+}
+
+fn find_json_string_end(bytes: &[u8], start_quote: usize) -> Option<usize> {
+    if bytes.get(start_quote).copied() != Some(b'"') {
+        return None;
+    }
+    let mut i = start_quote + 1;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => {
+                // Skip escaped character (safe for UTF-8 because '\\' is ASCII)
+                if i + 1 >= bytes.len() {
+                    return None;
+                }
+                i += 2;
+            }
+            b'"' => return Some(i),
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+fn find_json_object_end(bytes: &[u8], start_brace: usize) -> Option<usize> {
+    if bytes.get(start_brace).copied() != Some(b'{') {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut i = start_brace;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                let end = find_json_string_end(bytes, i)?;
+                i = end + 1;
+            }
+            b'{' => {
+                depth += 1;
+                i += 1;
+            }
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+/// Linear-time character-state parser that rescues every complete `"<id>": "<text>"` or dual-column
+/// `"<id>": {"source": "...", "text": "..."}` entry from a truncated JSON object map before the
+/// cut-off byte without regex backtracking.
+pub fn salvage_truncated_json_map(
+    raw: &str,
+    expected_ids: &[u32],
+    remove_fillers: bool,
+    source_texts_by_id: &BTreeMap<u32, &str>,
+) -> BTreeMap<u32, ParsedCueText> {
+    let mut out = BTreeMap::new();
+    let expected: HashSet<u32> = expected_ids.iter().copied().collect();
+    if expected.is_empty() {
+        return out;
+    }
+
+    let cleaned = strip_think_and_fence_prefix(raw);
+    let Some(obj_start) = cleaned.find('{') else {
+        return out;
+    };
+    let s = &cleaned[obj_start..];
+    let bytes = s.as_bytes();
+    let mut i = 1usize; // skip outer '{'
+
+    let skip_ws = |idx: &mut usize| {
+        while *idx < bytes.len() && bytes[*idx].is_ascii_whitespace() {
+            *idx += 1;
+        }
+    };
+
+    while i < bytes.len() {
+        skip_ws(&mut i);
+        while i < bytes.len() && (bytes[i] == b',' || bytes[i].is_ascii_whitespace()) {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] == b'}' {
+            break;
+        }
+        if bytes[i] != b'"' {
+            // Advance to next comma at top level or stop if none
+            while i < bytes.len() && bytes[i] != b',' && bytes[i] != b'}' {
+                i += 1;
+            }
+            continue;
+        }
+
+        let Some(key_end) = find_json_string_end(bytes, i) else {
+            break;
+        };
+        let Ok(key_str) = serde_json::from_str::<String>(&s[i..=key_end]) else {
+            break;
+        };
+        i = key_end + 1;
+
+        skip_ws(&mut i);
+        if i >= bytes.len() || bytes[i] != b':' {
+            break;
+        }
+        i += 1;
+        skip_ws(&mut i);
+        if i >= bytes.len() {
+            break;
+        }
+
+        let parsed_id = key_str.trim().parse::<u32>().ok();
+
+        match bytes[i] {
+            b'"' => {
+                let Some(val_end) = find_json_string_end(bytes, i) else {
+                    break;
+                };
+                if let Ok(val_str) = serde_json::from_str::<String>(&s[i..=val_end]) {
+                    if let Some(id) = parsed_id.filter(|id| expected.contains(id)) {
+                        insert_validated_cue_item(
+                            &mut out,
+                            id,
+                            None,
+                            &val_str,
+                            remove_fillers,
+                            source_texts_by_id,
+                        );
+                    }
+                }
+                i = val_end + 1;
+            }
+            b'{' => {
+                let Some(val_end) = find_json_object_end(bytes, i) else {
+                    break;
+                };
+                if let Ok(KeyedCueValue::Object { source, text }) =
+                    serde_json::from_str::<KeyedCueValue>(&s[i..=val_end])
+                {
+                    if let Some(id) = parsed_id.filter(|id| expected.contains(id)) {
+                        insert_validated_cue_item(
+                            &mut out,
+                            id,
+                            source,
+                            &text,
+                            remove_fillers,
+                            source_texts_by_id,
+                        );
+                    }
+                }
+                i = val_end + 1;
+            }
+            _ => {
+                // Skip non-string/non-object value until next comma at depth 0
+                let mut depth = 0usize;
+                while i < bytes.len() {
+                    match bytes[i] {
+                        b'"' => {
+                            let Some(end) = find_json_string_end(bytes, i) else {
+                                return out;
+                            };
+                            i = end + 1;
+                        }
+                        b'[' | b'{' => {
+                            depth += 1;
+                            i += 1;
+                        }
+                        b']' => {
+                            depth = depth.saturating_sub(1);
+                            i += 1;
+                        }
+                        b'}' => {
+                            if depth == 0 {
+                                return out;
+                            }
+                            depth -= 1;
+                            i += 1;
+                        }
+                        b',' if depth == 0 => {
+                            i += 1;
+                            break;
+                        }
+                        _ => i += 1,
+                    }
+                }
+            }
+        }
+    }
+
+    out
+}
+
 /// Drops filler-emptied cues (empty or `"[EMPTY]"` after filler removal) and re-indexes
 /// remaining cues sequentially (`1..=N`).
 pub fn prune_empty_filler_cues(cues: &mut Vec<SubtitleCue>) {
@@ -723,6 +1139,9 @@ fn build_response_format(
     correct_source_asr: bool,
     operation: BatchOperation,
 ) -> Option<serde_json::Value> {
+    if endpoint.protocol == LlmWireProtocol::AnthropicMessages {
+        return None;
+    }
     let is_local = reqwest::Url::parse(endpoint.base_url.trim())
         .map(|u| is_loopback_endpoint(&u))
         .unwrap_or(false);
@@ -768,6 +1187,13 @@ fn build_response_format(
 
 fn is_serbian_lang(lang: &str) -> bool {
     lang.trim().eq_ignore_ascii_case("sr")
+}
+
+fn is_bcs_source_lang(lang: &str) -> bool {
+    matches!(
+        lang.trim().to_ascii_lowercase().as_str(),
+        "sr" | "hr" | "bs"
+    )
 }
 
 fn sanitize_topic_context(raw: &str) -> Option<String> {
@@ -944,16 +1370,17 @@ fn build_filler_guidelines(serbian_examples: bool, remove_fillers: bool) -> &'st
     if remove_fillers {
         if serbian_examples {
             "SPOKEN FILLER & DISFLUENCY REMOVAL:\n\
-             - Drop empty fillers/stutters ('znači', 'ovaj', 'onaj', 'kako se zove', 'mislim', \
-             'you know', 'like', 'I mean', 'sort of', 'basically', 'um', 'uh'), repeated-word stutters \
-             ('tako da da' -> 'tako da', 'imam, imam' -> 'imam'), and semantically empty conversational \
-             padding ('znate', 'prosto', 'rekao bih', 'nekako', 'i slično').\n\
+             - Drop empty fillers/stutters ('znači', 'ovaj', 'onaj', 'kako se zove', 'kako da kažem', \
+             'da kažem', 'hoću da kažem', 'mislim da kažem', 'u suštini', 'na neki način', 'mislim', \
+             'you know', 'like', 'I mean', 'sort of', 'kind of', 'basically', 'um', 'uh'), repeated \
+             stutters ('tako da da' -> 'tako da', 'imam, imam' -> 'imam'), and empty padding ('znate', \
+             'prosto', 'rekao bih', 'nekako').\n\
              - PRESERVE lexical uses (\"Ovaj čovek\", \"Šta to znači?\", \"Mislim da grešiš\", \"I like it\").\n\
              - Output \"[EMPTY]\" (or \"\") for pure filler-only cues — NEVER translate an isolated filler literally."
         } else {
             "SPOKEN FILLER & DISFLUENCY REMOVAL:\n\
-             - Drop empty fillers/stutters ('you know', 'like', 'I mean', 'sort of', 'basically', 'um', 'uh'), \
-             repeated-word stutters, and semantically empty conversational padding.\n\
+             - Drop empty fillers/stutters ('you know', 'like', 'I mean', 'sort of', 'kind of', \
+             'basically', 'um', 'uh'), repeated-word stutters, and semantically empty conversational padding.\n\
              - PRESERVE lexical uses (\"I like it\", \"What do you mean?\").\n\
              - Output \"[EMPTY]\" (or \"\") for pure filler-only cues — NEVER translate an isolated filler literally."
         }
@@ -974,8 +1401,9 @@ pub fn build_system_prompt_with_options(
     opts: &PromptOptions<'_>,
 ) -> String {
     let target_is_sr = is_serbian_lang(target_language);
-    let serbian_examples =
-        target_is_sr || is_serbian_lang(source_language) || operation == BatchOperation::PolishSerbian;
+    let serbian_examples = target_is_sr
+        || is_bcs_source_lang(source_language)
+        || operation == BatchOperation::PolishSerbian;
     let condense_is_sr = target_is_sr
         || ((target_language.trim().is_empty()
             || target_language.trim().eq_ignore_ascii_case("none"))
@@ -1001,7 +1429,7 @@ pub fn build_system_prompt_with_options(
                     "You are an expert subtitle translator from '{}' to '{}' and ASR transcript proofreader. {}\n\
                      STRICT RULES:\n\
                      1. Reconstruct full sentences mentally across adjacent cues (`context_before`, `translate_cues`, `context_after`) so that phrases split across cue boundaries translate into coherent, natural grammar.\n\
-                     2. ALSO fix speech-to-text phonetic/homophone errors in the source text (e.g., \"Aesip\" -> \"Aesop\", non-native accent phonetic homophones, misheard numbers or domain terms clarified by `AUDIO TOPIC & DOMAIN CONTEXT`), and restore dropped sentence periods when ASR fuses opposing clauses without a period, without altering the speaker's intended meaning; translate using the corrected source meaning.\n\
+                     2. ALSO repair non-native accent phonetic homophones and press-room ASR mishearings (e.g., \"Aesip\" -> \"Aesop\", \"individuals on Steam\" -> \"individuals on this team\", \"pious\" -> \"fives\", \"Help-wise\" -> \"Health-wise\", \"actual wrestling\" -> \"actual roster\") using `AUDIO TOPIC & DOMAIN CONTEXT`, plus dropped periods between opposing clauses. Do NOT paraphrase valid speech; translate the corrected meaning.\n\
                      3. Translate ONLY the items in `translate_cues`, preserving each cue's corresponding portion of the sentence and staying within each item's `max_chars` reading-speed budget whenever natural. Never open a new sentence with a single stranded word at the end of a cue when `context_after` carries the rest of that sentence.\n\
                      4. NEVER merge, split, add, or drop cues. Return the EXACT same `id` keys as in `translate_cues`.\n\
                      5. Output ONLY a valid JSON object mapping each cue ID string to an object `{{\"1\": {{\"source\": \"<corrected source text>\", \"text\": \"<translated text>\"}}}}` with no markdown fences and no commentary.",
@@ -1035,7 +1463,7 @@ pub fn build_system_prompt_with_options(
                 "You are an expert Serbian subtitle editor and proofreader.\n\
                  STRICT RULES:\n\
                  1. Reconstruct full sentences mentally across `context_before`, `translate_cues`, and `context_after`, and polish ONLY the items in `translate_cues`. Never open a new sentence with a single stranded word at the end of a cue when `context_after` carries the rest of that sentence.\n\
-                 2. Fix speech-to-text recognition errors, punctuation, capitalization, and normalize any Ijekavian/Croatian forms into natural Serbian Ekavian standard without changing the speaker's meaning or inventing words, staying within each item's `max_chars` budget when feasible.\n\
+                 2. Fix speech-to-text recognition errors, corrupted Serbian grammatical agreement (gender/case/number suffixes, e.g., 'najrođenija' -> 'najrođenije', 'mnogo utakmice' -> 'mnogo utakmica'), punctuation, capitalization, and normalize any Ijekavian/Croatian forms into natural contemporary spoken Ekavian idioms (do not over-formalize colloquial speech) without inventing words, staying within each item's `max_chars` budget when feasible.\n\
                  3. NEVER merge, split, add, or drop cues. Return the EXACT same `id` keys as in `translate_cues`.\n\
                  4. Output ONLY a valid JSON object mapping each cue ID string to its polished text: `{{\"1\": \"...\", \"2\": \"...\"}}` with no markdown fences and no commentary.\n\n\
                  {}\n\n\
@@ -2158,14 +2586,65 @@ fn build_user_prompt(
     serde_json::to_string(&payload).context("Failed to serialize batch prompt payload")
 }
 
-async fn call_chat_completions(
+fn apply_extra_headers(
+    mut req: reqwest::RequestBuilder,
+    extra_headers: &[(String, String)],
+) -> reqwest::RequestBuilder {
+    for (name, value) in extra_headers {
+        let trimmed_name = name.trim();
+        let trimmed_value = value.trim();
+        if trimmed_name.is_empty() || trimmed_value.is_empty() {
+            continue;
+        }
+        // Prevent extra_headers from overriding critical transport/auth headers
+        if matches!(
+            trimmed_name.to_ascii_lowercase().as_str(),
+            "authorization" | "x-api-key" | "content-type" | "host"
+        ) {
+            continue;
+        }
+        if let (Ok(h_name), Ok(h_val)) = (
+            reqwest::header::HeaderName::from_bytes(trimmed_name.as_bytes()),
+            reqwest::header::HeaderValue::from_str(trimmed_value),
+        ) {
+            req = req.header(h_name, h_val);
+        }
+    }
+    req
+}
+
+async fn read_bounded_body(mut resp: reqwest::Response, max_bytes: usize) -> Result<String> {
+    if let Some(len) = resp.content_length() {
+        if len as usize > max_bytes {
+            return Err(anyhow!(
+                "LLM response body exceeds maximum allowed size ({max_bytes} bytes)"
+            ));
+        }
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .context("Failed reading LLM response body chunk")?
+    {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(anyhow!(
+                "LLM response body exceeds maximum allowed size ({max_bytes} bytes)"
+            ));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    String::from_utf8(buf).context("LLM response body was not valid UTF-8")
+}
+
+async fn call_chat_completions_with_usage(
     client: &reqwest::Client,
     endpoint: &LlmEndpointConfig,
     system_prompt: &str,
     user_prompt: &str,
     response_format: Option<serde_json::Value>,
     cancel_flag: &Arc<AtomicBool>,
-) -> Result<String> {
+) -> Result<(String, TokenUsage)> {
     if cancel_flag.load(Ordering::SeqCst) {
         return Err(anyhow!("Job cancelled"));
     }
@@ -2173,35 +2652,66 @@ async fn call_chat_completions(
     let validated_base =
         validate_translation_base_url(&endpoint.base_url, endpoint_has_api_key(endpoint))?;
     let base = validated_base.as_str().trim_end_matches('/');
-    let url = format!("{base}/chat/completions");
-
-    let req_body = ChatCompletionRequest {
-        model: if endpoint.model.trim().is_empty() {
-            "local-model".to_string()
-        } else {
-            endpoint.model.trim().to_string()
-        },
-        messages: vec![
-            ChatMessage {
-                role: "system".to_string(),
-                content: system_prompt.to_string(),
-            },
-            ChatMessage {
-                role: "user".to_string(),
-                content: user_prompt.to_string(),
-            },
-        ],
-        temperature: 0.2,
-        response_format,
+    let model = if endpoint.model.trim().is_empty() {
+        "local-model".to_string()
+    } else {
+        endpoint.model.trim().to_string()
     };
 
-    let mut req = client.post(&url).json(&req_body);
-    if let Some(key) = endpoint.api_key.as_deref() {
-        let trimmed_key = key.trim();
-        if !trimmed_key.is_empty() {
-            req = req.bearer_auth(trimmed_key);
+    let (url, req) = match endpoint.protocol {
+        LlmWireProtocol::OpenAiChatCompletions => {
+            let url = format!("{base}/chat/completions");
+            let req_body = ChatCompletionRequest {
+                model,
+                messages: vec![
+                    ChatMessage {
+                        role: "system".to_string(),
+                        content: system_prompt.to_string(),
+                    },
+                    ChatMessage {
+                        role: "user".to_string(),
+                        content: user_prompt.to_string(),
+                    },
+                ],
+                temperature: 0.2,
+                response_format,
+            };
+            let mut req = client.post(&url).json(&req_body);
+            if let Some(key) = endpoint.api_key.as_deref() {
+                let trimmed_key = key.trim();
+                if !trimmed_key.is_empty() {
+                    req = req.bearer_auth(trimmed_key);
+                }
+            }
+            req = apply_extra_headers(req, &endpoint.extra_headers);
+            (url, req)
         }
-    }
+        LlmWireProtocol::AnthropicMessages => {
+            let url = format!("{base}/messages");
+            let req_body = AnthropicMessagesRequest {
+                model,
+                max_tokens: ANTHROPIC_MAX_TOKENS,
+                temperature: 0.2,
+                system: system_prompt.to_string(),
+                messages: vec![ChatMessage {
+                    role: "user".to_string(),
+                    content: user_prompt.to_string(),
+                }],
+            };
+            let mut req = client
+                .post(&url)
+                .header("anthropic-version", ANTHROPIC_VERSION)
+                .json(&req_body);
+            if let Some(key) = endpoint.api_key.as_deref() {
+                let trimmed_key = key.trim();
+                if !trimmed_key.is_empty() {
+                    req = req.header("x-api-key", trimmed_key);
+                }
+            }
+            req = apply_extra_headers(req, &endpoint.extra_headers);
+            (url, req)
+        }
+    };
 
     let resp = tokio::select! {
         res = req.send() => res.with_context(|| format!("HTTP request to {url} failed"))?,
@@ -2215,35 +2725,45 @@ async fn call_chat_completions(
     };
 
     let status = resp.status();
-    let body_text = resp
-        .text()
-        .await
-        .context("Failed reading chat completions response body")?;
+    let body_text = read_bounded_body(resp, MAX_COMPLETION_RESPONSE_BYTES).await?;
 
     if !status.is_success() {
+        let label = match endpoint.protocol {
+            LlmWireProtocol::OpenAiChatCompletions => "Chat completions endpoint",
+            LlmWireProtocol::AnthropicMessages => "Anthropic messages endpoint",
+        };
         return Err(anyhow!(
-            "Chat completions endpoint returned HTTP {}: {}",
+            "{label} returned HTTP {}: {}",
             status,
             sanitize_error_preview(&body_text, 300)
         ));
     }
 
-    let parsed: ChatCompletionResponse =
-        serde_json::from_str(&body_text).with_context(|| {
-            format!(
-                "Failed to deserialize OpenAI chat completions response: {}",
-                sanitize_error_preview(&body_text, 240)
-            )
-        })?;
+    match endpoint.protocol {
+        LlmWireProtocol::OpenAiChatCompletions => parse_openai_chat_response(&body_text),
+        LlmWireProtocol::AnthropicMessages => parse_anthropic_messages_response(&body_text),
+    }
+}
 
-    let content = parsed
-        .choices
-        .into_iter()
-        .next()
-        .map(|c| c.message.content)
-        .ok_or_else(|| anyhow!("Chat completions response contained no choices"))?;
-
-    Ok(content)
+#[cfg(test)]
+async fn call_chat_completions(
+    client: &reqwest::Client,
+    endpoint: &LlmEndpointConfig,
+    system_prompt: &str,
+    user_prompt: &str,
+    response_format: Option<serde_json::Value>,
+    cancel_flag: &Arc<AtomicBool>,
+) -> Result<String> {
+    call_chat_completions_with_usage(
+        client,
+        endpoint,
+        system_prompt,
+        user_prompt,
+        response_format,
+        cancel_flag,
+    )
+    .await
+    .map(|(text, _)| text)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2366,16 +2886,13 @@ pub fn resolve_auto_address_from_context(
     raw_address
 }
 
-/// Classifies a short media transcript snippet into a concise topic/domain summary,
-/// recommended Serbian translation register (`Natural` vs `Formal`), optional address form (`Vi` vs `ti`),
-/// and conservative transcript-based speaker count estimate (`1..=3` when clearly evidenced).
-/// Enforces `SEC-H2` URL validation, zero redirects, and a short 15-second timeout.
-pub async fn classify_media_topic(
+/// Classifies a short media transcript snippet and returns both the classification and `TokenUsage`.
+pub async fn classify_media_topic_with_usage(
     endpoint: &LlmEndpointConfig,
     snippet: &str,
     detected_language: Option<&str>,
     cancel_flag: &Arc<AtomicBool>,
-) -> Result<MediaTopicClassification> {
+) -> Result<(MediaTopicClassification, TokenUsage)> {
     if cancel_flag.load(Ordering::SeqCst) {
         return Err(anyhow!("Job cancelled"));
     }
@@ -2412,7 +2929,9 @@ pub async fn classify_media_topic(
     let user_prompt = serde_json::to_string(&user_payload)
         .context("Failed to serialize media topic classification payload")?;
 
-    let response_format = if is_loopback_endpoint(&validated_base) {
+    let response_format = if endpoint.protocol == LlmWireProtocol::AnthropicMessages {
+        None
+    } else if is_loopback_endpoint(&validated_base) {
         Some(serde_json::json!({
             "type": "json_schema",
             "json_schema": {
@@ -2445,7 +2964,7 @@ pub async fn classify_media_topic(
         Some(serde_json::json!({ "type": "json_object" }))
     };
 
-    let raw = call_chat_completions(
+    let (raw, usage) = call_chat_completions_with_usage(
         &client,
         endpoint,
         system_prompt,
@@ -2488,12 +3007,30 @@ pub async fn classify_media_topic(
         .filter(|&n| n >= 1)
         .map(|n| n.clamp(1, 3));
 
-    Ok(MediaTopicClassification {
-        topic,
-        suggested_style,
-        suggested_address,
-        estimated_speakers,
-    })
+    Ok((
+        MediaTopicClassification {
+            topic,
+            suggested_style,
+            suggested_address,
+            estimated_speakers,
+        },
+        usage,
+    ))
+}
+
+/// Classifies a short media transcript snippet into a concise topic/domain summary,
+/// recommended Serbian translation register (`Natural` vs `Formal`), optional address form (`Vi` vs `ti`),
+/// and conservative transcript-based speaker count estimate (`1..=3` when clearly evidenced).
+/// Enforces `SEC-H2` URL validation, zero redirects, and a short 15-second timeout.
+pub async fn classify_media_topic(
+    endpoint: &LlmEndpointConfig,
+    snippet: &str,
+    detected_language: Option<&str>,
+    cancel_flag: &Arc<AtomicBool>,
+) -> Result<MediaTopicClassification> {
+    classify_media_topic_with_usage(endpoint, snippet, detected_language, cancel_flag)
+        .await
+        .map(|(cls, _)| cls)
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -2578,24 +3115,23 @@ pub fn parse_translation_context_brief_json(raw: &str) -> Result<TranslationCont
     })
 }
 
-/// Fast pre-translation pass sampling beginning, middle, and end of `cues` right before Batch 1
-/// to produce up to `15` domain-idiomatic `source => target` glossary entries, concise topic context,
-/// and recommended `Vi` / `ti` address register. All `domainGlossary` terms are sanitized (`V05-M3`).
-pub async fn build_translation_context_brief(
+/// Fast pre-translation pass sampling beginning, middle, and end of `cues` right before Batch 1,
+/// returning both the `TranslationContextBrief` and accumulated `TokenUsage`.
+pub async fn build_translation_context_brief_with_usage(
     endpoint: &LlmEndpointConfig,
     cues: &[SubtitleCue],
     source_language: &str,
     target_language: &str,
     existing_topic: Option<&str>,
     cancel_flag: &Arc<AtomicBool>,
-) -> Result<TranslationContextBrief> {
+) -> Result<(TranslationContextBrief, TokenUsage)> {
     if cancel_flag.load(Ordering::SeqCst) {
         return Err(anyhow!("Job cancelled"));
     }
 
     let snippet = sample_transcript_snippet(cues, 1200);
     if snippet.split_whitespace().count() < 6 {
-        return Ok(TranslationContextBrief::default());
+        return Ok((TranslationContextBrief::default(), TokenUsage::default()));
     }
 
     let validated_base =
@@ -2623,7 +3159,9 @@ pub async fn build_translation_context_brief(
     let user_prompt = serde_json::to_string(&user_payload)
         .context("Failed to serialize translation context brief payload")?;
 
-    let response_format = if is_loopback_endpoint(&validated_base) {
+    let response_format = if endpoint.protocol == LlmWireProtocol::AnthropicMessages {
+        None
+    } else if is_loopback_endpoint(&validated_base) {
         Some(serde_json::json!({
             "type": "json_schema",
             "json_schema": {
@@ -2651,7 +3189,7 @@ pub async fn build_translation_context_brief(
         Some(serde_json::json!({ "type": "json_object" }))
     };
 
-    let raw = call_chat_completions(
+    let (raw, usage) = call_chat_completions_with_usage(
         &client,
         endpoint,
         &system_prompt,
@@ -2668,7 +3206,113 @@ pub async fn build_translation_context_brief(
         None,
         brief.suggested_address,
     );
-    Ok(brief)
+    Ok((brief, usage))
+}
+
+/// Fast pre-translation pass sampling beginning, middle, and end of `cues` right before Batch 1
+/// to produce up to `15` domain-idiomatic `source => target` glossary entries, concise topic context,
+/// and recommended `Vi` / `ti` address register. All `domainGlossary` terms are sanitized (`V05-M3`).
+pub async fn build_translation_context_brief(
+    endpoint: &LlmEndpointConfig,
+    cues: &[SubtitleCue],
+    source_language: &str,
+    target_language: &str,
+    existing_topic: Option<&str>,
+    cancel_flag: &Arc<AtomicBool>,
+) -> Result<TranslationContextBrief> {
+    build_translation_context_brief_with_usage(
+        endpoint,
+        cues,
+        source_language,
+        target_language,
+        existing_topic,
+        cancel_flag,
+    )
+    .await
+    .map(|(brief, _)| brief)
+}
+
+struct SliceTranslationResult {
+    map: BTreeMap<u32, ParsedCueText>,
+    fallback_ids: HashSet<u32>,
+    stats: LlmRunStats,
+}
+
+fn clean_plain_text_single_cue(raw: &str) -> String {
+    let without_think = think_tag_regex().replace_all(raw, "");
+    let trimmed = without_think.trim();
+    let unfenced = if let Some(rest) = trimmed.strip_prefix("```") {
+        let after_lang = rest
+            .find('\n')
+            .map(|nl| &rest[nl + 1..])
+            .unwrap_or(rest);
+        after_lang
+            .trim()
+            .strip_suffix("```")
+            .unwrap_or(after_lang)
+            .trim()
+    } else {
+        trimmed
+    };
+    let unquoted = if unfenced.len() >= 2
+        && ((unfenced.starts_with('"') && unfenced.ends_with('"'))
+            || (unfenced.starts_with('\'') && unfenced.ends_with('\'')))
+    {
+        unfenced[1..unfenced.len() - 1].trim()
+    } else {
+        unfenced
+    };
+    normalize_cue_single_line(unquoted)
+}
+
+fn build_single_cue_plaintext_prompt(
+    operation: BatchOperation,
+    source_language: &str,
+    target_language: &str,
+    allow_filler_empty: bool,
+) -> String {
+    let empty_hint = if allow_filler_empty {
+        " If the cue is purely an empty spoken filler, output [EMPTY]."
+    } else {
+        ""
+    };
+    match operation {
+        BatchOperation::Translate => format!(
+            "Output ONLY the translated text from '{source_language}' to '{target_language}' for this single subtitle cue — no JSON, no quotes, no commentary.{empty_hint}"
+        ),
+        BatchOperation::PolishSerbian => format!(
+            "Output ONLY the polished natural Serbian Ekavian text for this single subtitle cue — no JSON, no quotes, no commentary.{empty_hint}"
+        ),
+        BatchOperation::CondenseCps => {
+            "Output ONLY the shortened subtitle text for this single cue preserving core meaning — no JSON, no quotes, no commentary.".to_string()
+        }
+    }
+}
+
+fn contiguous_ranges(positions: &[usize]) -> Vec<(usize, usize)> {
+    let mut ranges = Vec::new();
+    if positions.is_empty() {
+        return ranges;
+    }
+    let mut start = positions[0];
+    let mut prev = positions[0];
+    for &p in &positions[1..] {
+        if p == prev + 1 {
+            prev = p;
+        } else {
+            ranges.push((start, prev + 1));
+            start = p;
+            prev = p;
+        }
+    }
+    ranges.push((start, prev + 1));
+    ranges
+}
+
+fn push_warning_unique(cue: &mut SubtitleCue, warning: &str) {
+    if !cue.warnings.iter().any(|w| w == warning) {
+        cue.warnings.push(warning.to_string());
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2676,6 +3320,8 @@ async fn translate_slice_with_subdivision(
     client: &reqwest::Client,
     endpoint: &LlmEndpointConfig,
     operation: BatchOperation,
+    source_language: &str,
+    target_language: &str,
     correct_source_asr: bool,
     remove_fillers: bool,
     rules: &SegmentRules,
@@ -2684,10 +3330,16 @@ async fn translate_slice_with_subdivision(
     target_indices: &[usize],
     established_names: &[String],
     cancel_flag: &Arc<AtomicBool>,
-) -> Result<BTreeMap<u32, ParsedCueText>> {
+) -> Result<SliceTranslationResult> {
     let mut out = BTreeMap::new();
+    let mut fallback_ids = HashSet::new();
+    let mut stats = LlmRunStats::default();
     if target_indices.is_empty() {
-        return Ok(out);
+        return Ok(SliceTranslationResult {
+            map: out,
+            fallback_ids,
+            stats,
+        });
     }
 
     let allow_filler_empty = remove_fillers && operation != BatchOperation::CondenseCps;
@@ -2721,11 +3373,11 @@ async fn translate_slice_with_subdivision(
             build_response_format(endpoint, &expected_ids, correct_source_asr, operation);
 
         let max_attempts = if slice_indices.len() == 1 { 2 } else { 1 };
-        let mut last_err = None;
+        let mut last_raw: Option<String> = None;
         let mut succeeded = None;
 
         for _attempt in 0..max_attempts {
-            match call_chat_completions(
+            match call_chat_completions_with_usage(
                 client,
                 endpoint,
                 system_prompt,
@@ -2734,23 +3386,31 @@ async fn translate_slice_with_subdivision(
                 cancel_flag,
             )
             .await
-            .and_then(|raw| {
-                parse_and_validate_batch_response(
-                    &raw,
-                    &expected_ids,
-                    allow_filler_empty,
-                    &source_texts_by_id,
-                )
-            }) {
-                Ok(batch_map) => {
-                    succeeded = Some(batch_map);
-                    break;
+            {
+                Ok((raw, usage)) => {
+                    accumulate_token_usage(&mut stats.usage, &usage);
+                    match parse_and_validate_batch_response(
+                        &raw,
+                        &expected_ids,
+                        allow_filler_empty,
+                        &source_texts_by_id,
+                    ) {
+                        Ok(batch_map) => {
+                            succeeded = Some(batch_map);
+                            break;
+                        }
+                        Err(_err) => {
+                            if cancel_flag.load(Ordering::SeqCst) {
+                                return Err(anyhow!("Job cancelled"));
+                            }
+                            last_raw = Some(raw);
+                        }
+                    }
                 }
-                Err(err) => {
+                Err(_err) => {
                     if cancel_flag.load(Ordering::SeqCst) {
                         return Err(anyhow!("Job cancelled"));
                     }
-                    last_err = Some(err);
                 }
             }
         }
@@ -2758,18 +3418,108 @@ async fn translate_slice_with_subdivision(
         if let Some(batch_map) = succeeded {
             out.extend(batch_map);
         } else if slice_indices.len() > 1 {
+            // BUG-1: Attempt linear-time salvage of complete entries from truncated JSON object maps
+            // before subdividing, so we only re-enqueue genuinely missing cue IDs.
+            if let Some(raw) = last_raw.as_deref() {
+                let salvaged = salvage_truncated_json_map(
+                    raw,
+                    &expected_ids,
+                    allow_filler_empty,
+                    &source_texts_by_id,
+                );
+                if !salvaged.is_empty() {
+                    out.extend(salvaged);
+                    let missing_positions: Vec<usize> = (q_start..q_end)
+                        .filter(|&pos| !out.contains_key(&all_cues[target_indices[pos]].id))
+                        .collect();
+                    if missing_positions.is_empty() {
+                        continue;
+                    }
+                    stats.subdivision_retries = stats.subdivision_retries.saturating_add(1);
+                    let ranges = contiguous_ranges(&missing_positions);
+                    for range in ranges.into_iter().rev() {
+                        queue.push(range);
+                    }
+                    continue;
+                }
+            }
             // Subdivide failed batch into two smaller halves to guarantee 1:1 cue ID alignment
+            stats.subdivision_retries = stats.subdivision_retries.saturating_add(1);
             let mid = q_start + (slice_indices.len() / 2);
             queue.push((mid, q_end));
             queue.push((q_start, mid));
         } else {
-            return Err(last_err.unwrap_or_else(|| {
-                anyhow!("Failed to process cue id {}", all_cues[first_idx].id)
-            }));
+            // BUG-1: Single-cue plain-text fallback (no JSON schema wrapper).
+            let cue = &all_cues[first_idx];
+            let cue_id = cue.id;
+            let src_text = raw_for_op(operation, cue);
+            let pt_system = build_single_cue_plaintext_prompt(
+                operation,
+                source_language,
+                target_language,
+                allow_filler_empty,
+            );
+            let pt_user = if operation == BatchOperation::CondenseCps {
+                format!(
+                    "(max {} chars) {}",
+                    cue_max_chars(cue, rules),
+                    normalize_cue_single_line(src_text)
+                )
+            } else {
+                normalize_cue_single_line(src_text)
+            };
+
+            let mut rescued_plaintext = None;
+            if let Ok((raw_pt, usage)) = call_chat_completions_with_usage(
+                client,
+                endpoint,
+                &pt_system,
+                &pt_user,
+                None,
+                cancel_flag,
+            )
+            .await
+            {
+                accumulate_token_usage(&mut stats.usage, &usage);
+                let cleaned_pt = clean_plain_text_single_cue(&raw_pt);
+                if is_empty_marker_text(&cleaned_pt) {
+                    if allow_filler_empty && is_filler_eligible_source(src_text) {
+                        rescued_plaintext = Some(ParsedCueText {
+                            source: None,
+                            text: String::new(),
+                        });
+                    }
+                } else {
+                    rescued_plaintext = Some(ParsedCueText {
+                        source: None,
+                        text: cleaned_pt,
+                    });
+                }
+            } else if cancel_flag.load(Ordering::SeqCst) {
+                return Err(anyhow!("Job cancelled"));
+            }
+
+            if let Some(parsed) = rescued_plaintext {
+                out.insert(cue_id, parsed);
+            } else {
+                // Final non-cancellation safety net: preserve source_text with warning instead of aborting job.
+                out.insert(
+                    cue_id,
+                    ParsedCueText {
+                        source: None,
+                        text: src_text.to_string(),
+                    },
+                );
+                fallback_ids.insert(cue_id);
+            }
         }
     }
 
-    Ok(out)
+    Ok(SliceTranslationResult {
+        map: out,
+        fallback_ids,
+        stats,
+    })
 }
 
 /// Runs the ID-locked overlapping context-window batch protocol across `project.cues`
@@ -2805,9 +3555,10 @@ where
 }
 
 /// Runs the ID-locked overlapping context-window batch protocol across `project.cues`
-/// with optional transient merged glossary and inferred `AddressForm` overrides.
+/// with optional transient merged glossary and inferred `AddressForm` overrides,
+/// returning accumulated `LlmRunStats` (token usage + real subdivision retries).
 #[allow(clippy::too_many_arguments)]
-pub async fn run_batch_operation_with_overrides<FCheckpoint, FProgress>(
+pub async fn run_batch_operation_with_overrides_and_stats<FCheckpoint, FProgress>(
     project: &mut SubtitleProject,
     operation: BatchOperation,
     endpoint: &LlmEndpointConfig,
@@ -2818,19 +3569,20 @@ pub async fn run_batch_operation_with_overrides<FCheckpoint, FProgress>(
     topic_context: Option<&str>,
     effective_glossary_override: Option<&BTreeMap<String, String>>,
     effective_address_override: Option<AddressForm>,
-) -> Result<()>
+) -> Result<LlmRunStats>
 where
     FCheckpoint: FnMut(&SubtitleProject) -> Result<()>,
     FProgress: FnMut(f64, String),
 {
+    let mut run_stats = LlmRunStats::default();
     if project.cues.is_empty() {
-        return Ok(());
+        return Ok(run_stats);
     }
 
     let _validated_url =
         validate_translation_base_url(&endpoint.base_url, endpoint_has_api_key(endpoint))?;
 
-    let batch_size = endpoint.batch_size.clamp(1, 50) as usize;
+    let batch_size = effective_batch_size(endpoint);
     let total_batches = project.cues.len().div_ceil(batch_size);
 
     let effective_source_lang = if project
@@ -2916,6 +3668,7 @@ where
     }
 
     let mut entity_memory: Vec<String> = Vec::new();
+    let mut all_fallback_ids: HashSet<u32> = HashSet::new();
 
     for batch_idx in 0..total_batches {
         if cancel_flag.load(Ordering::SeqCst) {
@@ -2992,10 +3745,12 @@ where
             &[]
         };
 
-        let batch_results = translate_slice_with_subdivision(
+        let slice_res = translate_slice_with_subdivision(
             &client,
             endpoint,
             operation,
+            effective_source_lang,
+            &project.options.target_language,
             project.options.correct_source_asr,
             remove_fillers,
             &rules,
@@ -3006,9 +3761,24 @@ where
             cancel_flag,
         )
         .await?;
+        accumulate_token_usage(&mut run_stats.usage, &slice_res.stats.usage);
+        run_stats.subdivision_retries = run_stats
+            .subdivision_retries
+            .saturating_add(slice_res.stats.subdivision_retries);
+        let batch_results = slice_res.map;
+        let batch_fallbacks = slice_res.fallback_ids;
+        all_fallback_ids.extend(batch_fallbacks.iter().copied());
 
         for &idx in &target_indices {
             let cue = &mut project.cues[idx];
+            if batch_fallbacks.contains(&cue.id) {
+                if operation != BatchOperation::CondenseCps {
+                    cue.translated_text = cue.source_text.clone();
+                }
+                segmenter::compute_cue_metrics(cue, &rules);
+                push_warning_unique(cue, TRANSLATION_FALLBACK_WARNING);
+                continue;
+            }
             if let Some(parsed) = batch_results.get(&cue.id) {
                 if operation == BatchOperation::Translate && project.options.correct_source_asr {
                     if let Some(src) = &parsed.source {
@@ -3122,7 +3892,7 @@ where
             | shift_trailing_orphan_starters_inner(&mut project.cues, &rules)
         {
             for cue in &mut project.cues {
-                if !cue.translated_text.trim().is_empty() {
+                if !all_fallback_ids.contains(&cue.id) && !cue.translated_text.trim().is_empty() {
                     cue.translated_variants
                         .insert(active_style, cue.translated_text.clone());
                 }
@@ -3131,12 +3901,19 @@ where
         }
         if fix_cross_cue_sentence_capitalization(&mut project.cues) {
             for cue in &mut project.cues {
-                if !cue.translated_text.trim().is_empty() {
+                if !all_fallback_ids.contains(&cue.id) && !cue.translated_text.trim().is_empty() {
                     cue.translated_variants
                         .insert(active_style, cue.translated_text.clone());
                 }
             }
             post_pass_changed = true;
+        }
+        if !all_fallback_ids.is_empty() {
+            for cue in &mut project.cues {
+                if all_fallback_ids.contains(&cue.id) {
+                    push_warning_unique(cue, TRANSLATION_FALLBACK_WARNING);
+                }
+            }
         }
         let timing_snapshot: Vec<(u64, u64)> = project
             .cues
@@ -3158,7 +3935,73 @@ where
         }
     }
 
-    Ok(())
+    Ok(run_stats)
+}
+
+/// Runs the ID-locked overlapping context-window batch protocol across `project.cues`
+/// with optional transient merged glossary and inferred `AddressForm` overrides.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_batch_operation_with_overrides<FCheckpoint, FProgress>(
+    project: &mut SubtitleProject,
+    operation: BatchOperation,
+    endpoint: &LlmEndpointConfig,
+    cancel_flag: &Arc<AtomicBool>,
+    on_checkpoint: FCheckpoint,
+    on_progress: FProgress,
+    remove_fillers: bool,
+    topic_context: Option<&str>,
+    effective_glossary_override: Option<&BTreeMap<String, String>>,
+    effective_address_override: Option<AddressForm>,
+) -> Result<()>
+where
+    FCheckpoint: FnMut(&SubtitleProject) -> Result<()>,
+    FProgress: FnMut(f64, String),
+{
+    run_batch_operation_with_overrides_and_stats(
+        project,
+        operation,
+        endpoint,
+        cancel_flag,
+        on_checkpoint,
+        on_progress,
+        remove_fillers,
+        topic_context,
+        effective_glossary_override,
+        effective_address_override,
+    )
+    .await
+    .map(|_| ())
+}
+
+/// Runs the ID-locked overlapping context-window batch protocol across `project.cues`,
+/// returning accumulated `LlmRunStats` (token usage + real subdivision retries).
+pub async fn run_batch_operation_with_stats<FCheckpoint, FProgress>(
+    project: &mut SubtitleProject,
+    operation: BatchOperation,
+    endpoint: &LlmEndpointConfig,
+    cancel_flag: &Arc<AtomicBool>,
+    on_checkpoint: FCheckpoint,
+    on_progress: FProgress,
+) -> Result<LlmRunStats>
+where
+    FCheckpoint: FnMut(&SubtitleProject) -> Result<()>,
+    FProgress: FnMut(f64, String),
+{
+    let remove_fillers = project.options.remove_fillers;
+    let topic_context = project.topic_context.clone();
+    run_batch_operation_with_overrides_and_stats(
+        project,
+        operation,
+        endpoint,
+        cancel_flag,
+        on_checkpoint,
+        on_progress,
+        remove_fillers,
+        topic_context.as_deref(),
+        None,
+        None,
+    )
+    .await
 }
 
 /// Runs the ID-locked overlapping context-window batch protocol across `project.cues`.
@@ -3176,17 +4019,37 @@ where
     FCheckpoint: FnMut(&SubtitleProject) -> Result<()>,
     FProgress: FnMut(f64, String),
 {
-    let remove_fillers = project.options.remove_fillers;
-    let topic_context = project.topic_context.clone();
-    run_batch_operation_with_options(
+    run_batch_operation_with_stats(
         project,
         operation,
         endpoint,
         cancel_flag,
         on_checkpoint,
         on_progress,
-        remove_fillers,
-        topic_context.as_deref(),
+    )
+    .await
+    .map(|_| ())
+}
+
+/// Translates `project.cues` using the configured LLM endpoint and returns `LlmRunStats`.
+pub async fn translate_cues_with_stats<FCheckpoint, FProgress>(
+    project: &mut SubtitleProject,
+    endpoint: &LlmEndpointConfig,
+    cancel_flag: &Arc<AtomicBool>,
+    on_checkpoint: FCheckpoint,
+    on_progress: FProgress,
+) -> Result<LlmRunStats>
+where
+    FCheckpoint: FnMut(&SubtitleProject) -> Result<()>,
+    FProgress: FnMut(f64, String),
+{
+    run_batch_operation_with_stats(
+        project,
+        BatchOperation::Translate,
+        endpoint,
+        cancel_flag,
+        on_checkpoint,
+        on_progress,
     )
     .await
 }
@@ -3214,6 +4077,29 @@ where
     .await
 }
 
+/// Polishes Serbian ASR cues in `project.cues` using the configured LLM endpoint and returns `LlmRunStats`.
+pub async fn polish_serbian_cues_with_stats<FCheckpoint, FProgress>(
+    project: &mut SubtitleProject,
+    endpoint: &LlmEndpointConfig,
+    cancel_flag: &Arc<AtomicBool>,
+    on_checkpoint: FCheckpoint,
+    on_progress: FProgress,
+) -> Result<LlmRunStats>
+where
+    FCheckpoint: FnMut(&SubtitleProject) -> Result<()>,
+    FProgress: FnMut(f64, String),
+{
+    run_batch_operation_with_stats(
+        project,
+        BatchOperation::PolishSerbian,
+        endpoint,
+        cancel_flag,
+        on_checkpoint,
+        on_progress,
+    )
+    .await
+}
+
 /// Polishes Serbian ASR cues in `project.cues` using the configured LLM endpoint.
 pub async fn polish_serbian_cues<FCheckpoint, FProgress>(
     project: &mut SubtitleProject,
@@ -3229,6 +4115,29 @@ where
     run_batch_operation(
         project,
         BatchOperation::PolishSerbian,
+        endpoint,
+        cancel_flag,
+        on_checkpoint,
+        on_progress,
+    )
+    .await
+}
+
+/// Condenses cues that exceed CPS or line-length limits and returns `LlmRunStats`.
+pub async fn condense_cps_cues_with_stats<FCheckpoint, FProgress>(
+    project: &mut SubtitleProject,
+    endpoint: &LlmEndpointConfig,
+    cancel_flag: &Arc<AtomicBool>,
+    on_checkpoint: FCheckpoint,
+    on_progress: FProgress,
+) -> Result<LlmRunStats>
+where
+    FCheckpoint: FnMut(&SubtitleProject) -> Result<()>,
+    FProgress: FnMut(f64, String),
+{
+    run_batch_operation_with_stats(
+        project,
+        BatchOperation::CondenseCps,
         endpoint,
         cancel_flag,
         on_checkpoint,
@@ -3292,6 +4201,8 @@ mod tests {
                     translated_variants: BTreeMap::new(),
                     cps: 11.0,
                     warnings: vec![],
+                    asr_confidence: None,
+                    low_confidence_words: Vec::new(),
                 },
                 SubtitleCue {
                     id: 2,
@@ -3302,6 +4213,8 @@ mod tests {
                     translated_variants: BTreeMap::new(),
                     cps: 10.0,
                     warnings: vec![],
+                    asr_confidence: None,
+                    low_confidence_words: Vec::new(),
                 },
                 SubtitleCue {
                     id: 3,
@@ -3312,6 +4225,8 @@ mod tests {
                     translated_variants: BTreeMap::new(),
                     cps: 15.0,
                     warnings: vec![],
+                    asr_confidence: None,
+                    low_confidence_words: Vec::new(),
                 },
                 SubtitleCue {
                     id: 4,
@@ -3322,6 +4237,8 @@ mod tests {
                     translated_variants: BTreeMap::new(),
                     cps: 11.5,
                     warnings: vec![],
+                    asr_confidence: None,
+                    low_confidence_words: Vec::new(),
                 },
             ],
             phase: JobPhase::Translating,
@@ -3331,6 +4248,8 @@ mod tests {
             timeline_clips: Vec::new(),
             error_message: None,
             updated_at: "2026-11-22T18:00:00Z".to_string(),
+            last_usage: None,
+            matched_global_glossary_pack: None,
         }
     }
 
@@ -3452,6 +4371,7 @@ mod tests {
             model: "test-model".to_string(),
             api_key: Some("test-key".to_string()),
             batch_size: 2, // 4 cues -> 2 batches of 2 cues
+            ..Default::default()
         };
         let cancel = Arc::new(AtomicBool::new(false));
         let mut checkpoints_saved = 0usize;
@@ -3516,6 +4436,7 @@ mod tests {
             model: "test-model".to_string(),
             api_key: None,
             batch_size: 2,
+            ..Default::default()
         };
         let cancel = Arc::new(AtomicBool::new(false));
         let mut progress_calls = 0usize;
@@ -3568,6 +4489,7 @@ mod tests {
             model: "local-llm".to_string(),
             api_key: None,
             batch_size: 25,
+            ..Default::default()
         };
         let local_rf =
             build_response_format(&local_ep, &[1, 2], false, BatchOperation::Translate).unwrap();
@@ -3602,6 +4524,7 @@ mod tests {
             model: "deepseek-chat".to_string(),
             api_key: Some("k".to_string()),
             batch_size: 25,
+            ..Default::default()
         };
         let cloud_rf =
             build_response_format(&cloud_ep, &[1, 2], true, BatchOperation::Translate).unwrap();
@@ -3695,6 +4618,7 @@ mod tests {
             model: "test-model".to_string(),
             api_key: Some("test-key".to_string()),
             batch_size: 2,
+            ..Default::default()
         };
         let cancel = Arc::new(AtomicBool::new(false));
         let mut checkpoints = 0usize;
@@ -3835,6 +4759,8 @@ mod tests {
                     translated_variants: BTreeMap::new(),
                     cps: 16.0,
                     warnings: vec![],
+                    asr_confidence: None,
+                    low_confidence_words: Vec::new(),
                 },
                 SubtitleCue {
                     id: 2,
@@ -3845,6 +4771,8 @@ mod tests {
                     translated_variants: BTreeMap::new(),
                     cps: 8.0,
                     warnings: vec![],
+                    asr_confidence: None,
+                    low_confidence_words: Vec::new(),
                 },
             ],
             phase: JobPhase::Translating,
@@ -3854,6 +4782,8 @@ mod tests {
             timeline_clips: Vec::new(),
             error_message: None,
             updated_at: "2026-11-22T22:00:00Z".to_string(),
+            last_usage: None,
+            matched_global_glossary_pack: None,
         };
 
         let endpoint = LlmEndpointConfig {
@@ -3861,6 +4791,7 @@ mod tests {
             model: "local-llm".to_string(),
             api_key: None,
             batch_size: 25,
+            ..Default::default()
         };
         let cancel = Arc::new(AtomicBool::new(false));
         let mut checkpoints = 0usize;
@@ -4207,6 +5138,7 @@ mod tests {
             model: "mock-model".to_string(),
             api_key: None,
             batch_size: 10,
+            ..Default::default()
         };
         let cancel = Arc::new(AtomicBool::new(false));
 
@@ -4308,6 +5240,7 @@ mod tests {
             model: "m".to_string(),
             api_key: Some("k".to_string()),
             batch_size: 10,
+            ..Default::default()
         };
         let evil_rf = build_response_format(&evil_ep, &[1], false, BatchOperation::Translate).unwrap();
         assert_eq!(evil_rf["type"], "json_object");
@@ -4430,6 +5363,7 @@ mod tests {
             model: "test-model".to_string(),
             api_key: Some("sk-supersecret987654321".to_string()),
             batch_size: 5,
+            ..Default::default()
         };
         let cancel = Arc::new(AtomicBool::new(false));
 
@@ -4576,6 +5510,8 @@ mod tests {
                 translated_variants: BTreeMap::new(),
                 cps: 8.0,
                 warnings: vec![],
+                asr_confidence: None,
+                low_confidence_words: Vec::new(),
             },
             SubtitleCue {
                 id: 2,
@@ -4586,6 +5522,8 @@ mod tests {
                 translated_variants: BTreeMap::new(),
                 cps: 0.0,
                 warnings: vec![],
+                asr_confidence: None,
+                low_confidence_words: Vec::new(),
             },
             SubtitleCue {
                 id: 3,
@@ -4596,6 +5534,8 @@ mod tests {
                 translated_variants: BTreeMap::new(),
                 cps: 0.0,
                 warnings: vec![],
+                asr_confidence: None,
+                low_confidence_words: Vec::new(),
             },
             SubtitleCue {
                 id: 4,
@@ -4606,6 +5546,8 @@ mod tests {
                 translated_variants: BTreeMap::new(),
                 cps: 12.9,
                 warnings: vec![],
+                asr_confidence: None,
+                low_confidence_words: Vec::new(),
             },
         ];
         prune_empty_filler_cues(&mut cues);
@@ -4625,6 +5567,8 @@ mod tests {
             translated_variants: BTreeMap::new(),
             cps: 0.0,
             warnings: vec![],
+            asr_confidence: None,
+            low_confidence_words: Vec::new(),
         }];
         prune_empty_filler_cues(&mut single_filler);
         assert!(single_filler.is_empty());
@@ -4706,6 +5650,8 @@ mod tests {
                 translated_variants: BTreeMap::new(),
                 cps: 10.0,
                 warnings: vec![],
+                asr_confidence: None,
+                low_confidence_words: Vec::new(),
             },
             SubtitleCue {
                 id: 2,
@@ -4716,6 +5662,8 @@ mod tests {
                 translated_variants: BTreeMap::new(),
                 cps: 11.0,
                 warnings: vec![],
+                asr_confidence: None,
+                low_confidence_words: Vec::new(),
             },
             SubtitleCue {
                 id: 3,
@@ -4726,6 +5674,8 @@ mod tests {
                 translated_variants: BTreeMap::new(),
                 cps: 11.0,
                 warnings: vec![],
+                asr_confidence: None,
+                low_confidence_words: Vec::new(),
             },
         ];
 
@@ -4734,6 +5684,7 @@ mod tests {
             model: "local-llm".to_string(),
             api_key: None,
             batch_size: 10,
+            ..Default::default()
         };
         let cancel = Arc::new(AtomicBool::new(false));
         let mut checkpoints = 0usize;
@@ -4791,6 +5742,8 @@ mod tests {
                 translated_variants: BTreeMap::new(),
                 cps: 6.0,
                 warnings: vec![],
+                asr_confidence: None,
+                low_confidence_words: Vec::new(),
             },
             SubtitleCue {
                 id: 2,
@@ -4801,6 +5754,8 @@ mod tests {
                 translated_variants: BTreeMap::new(),
                 cps: 6.0,
                 warnings: vec![],
+                asr_confidence: None,
+                low_confidence_words: Vec::new(),
             },
         ];
 
@@ -4838,6 +5793,8 @@ mod tests {
                 translated_variants: BTreeMap::new(),
                 cps: 10.0,
                 warnings: vec![],
+                asr_confidence: None,
+                low_confidence_words: Vec::new(),
             },
             SubtitleCue {
                 id: 2,
@@ -4848,6 +5805,8 @@ mod tests {
                 translated_variants: BTreeMap::new(),
                 cps: 6.0,
                 warnings: vec![],
+                asr_confidence: None,
+                low_confidence_words: Vec::new(),
             },
         ];
         shift_trailing_orphan_starters(&mut comma_cues, &rules);
@@ -4866,6 +5825,8 @@ mod tests {
                 translated_variants: BTreeMap::new(),
                 cps: 10.0,
                 warnings: vec![],
+                asr_confidence: None,
+                low_confidence_words: Vec::new(),
             },
             SubtitleCue {
                 id: 2,
@@ -4876,6 +5837,8 @@ mod tests {
                 translated_variants: BTreeMap::new(),
                 cps: 11.0,
                 warnings: vec![],
+                asr_confidence: None,
+                low_confidence_words: Vec::new(),
             },
         ];
         shift_trailing_orphan_starters(&mut vocative, &rules);
@@ -4893,6 +5856,8 @@ mod tests {
                 translated_variants: BTreeMap::new(),
                 cps: 12.0,
                 warnings: vec![],
+                asr_confidence: None,
+                low_confidence_words: Vec::new(),
             },
             SubtitleCue {
                 id: 2,
@@ -4903,6 +5868,8 @@ mod tests {
                 translated_variants: BTreeMap::new(),
                 cps: 7.0,
                 warnings: vec![],
+                asr_confidence: None,
+                low_confidence_words: Vec::new(),
             },
             SubtitleCue {
                 id: 3,
@@ -4913,6 +5880,8 @@ mod tests {
                 translated_variants: BTreeMap::new(),
                 cps: 8.0,
                 warnings: vec![],
+                asr_confidence: None,
+                low_confidence_words: Vec::new(),
             },
         ];
         shift_trailing_orphan_starters(&mut abbrev_and_pause, &rules);
@@ -4941,6 +5910,8 @@ mod tests {
                 translated_variants: BTreeMap::new(),
                 cps: 9.0,
                 warnings: vec![],
+                asr_confidence: None,
+                low_confidence_words: Vec::new(),
             },
             SubtitleCue {
                 id: 2,
@@ -4951,6 +5922,8 @@ mod tests {
                 translated_variants: BTreeMap::new(),
                 cps: 13.0,
                 warnings: vec![],
+                asr_confidence: None,
+                low_confidence_words: Vec::new(),
             },
         ];
         shift_trailing_orphan_starters(&mut full_next, &reels_rules);
@@ -5086,6 +6059,7 @@ mod tests {
             model: "local-llm".to_string(),
             api_key: None,
             batch_size: 25,
+            ..Default::default()
         };
         let cancel = Arc::new(AtomicBool::new(false));
 
@@ -5131,6 +6105,7 @@ mod tests {
             model: "llama3".to_string(),
             api_key: Some("sk-secret123456".to_string()),
             batch_size: 25,
+            ..Default::default()
         };
         assert!(
             classify_media_topic(&bad_ep, "Test snippet", Some("en"), &cancel)
@@ -5250,6 +6225,7 @@ mod tests {
             model: "local-llm".to_string(),
             api_key: None,
             batch_size: 2,
+            ..Default::default()
         };
         let cancel = Arc::new(AtomicBool::new(false));
 
@@ -5461,6 +6437,8 @@ mod tests {
             translated_variants: BTreeMap::new(),
             cps: 10.0,
             warnings: vec![],
+            asr_confidence: None,
+            low_confidence_words: Vec::new(),
         };
 
         for (prefix, dangling, tail) in [
@@ -5510,6 +6488,8 @@ mod tests {
             translated_variants: BTreeMap::new(),
             cps: 10.0,
             warnings: vec![],
+            asr_confidence: None,
+            low_confidence_words: Vec::new(),
         };
 
         // 1. Single post-comma orphan shifts across 1000ms gap when next cue starts lowercase
@@ -5571,6 +6551,8 @@ mod tests {
             translated_variants: BTreeMap::new(),
             cps: 10.0,
             warnings: vec![],
+            asr_confidence: None,
+            low_confidence_words: Vec::new(),
         };
 
         let mut cues = vec![
@@ -5670,6 +6652,8 @@ mod tests {
             translated_variants: BTreeMap::new(),
             cps: 10.0,
             warnings: vec![],
+            asr_confidence: None,
+            low_confidence_words: Vec::new(),
         };
 
         let mut latin = vec![
@@ -5723,6 +6707,8 @@ mod tests {
             translated_variants: BTreeMap::new(),
             cps: 10.0,
             warnings: vec![],
+            asr_confidence: None,
+            low_confidence_words: Vec::new(),
         };
 
         let cues = vec![
@@ -5836,6 +6822,8 @@ mod tests {
                     translated_variants: BTreeMap::new(),
                     cps: 10.0,
                     warnings: vec![],
+                    asr_confidence: None,
+                    low_confidence_words: Vec::new(),
                 },
                 SubtitleCue {
                     id: (i * 2 + 2) as u32,
@@ -5846,6 +6834,8 @@ mod tests {
                     translated_variants: BTreeMap::new(),
                     cps: 10.0,
                     warnings: vec![],
+                    asr_confidence: None,
+                    low_confidence_words: Vec::new(),
                 },
             ];
             shift_trailing_orphan_starters(&mut cues, &rules);
@@ -5867,6 +6857,8 @@ mod tests {
             translated_variants: BTreeMap::new(),
             cps: 10.0,
             warnings: vec![],
+            asr_confidence: None,
+            low_confidence_words: Vec::new(),
         };
 
         // 1. Mid-sentence and lowercase dialogue dashes must be stripped; genuine turn dashes remain
@@ -5925,6 +6917,547 @@ mod tests {
         assert_eq!(
             dup_cues[3].translated_text.replace('\n', " "),
             "Tako da krećemo odmah."
+        );
+    }
+
+    #[test]
+    fn parses_openai_openrouter_and_anthropic_usage_and_blocks() {
+        // OpenAI prompt_tokens_details.cached_tokens
+        let openai_body = serde_json::json!({
+            "choices": [{ "message": { "role": "assistant", "content": "{\"1\":\"Zdravo\"}" } }],
+            "usage": {
+                "prompt_tokens": 500,
+                "completion_tokens": 120,
+                "prompt_tokens_details": { "cached_tokens": 300 }
+            }
+        })
+        .to_string();
+        let (text, usage) = parse_openai_chat_response(&openai_body).unwrap();
+        assert_eq!(text, "{\"1\":\"Zdravo\"}");
+        assert_eq!(
+            usage,
+            TokenUsage {
+                input_tokens: 500,
+                cached_input_tokens: 300,
+                output_tokens: 120,
+                reported_cost_usd: None,
+            }
+        );
+
+        // DeepSeek prompt_cache_hit_tokens + OpenRouter usage.cost
+        let openrouter_body = serde_json::json!({
+            "choices": [{ "message": { "role": "assistant", "content": "ok" } }],
+            "usage": {
+                "prompt_tokens": 1000,
+                "completion_tokens": 250,
+                "prompt_cache_hit_tokens": 600,
+                "cost": 0.0042
+            }
+        })
+        .to_string();
+        let (_, or_usage) = parse_openai_chat_response(&openrouter_body).unwrap();
+        assert_eq!(or_usage.input_tokens, 1000);
+        assert_eq!(or_usage.cached_input_tokens, 600);
+        assert_eq!(or_usage.output_tokens, 250);
+        assert_eq!(or_usage.reported_cost_usd, Some(0.0042));
+
+        // Negative OpenRouter cost is ignored
+        let neg_cost = serde_json::json!({
+            "choices": [{ "message": { "role": "assistant", "content": "ok" } }],
+            "usage": { "prompt_tokens": 10, "completion_tokens": 5, "cost": -1.0 }
+        })
+        .to_string();
+        assert_eq!(
+            parse_openai_chat_response(&neg_cost)
+                .unwrap()
+                .1
+                .reported_cost_usd,
+            None
+        );
+
+        // Anthropic joins all type == "text" blocks and ignores non-text blocks
+        let ant_body = serde_json::json!({
+            "content": [
+                { "type": "thinking", "thinking": "internal" },
+                { "type": "text", "text": "{\"1\": \"Dobro " },
+                { "type": "text", "text": "jutro.\"}" }
+            ],
+            "usage": {
+                "input_tokens": 200,
+                "cache_read_input_tokens": 800,
+                "output_tokens": 90
+            }
+        })
+        .to_string();
+        let (ant_text, ant_usage) = parse_anthropic_messages_response(&ant_body).unwrap();
+        assert_eq!(ant_text, "{\"1\": \"Dobro jutro.\"}");
+        assert_eq!(
+            ant_usage,
+            TokenUsage {
+                input_tokens: 1000, // 200 uncached + 800 cache_read
+                cached_input_tokens: 800,
+                output_tokens: 90,
+                reported_cost_usd: None,
+            }
+        );
+
+        // Anthropic without any text block returns Err
+        let no_text = serde_json::json!({
+            "content": [{ "type": "thinking", "thinking": "only thought" }]
+        })
+        .to_string();
+        assert!(parse_anthropic_messages_response(&no_text).is_err());
+
+        // Usage accumulation sums tokens & finite reported costs
+        let mut total = TokenUsage::default();
+        accumulate_token_usage(&mut total, &or_usage);
+        accumulate_token_usage(&mut total, &ant_usage);
+        assert_eq!(total.input_tokens, 2000);
+        assert_eq!(total.cached_input_tokens, 1400);
+        assert_eq!(total.output_tokens, 340);
+        assert_eq!(total.reported_cost_usd, Some(0.0042));
+    }
+
+    #[tokio::test]
+    async fn anthropic_messages_wire_protocol_sends_headers_and_body_correctly() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured = Arc::new(std::sync::Mutex::new((String::new(), String::new())));
+        let captured_clone = Arc::clone(&captured);
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 32768];
+            let mut total_read = 0usize;
+            let mut header_end = None;
+            let mut content_len = 0usize;
+            loop {
+                let n = sock.read(&mut buf[total_read..]).await.unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                total_read += n;
+                let s = String::from_utf8_lossy(&buf[..total_read]);
+                if header_end.is_none() {
+                    if let Some(pos) = s.find("\r\n\r\n") {
+                        header_end = Some(pos + 4);
+                        for line in s[..pos].lines() {
+                            if let Some(v) =
+                                line.to_ascii_lowercase().strip_prefix("content-length:")
+                            {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                }
+                if let Some(h_end) = header_end {
+                    if total_read >= h_end + content_len {
+                        break;
+                    }
+                }
+            }
+            let req_str = String::from_utf8_lossy(&buf[..total_read]).to_string();
+            let (head, body) = req_str.split_once("\r\n\r\n").unwrap_or((&req_str, ""));
+            *captured_clone.lock().unwrap() = (head.to_string(), body.to_string());
+
+            let resp_body = serde_json::json!({
+                "content": [
+                    { "type": "text", "text": "{\"1\":\"Dobro jutro svima.\"}" }
+                ],
+                "usage": {
+                    "input_tokens": 150,
+                    "cache_read_input_tokens": 50,
+                    "output_tokens": 40
+                }
+            })
+            .to_string();
+            let http_resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                resp_body.len(),
+                resp_body
+            );
+            let _ = sock.write_all(http_resp.as_bytes()).await;
+        });
+
+        let mut project = sample_project(SerbianScript::Latin);
+        project.cues.truncate(1);
+        let endpoint = LlmEndpointConfig {
+            base_url: format!("http://127.0.0.1:{}/v1", addr.port()),
+            model: "claude-sonnet-4-5".to_string(),
+            api_key: Some("sk-ant-testkey123456789".to_string()),
+            batch_size: 5,
+            protocol: LlmWireProtocol::AnthropicMessages,
+            extra_headers: vec![
+                ("X-Title".to_string(), "EasySRT Studio".to_string()),
+                ("x-api-key".to_string(), "must-not-override".to_string()),
+            ],
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let stats = translate_cues_with_stats(
+            &mut project,
+            &endpoint,
+            &cancel,
+            |_| Ok(()),
+            |_, _| {},
+        )
+        .await
+        .unwrap();
+
+        server.await.unwrap();
+
+        assert_eq!(project.cues[0].translated_text, "Dobro jutro svima.");
+        assert_eq!(stats.usage.input_tokens, 200);
+        assert_eq!(stats.usage.cached_input_tokens, 50);
+        assert_eq!(stats.usage.output_tokens, 40);
+        assert_eq!(stats.subdivision_retries, 0);
+
+        let (head, body) = captured.lock().unwrap().clone();
+        let head_lower = head.to_ascii_lowercase();
+        assert!(head.starts_with("POST /v1/messages "), "head: {head}");
+        assert!(head_lower.contains("x-api-key: sk-ant-testkey123456789"));
+        assert!(!head_lower.contains("must-not-override"));
+        assert!(head_lower.contains("anthropic-version: 2023-06-01"));
+        assert!(head_lower.contains("x-title: easysrt studio"));
+        assert!(!head_lower.contains("authorization: bearer"));
+
+        let req_json: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(req_json["model"], "claude-sonnet-4-5");
+        assert_eq!(req_json["max_tokens"], 4096);
+        assert!((req_json["temperature"].as_f64().unwrap() - 0.2).abs() < 1e-4);
+        assert!(req_json["system"].as_str().is_some_and(|s| !s.is_empty()));
+        assert_eq!(req_json["messages"][0]["role"], "user");
+        assert!(req_json.get("response_format").is_none());
+    }
+
+    #[test]
+    fn effective_batch_size_caps_local_llama_to_12_and_cloud_to_50() {
+        let local_high = LlmEndpointConfig {
+            base_url: "http://127.0.0.1:8080/v1".to_string(),
+            batch_size: 25,
+            ..Default::default()
+        };
+        assert_eq!(effective_batch_size(&local_high), 12);
+
+        let localhost_zero = LlmEndpointConfig {
+            base_url: "http://localhost:8080/v1".to_string(),
+            batch_size: 0,
+            ..Default::default()
+        };
+        assert_eq!(effective_batch_size(&localhost_zero), 1);
+
+        let cloud_25 = LlmEndpointConfig {
+            base_url: "https://api.deepseek.com/v1".to_string(),
+            batch_size: 25,
+            ..Default::default()
+        };
+        assert_eq!(effective_batch_size(&cloud_25), 25);
+
+        let cloud_high = LlmEndpointConfig {
+            base_url: "https://api.openai.com/v1".to_string(),
+            batch_size: 99,
+            ..Default::default()
+        };
+        assert_eq!(effective_batch_size(&cloud_high), 50);
+    }
+
+    #[test]
+    fn salvages_truncated_json_map_with_escapes_and_dual_column_objects() {
+        let sources = BTreeMap::from([
+            (494, "Line one"),
+            (495, "Line \"quoted\""),
+            (496, "Line three"),
+            (497, "Line four truncated"),
+        ]);
+
+        // 1. Mid-word truncation with escaped quote, backslash, and Cyrillic text
+        let raw_flat = "<think>Thinking...</think>\n```json\n{\"494\": \"Prvi \\\"red\\\" i crta \\\\ ovde.\", \"495\": \"Drugi red\\nna kratko.\", \"999\": \"Ignored\", \"497\": \"... i to m";
+        let rescued = salvage_truncated_json_map(raw_flat, &[494, 495, 496, 497], true, &sources);
+        assert_eq!(
+            rescued.get(&494).map(|v| v.text.as_str()),
+            Some("Prvi \"red\" i crta \\ ovde.")
+        );
+        assert_eq!(
+            rescued.get(&495).map(|v| v.text.as_str()),
+            Some("Drugi red na kratko.")
+        );
+        assert!(!rescued.contains_key(&999));
+        assert!(!rescued.contains_key(&496));
+        assert!(!rescued.contains_key(&497));
+
+        // 2. Dual-column objects before truncation inside cue 496
+        let raw_dual = "{\"494\": {\"source\": \"Line one fixed\", \"text\": \"Prvi red\"}, \"495\": {\"source\": \"Line \\\"quoted\\\"\", \"text\": \"Drugi \\\"red\\\"\"}, \"496\": {\"source\": \"Partial";
+        let rescued_dual =
+            salvage_truncated_json_map(raw_dual, &[494, 495, 496], true, &sources);
+        assert_eq!(rescued_dual.len(), 2);
+        assert_eq!(
+            rescued_dual.get(&494).and_then(|v| v.source.as_deref()),
+            Some("Line one fixed")
+        );
+        assert_eq!(
+            rescued_dual.get(&495).map(|v| v.text.as_str()),
+            Some("Drugi \"red\"")
+        );
+        assert!(!rescued_dual.contains_key(&496));
+    }
+
+    #[tokio::test]
+    async fn bug1_salvages_missing_ids_falls_back_to_plaintext_and_marks_translation_fallback() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen_requests = Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+        let seen_clone = Arc::clone(&seen_requests);
+        let call_counter = Arc::new(AtomicUsize::new(0));
+        let counter_clone = Arc::clone(&call_counter);
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let idx = counter_clone.fetch_add(1, Ordering::SeqCst);
+                let seen_inner = Arc::clone(&seen_clone);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 32768];
+                    let mut total_read = 0usize;
+                    let mut header_end = None;
+                    let mut content_len = 0usize;
+                    loop {
+                        let n = sock.read(&mut buf[total_read..]).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        total_read += n;
+                        let s = String::from_utf8_lossy(&buf[..total_read]);
+                        if header_end.is_none() {
+                            if let Some(pos) = s.find("\r\n\r\n") {
+                                header_end = Some(pos + 4);
+                                for line in s[..pos].lines() {
+                                    if let Some(v) =
+                                        line.to_ascii_lowercase().strip_prefix("content-length:")
+                                    {
+                                        content_len = v.trim().parse().unwrap_or(0);
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(h_end) = header_end {
+                            if total_read >= h_end + content_len {
+                                break;
+                            }
+                        }
+                    }
+                    let req_str = String::from_utf8_lossy(&buf[..total_read]);
+                    let body = req_str.split("\r\n\r\n").nth(1).unwrap_or("{}");
+                    let req_json: serde_json::Value =
+                        serde_json::from_str(body).unwrap_or_default();
+                    seen_inner.lock().unwrap().push(req_json.clone());
+
+                    let (status, resp_body) = match idx {
+                        // Call 0: batch [1, 2, 3] truncated after cue 1!
+                        0 => (
+                            "200 OK",
+                            serde_json::json!({
+                                "choices": [{ "message": { "role": "assistant", "content": "{\"1\": \"Dobro jutro svima.\", \"2\": \"Dobrodoš" } }],
+                                "usage": { "prompt_tokens": 100, "completion_tokens": 20 }
+                            })
+                            .to_string(),
+                        ),
+                        // Call 1: retry batch [2, 3] (cue 1 must NOT be re-sent!) -> fail JSON so it subdivides
+                        1 => (
+                            "200 OK",
+                            serde_json::json!({
+                                "choices": [{ "message": { "role": "assistant", "content": "not json at all" } }],
+                                "usage": { "prompt_tokens": 60, "completion_tokens": 10 }
+                            })
+                            .to_string(),
+                        ),
+                        // Calls 2 & 3: cue 2 fails JSON twice -> triggers plain-text fallback on Call 4
+                        2 | 3 => (
+                            "200 OK",
+                            serde_json::json!({
+                                "choices": [{ "message": { "role": "assistant", "content": "{broken" } }],
+                                "usage": { "prompt_tokens": 30, "completion_tokens": 5 }
+                            })
+                            .to_string(),
+                        ),
+                        // Call 4: cue 2 plain-text fallback succeeds!
+                        4 => (
+                            "200 OK",
+                            serde_json::json!({
+                                "choices": [{ "message": { "role": "assistant", "content": "\"Dobrodošli u Beograd.\"" } }],
+                                "usage": { "prompt_tokens": 20, "completion_tokens": 8 }
+                            })
+                            .to_string(),
+                        ),
+                        // Calls 5 & 6: cue 3 fails JSON twice -> triggers plain-text fallback on Call 7
+                        5 | 6 => (
+                            "200 OK",
+                            serde_json::json!({
+                                "choices": [{ "message": { "role": "assistant", "content": "{broken" } }],
+                                "usage": { "prompt_tokens": 30, "completion_tokens": 5 }
+                            })
+                            .to_string(),
+                        ),
+                        // Call 7: cue 3 plain-text fallback returns HTTP 500 -> preserve source + "translation_fallback"
+                        _ => (
+                            "500 Internal Server Error",
+                            "{\"error\":\"transient crash\"}".to_string(),
+                        ),
+                    };
+
+                    let http_resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp_body.len(),
+                        resp_body
+                    );
+                    let _ = sock.write_all(http_resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let mut project = sample_project(SerbianScript::Latin);
+        project.cues.truncate(3);
+        let original_cue3 = project.cues[2].source_text.clone();
+        let endpoint = LlmEndpointConfig {
+            base_url: format!("http://127.0.0.1:{}/v1", addr.port()),
+            model: "local-llm".to_string(),
+            api_key: None,
+            batch_size: 3,
+            ..Default::default()
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let stats = translate_cues_with_stats(
+            &mut project,
+            &endpoint,
+            &cancel,
+            |_| Ok(()),
+            |_, _| {},
+        )
+        .await
+        .unwrap();
+
+        server.abort();
+
+        // Cue 1 rescued from truncated JSON, cue 2 rescued by plain-text fallback, cue 3 preserved with warning
+        assert_eq!(project.cues[0].translated_text, "Dobro jutro svima.");
+        assert_eq!(project.cues[1].translated_text, "Dobrodošli u Beograd.");
+        assert!(!project.cues[1]
+            .warnings
+            .iter()
+            .any(|w| w == "translation_fallback"));
+        assert_eq!(
+            project.cues[2].translated_text.replace('\n', " "),
+            original_cue3
+        );
+        assert!(project.cues[2]
+            .warnings
+            .iter()
+            .any(|w| w == "translation_fallback"));
+        assert!(stats.subdivision_retries >= 2);
+        assert_eq!(stats.usage.input_tokens, 100 + 60 + 30 + 30 + 20 + 30 + 30);
+
+        // Verify Call 1 only re-requested missing IDs [2, 3], NOT salvaged ID 1
+        let reqs = seen_requests.lock().unwrap();
+        let retry_payload: serde_json::Value =
+            serde_json::from_str(reqs[1]["messages"][1]["content"].as_str().unwrap()).unwrap();
+        let retry_ids: Vec<u64> = retry_payload["translate_cues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["id"].as_u64().unwrap())
+            .collect();
+        assert_eq!(retry_ids, vec![2, 3]);
+    }
+
+    #[test]
+    fn issue_11_fillers_polish_agreement_and_accent_aware_asr_prompts() {
+        let glossary = BTreeMap::new();
+        let opts = PromptOptions {
+            formal_style: false,
+            address_form: AddressForm::Auto,
+            remove_fillers: true,
+            topic_context: Some("Basketball press conference"),
+        };
+
+        // 1. Issue #11 fillers present in BOTH SR -> SR and SR -> EN prompts; NO Ekavian leak in SR -> EN
+        let sr_to_sr = build_system_prompt_with_options(
+            BatchOperation::PolishSerbian,
+            "sr",
+            "sr",
+            &glossary,
+            false,
+            &opts,
+        );
+        let sr_to_en = build_system_prompt_with_options(
+            BatchOperation::Translate,
+            "sr",
+            "en",
+            &glossary,
+            false,
+            &opts,
+        );
+
+        for phrase in [
+            "'kako da kažem'",
+            "'da kažem'",
+            "'hoću da kažem'",
+            "'mislim da kažem'",
+            "'u suštini'",
+            "'na neki način'",
+            "'znači'",
+            "'ovaj'",
+            "'onaj'",
+            "'kako se zove'",
+            "'mislim'",
+            "'znate'",
+            "'prosto'",
+            "'rekao bih'",
+            "'nekako'",
+            "'you know'",
+            "'like'",
+            "'I mean'",
+            "'sort of'",
+            "'kind of'",
+            "'basically'",
+            "'um'",
+            "'uh'",
+        ] {
+            assert!(sr_to_sr.contains(phrase), "SR->SR missing filler {phrase}");
+            assert!(sr_to_en.contains(phrase), "SR->EN missing filler {phrase}");
+        }
+        assert!(!sr_to_en.contains("STRICT EKAVIAN"));
+        assert!(!sr_to_en.contains("SERBIAN LINGUISTIC & STYLISTIC RULES"));
+        assert!(sr_to_sr.contains("STRICT EKAVIAN"));
+
+        // Cyrillic entries exist in KNOWN_FILLER_PHRASES and match filler eligibility
+        assert!(KNOWN_FILLER_PHRASES.contains(&&["како", "да", "кажем"][..]));
+        assert!(KNOWN_FILLER_PHRASES.contains(&&["у", "суштини"][..]));
+        assert!(KNOWN_FILLER_PHRASES.contains(&&["на", "неки", "начин"][..]));
+        assert!(is_filler_eligible_source("Значи, како да кажем, у суштини"));
+
+        // 2. PolishSerbian explicitly repairs corrupted Whisper gender/case/number agreement
+        assert!(sr_to_sr.contains("gender/case/number suffixes"));
+        assert!(sr_to_sr.contains("najrođenija") && sr_to_sr.contains("najrođenije"));
+        assert!(sr_to_sr.contains("mnogo utakmice") && sr_to_sr.contains("mnogo utakmica"));
+
+        // 3. Accent-aware correct_source_asr prompt block + no paraphrasing valid speech
+        let en_asr_sr = build_system_prompt_with_options(
+            BatchOperation::Translate,
+            "en",
+            "sr",
+            &glossary,
+            true,
+            &opts,
+        );
+        assert!(en_asr_sr.contains("individuals on Steam"));
+        assert!(en_asr_sr.contains("pious"));
+        assert!(en_asr_sr.contains("Help-wise"));
+        assert!(en_asr_sr.contains("actual wrestling"));
+        assert!(en_asr_sr.contains("Do NOT paraphrase valid speech"));
+        assert!(
+            en_asr_sr.chars().count() < 6_500,
+            "ASR prompt bloated: {} chars",
+            en_asr_sr.chars().count()
         );
     }
 }

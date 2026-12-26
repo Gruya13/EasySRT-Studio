@@ -35,6 +35,166 @@ const DIALOGUE_DASH_MAX_GAP_MS: u64 = 1_500;
 const RAPID_DIALOGUE_PAIR_MAX_GAP_MS: u64 = 500;
 const RAPID_DIALOGUE_TURN_MAX_DURATION_MS: u64 = 2_500;
 
+const LOW_CONFIDENCE_WORD_THRESHOLD: f64 = 0.55;
+const LOW_CONFIDENCE_WARN_MIN_WORD_PROB: f64 = 0.45;
+const LOW_CONFIDENCE_WARN_MEAN_PROB: f64 = 0.68;
+const MAX_LOW_CONFIDENCE_WORDS: usize = 5;
+const LOW_ASR_CONFIDENCE_WARNING: &str = "low_asr_confidence";
+const TRANSLATION_FALLBACK_WARNING: &str = "translation_fallback";
+
+#[derive(Debug, Clone, Default)]
+struct AsrConfidenceStats {
+    prob_sum: f64,
+    prob_count: usize,
+    min_prob: Option<f64>,
+    low_words: Vec<String>,
+}
+
+impl AsrConfidenceStats {
+    fn from_words(words: &[TimedWord]) -> Self {
+        let mut stats = Self::default();
+        let mut seen = std::collections::HashSet::new();
+        for w in words {
+            if !w.probability.is_finite() {
+                continue;
+            }
+            let p = w.probability.clamp(0.0, 1.0);
+            stats.prob_sum += p;
+            stats.prob_count += 1;
+            stats.min_prob = Some(match stats.min_prob {
+                Some(cur) => cur.min(p),
+                None => p,
+            });
+            if p < LOW_CONFIDENCE_WORD_THRESHOLD && stats.low_words.len() < MAX_LOW_CONFIDENCE_WORDS {
+                if let Some(clean) = normalize_low_confidence_word(&w.text) {
+                    let key = clean.to_lowercase();
+                    if seen.insert(key) {
+                        stats.low_words.push(clean);
+                    }
+                }
+            }
+        }
+        stats
+    }
+
+    fn merge(&self, other: &Self) -> Self {
+        let mut low_words = Vec::with_capacity(MAX_LOW_CONFIDENCE_WORDS);
+        let mut seen = std::collections::HashSet::new();
+        for word in self.low_words.iter().chain(other.low_words.iter()) {
+            if low_words.len() >= MAX_LOW_CONFIDENCE_WORDS {
+                break;
+            }
+            let key = word.to_lowercase();
+            if seen.insert(key) {
+                low_words.push(word.clone());
+            }
+        }
+        let min_prob = match (self.min_prob, other.min_prob) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) | (None, Some(a)) => Some(a),
+            (None, None) => None,
+        };
+        Self {
+            prob_sum: self.prob_sum + other.prob_sum,
+            prob_count: self.prob_count + other.prob_count,
+            min_prob,
+            low_words,
+        }
+    }
+
+    fn apply_to_cue(&self, cue: &mut SubtitleCue) {
+        if self.prob_count == 0 {
+            cue.asr_confidence = None;
+            cue.low_confidence_words.clear();
+            cue.warnings.retain(|w| w != LOW_ASR_CONFIDENCE_WARNING);
+            return;
+        }
+        let raw_mean = (self.prob_sum / (self.prob_count as f64)).clamp(0.0, 1.0);
+        let rounded_mean = (raw_mean * 1000.0).round() / 1000.0;
+        cue.asr_confidence = Some(rounded_mean);
+        cue.low_confidence_words = self.low_words.clone();
+
+        let is_low = self
+            .min_prob
+            .is_some_and(|m| m < LOW_CONFIDENCE_WARN_MIN_WORD_PROB)
+            || raw_mean < LOW_CONFIDENCE_WARN_MEAN_PROB;
+        set_warning_flag(&mut cue.warnings, LOW_ASR_CONFIDENCE_WARNING, is_low);
+    }
+}
+
+fn normalize_low_confidence_word(raw: &str) -> Option<String> {
+    let cleaned = raw
+        .trim()
+        .trim_matches(|c: char| !c.is_alphanumeric())
+        .trim();
+    if cleaned.chars().count() < 2 || !cleaned.chars().any(|c| c.is_alphanumeric()) {
+        return None;
+    }
+    Some(cleaned.to_string())
+}
+
+fn set_warning_flag(warnings: &mut Vec<String>, flag: &str, present: bool) {
+    if present {
+        if !warnings.iter().any(|w| w == flag) {
+            warnings.push(flag.to_string());
+        }
+    } else {
+        warnings.retain(|w| w != flag);
+    }
+}
+
+fn merge_cue_asr_confidence(
+    target: &mut SubtitleCue,
+    other: &SubtitleCue,
+    target_word_weight: usize,
+    other_word_weight: usize,
+) {
+    let tw = target_word_weight.max(1) as f64;
+    let ow = other_word_weight.max(1) as f64;
+
+    let merged_conf = match (target.asr_confidence, other.asr_confidence) {
+        (Some(a), Some(b)) if a.is_finite() && b.is_finite() => {
+            let mean = ((a.clamp(0.0, 1.0) * tw + b.clamp(0.0, 1.0) * ow) / (tw + ow))
+                .clamp(0.0, 1.0);
+            Some((mean * 1000.0).round() / 1000.0)
+        }
+        (Some(a), _) if a.is_finite() => Some((a.clamp(0.0, 1.0) * 1000.0).round() / 1000.0),
+        (_, Some(b)) if b.is_finite() => Some((b.clamp(0.0, 1.0) * 1000.0).round() / 1000.0),
+        _ => None,
+    };
+
+    let mut merged_words = Vec::with_capacity(MAX_LOW_CONFIDENCE_WORDS);
+    let mut seen = std::collections::HashSet::new();
+    for word in target
+        .low_confidence_words
+        .iter()
+        .chain(other.low_confidence_words.iter())
+    {
+        if merged_words.len() >= MAX_LOW_CONFIDENCE_WORDS {
+            break;
+        }
+        if let Some(clean) = normalize_low_confidence_word(word) {
+            let key = clean.to_lowercase();
+            if seen.insert(key) {
+                merged_words.push(clean);
+            }
+        }
+    }
+
+    let had_low_asr = target.warnings.iter().any(|w| w == LOW_ASR_CONFIDENCE_WARNING)
+        || other.warnings.iter().any(|w| w == LOW_ASR_CONFIDENCE_WARNING);
+    let had_fallback = target.warnings.iter().any(|w| w == TRANSLATION_FALLBACK_WARNING)
+        || other.warnings.iter().any(|w| w == TRANSLATION_FALLBACK_WARNING);
+
+    target.asr_confidence = merged_conf;
+    target.low_confidence_words = merged_words;
+
+    let should_warn_low_asr =
+        had_low_asr || merged_conf.is_some_and(|m| m < LOW_CONFIDENCE_WARN_MEAN_PROB);
+    set_warning_flag(&mut target.warnings, LOW_ASR_CONFIDENCE_WARNING, should_warn_low_asr);
+    set_warning_flag(&mut target.warnings, TRANSLATION_FALLBACK_WARNING, had_fallback);
+}
+
 /// Returns preset rules for `Standard` (2x42) or `Reels` (1x20), or preserves custom values.
 pub fn normalize_rules(rules: &SegmentRules) -> SegmentRules {
     match rules.preset {
@@ -1033,6 +1193,7 @@ struct CueWithMeta {
     speech_end_ms: u64,
     starts_new_speaker: bool,
     rolled_back_at_clause_boundary: bool,
+    asr_stats: AsrConfidenceStats,
 }
 
 fn try_merge_leading_conjunction_cue(
@@ -1081,6 +1242,18 @@ fn try_merge_leading_conjunction_cue(
 
     next.cue.start_ms = merged_start;
     next.cue.end_ms = merged_end;
+    let merged_asr = curr.asr_stats.merge(&next.asr_stats);
+    let had_fallback = curr.cue.warnings.iter().any(|w| w == TRANSLATION_FALLBACK_WARNING)
+        || next.cue.warnings.iter().any(|w| w == TRANSLATION_FALLBACK_WARNING);
+    if merged_asr.prob_count > 0 {
+        merged_asr.apply_to_cue(&mut next.cue);
+        set_warning_flag(&mut next.cue.warnings, TRANSLATION_FALLBACK_WARNING, had_fallback);
+    } else {
+        let curr_w = cue_word_count_and_terminal(&curr.cue).0;
+        let next_w = cue_word_count_and_terminal(&next.cue).0;
+        merge_cue_asr_confidence(&mut next.cue, &curr.cue, next_w, curr_w);
+    }
+    next.asr_stats = merged_asr;
     next.cue.source_text =
         wrap_balanced_lines(&merged_flat, rules.max_chars_per_line, rules.max_lines);
     compute_cue_metrics(&mut next.cue, rules);
@@ -1236,6 +1409,18 @@ fn deduplicate_consecutive_asr_echoes_meta(
                 let max_end = prev.cue.start_ms.saturating_add(rules.max_duration_ms);
                 prev.cue.end_ms = item.cue.end_ms.min(max_end).max(prev.cue.end_ms);
                 prev.speech_end_ms = item.speech_end_ms.min(max_end).max(prev.speech_end_ms);
+                let merged_asr = prev.asr_stats.merge(&item.asr_stats);
+                let had_fallback = prev.cue.warnings.iter().any(|w| w == TRANSLATION_FALLBACK_WARNING)
+                    || item.cue.warnings.iter().any(|w| w == TRANSLATION_FALLBACK_WARNING);
+                if merged_asr.prob_count > 0 {
+                    merged_asr.apply_to_cue(&mut prev.cue);
+                    set_warning_flag(&mut prev.cue.warnings, TRANSLATION_FALLBACK_WARNING, had_fallback);
+                } else {
+                    let prev_w = cue_word_count_and_terminal(&prev.cue).0;
+                    let curr_w = cue_word_count_and_terminal(&item.cue).0;
+                    merge_cue_asr_confidence(&mut prev.cue, &item.cue, prev_w, curr_w);
+                }
+                prev.asr_stats = merged_asr;
                 compute_cue_metrics(&mut prev.cue, rules);
             }
         } else {
@@ -1279,6 +1464,9 @@ pub fn deduplicate_consecutive_asr_echoes(
             if let Some(prev) = out.last_mut() {
                 let max_end = prev.start_ms.saturating_add(norm_rules.max_duration_ms);
                 prev.end_ms = cue.end_ms.min(max_end).max(prev.end_ms);
+                let prev_w = cue_word_count_and_terminal(prev).0;
+                let curr_w = cue_word_count_and_terminal(&cue).0;
+                merge_cue_asr_confidence(prev, &cue, prev_w, curr_w);
                 compute_cue_metrics(prev, &norm_rules);
             }
         } else {
@@ -1506,6 +1694,18 @@ fn coalesce_same_speaker_micro_cues_meta(
             if let Some(prev) = out.last_mut() {
                 prev.cue.end_ms = item.cue.end_ms.max(prev.cue.end_ms);
                 prev.speech_end_ms = item.speech_end_ms.max(prev.speech_end_ms);
+                let merged_asr = prev.asr_stats.merge(&item.asr_stats);
+                let had_fallback = prev.cue.warnings.iter().any(|w| w == TRANSLATION_FALLBACK_WARNING)
+                    || item.cue.warnings.iter().any(|w| w == TRANSLATION_FALLBACK_WARNING);
+                if merged_asr.prob_count > 0 {
+                    merged_asr.apply_to_cue(&mut prev.cue);
+                    set_warning_flag(&mut prev.cue.warnings, TRANSLATION_FALLBACK_WARNING, had_fallback);
+                } else {
+                    let prev_w = cue_word_count_and_terminal(&prev.cue).0;
+                    let curr_w = cue_word_count_and_terminal(&item.cue).0;
+                    merge_cue_asr_confidence(&mut prev.cue, &item.cue, prev_w, curr_w);
+                }
+                prev.asr_stats = merged_asr;
                 prev.cue.source_text = wrapped;
                 prev.rolled_back_at_clause_boundary = item.rolled_back_at_clause_boundary;
                 compute_cue_metrics(&mut prev.cue, rules);
@@ -1581,6 +1781,9 @@ pub fn coalesce_same_speaker_micro_cues(
 
         if let Some(wrapped) = merged_text {
             if let Some(prev) = out.last_mut() {
+                let prev_w = cue_word_count_and_terminal(prev).0;
+                let curr_w = cue_word_count_and_terminal(cue).0;
+                merge_cue_asr_confidence(prev, cue, prev_w, curr_w);
                 prev.end_ms = cue.end_ms.max(prev.end_ms);
                 prev.source_text = wrapped;
                 compute_cue_metrics(prev, &norm_rules);
@@ -1678,6 +1881,9 @@ fn apply_dialogue_dashes_with_flags(
                 if let Some(prev) = out.last_mut() {
                     let prev_body = cue_single_line(strip_leading_dialogue_dash(&prev.source_text));
                     let curr_body = cue_single_line(strip_leading_dialogue_dash(&cue.source_text));
+                    let prev_w = cue_word_count_and_terminal(prev).0;
+                    let curr_w = cue_word_count_and_terminal(&cue).0;
+                    merge_cue_asr_confidence(prev, &cue, prev_w, curr_w);
                     prev.end_ms = cue.end_ms.max(prev.end_ms);
                     prev.source_text = format!("- {prev_body}\n- {curr_body}");
                     compute_cue_metrics(prev, &norm_rules);
@@ -1940,6 +2146,8 @@ pub fn segment_words_with_dialogue_dashes(
         timeline_clips: Vec::new(),
         error_message: None,
         updated_at: chrono::Utc::now().to_rfc3339(),
+        last_usage: None,
+        matched_global_glossary_pack: None,
     })
 }
 
@@ -2390,6 +2598,7 @@ fn segment_words_core(
             desired_comfort_end
         };
 
+        let asr_stats = AsrConfidenceStats::from_words(&cleaned_words[start_idx..=end_idx]);
         let mut cue = SubtitleCue {
             id: (cues_with_meta.len() + 1) as u32,
             start_ms,
@@ -2399,13 +2608,17 @@ fn segment_words_core(
             translated_variants: std::collections::BTreeMap::new(),
             cps: 0.0,
             warnings: Vec::new(),
+            asr_confidence: None,
+            low_confidence_words: Vec::new(),
         };
+        asr_stats.apply_to_cue(&mut cue);
         compute_cue_metrics(&mut cue, &rules);
         cues_with_meta.push(CueWithMeta {
             cue,
             speech_end_ms,
             starts_new_speaker: effective_speaker_breaks[start_idx],
             rolled_back_at_clause_boundary,
+            asr_stats,
         });
 
         start_idx = end_idx + 1;
@@ -3296,8 +3509,15 @@ pub fn wrap_balanced_lines(text: &str, max_chars_per_line: u32, max_lines: u32) 
 
 /// Computes `cue.cps` (rounded to 1 decimal place) and populates `cue.warnings` using
 /// the canonical warning IDs (`"critical_cps"`, `"high_cps"`, `"line_too_long"`,
-/// `"too_many_lines"`, `"duration_too_short"`, `"duration_too_long"`).
+/// `"too_many_lines"`, `"duration_too_short"`, `"duration_too_long"`), while preserving
+/// existing `"low_asr_confidence"` and `"translation_fallback"` warnings.
 pub fn compute_cue_metrics(cue: &mut SubtitleCue, rules: &SegmentRules) {
+    let preserve_low_asr = cue.warnings.iter().any(|w| w == LOW_ASR_CONFIDENCE_WARNING);
+    let preserve_translation_fallback = cue
+        .warnings
+        .iter()
+        .any(|w| w == TRANSLATION_FALLBACK_WARNING);
+
     let raw_visible = if !cue.translated_text.trim().is_empty() {
         cue.translated_text.as_str()
     } else {
@@ -3345,6 +3565,13 @@ pub fn compute_cue_metrics(cue: &mut SubtitleCue, rules: &SegmentRules) {
         warnings.push("duration_too_short".to_string());
     } else if duration_ms > rules.max_duration_ms {
         warnings.push("duration_too_long".to_string());
+    }
+
+    if preserve_low_asr {
+        warnings.push(LOW_ASR_CONFIDENCE_WARNING.to_string());
+    }
+    if preserve_translation_fallback {
+        warnings.push(TRANSLATION_FALLBACK_WARNING.to_string());
     }
 
     cue.warnings = warnings;
@@ -3462,6 +3689,8 @@ mod tests {
             translated_variants: std::collections::BTreeMap::new(),
             cps: 0.0,
             warnings: Vec::new(),
+            asr_confidence: None,
+            low_confidence_words: Vec::new(),
         };
         compute_cue_metrics(&mut critical_cue, &rules);
         assert!(critical_cue.cps > rules.max_cps + 4.0);
@@ -3485,6 +3714,8 @@ mod tests {
             translated_variants: std::collections::BTreeMap::new(),
             cps: 0.0,
             warnings: Vec::new(),
+            asr_confidence: None,
+            low_confidence_words: Vec::new(),
         };
         compute_cue_metrics(&mut high_cue, &rules);
         assert_eq!(high_cue.cps, 19.0);
@@ -3500,6 +3731,8 @@ mod tests {
             translated_variants: std::collections::BTreeMap::new(),
             cps: 0.0,
             warnings: Vec::new(),
+            asr_confidence: None,
+            low_confidence_words: Vec::new(),
         };
         compute_cue_metrics(&mut long_cue, &rules);
         assert_eq!(long_cue.warnings, vec!["duration_too_long".to_string()]);
@@ -3802,6 +4035,8 @@ mod tests {
                 translated_variants: std::collections::BTreeMap::new(),
                 cps: 0.0,
                 warnings: Vec::new(),
+                asr_confidence: None,
+                low_confidence_words: Vec::new(),
             };
             compute_cue_metrics(&mut cue, &rules);
             CueWithMeta {
@@ -3809,6 +4044,7 @@ mod tests {
                 speech_end_ms,
                 starts_new_speaker: sb,
                 rolled_back_at_clause_boundary: false,
+                asr_stats: AsrConfidenceStats::default(),
             }
         };
 
@@ -4030,6 +4266,8 @@ mod tests {
                 translated_variants: std::collections::BTreeMap::new(),
                 cps: 0.0,
                 warnings: Vec::new(),
+                asr_confidence: None,
+                low_confidence_words: Vec::new(),
             };
             compute_cue_metrics(&mut cue, &norm);
             CueWithMeta {
@@ -4037,6 +4275,7 @@ mod tests {
                 speech_end_ms,
                 starts_new_speaker: false,
                 rolled_back_at_clause_boundary: false,
+                asr_stats: AsrConfidenceStats::default(),
             }
         };
 
@@ -4388,6 +4627,8 @@ mod tests {
                 translated_variants: std::collections::BTreeMap::new(),
                 cps: 0.0,
                 warnings: Vec::new(),
+                asr_confidence: None,
+                low_confidence_words: Vec::new(),
             };
             compute_cue_metrics(&mut cue, &rules);
             cue
@@ -4688,6 +4929,8 @@ mod tests {
                 translated_variants: std::collections::BTreeMap::new(),
                 cps: 0.0,
                 warnings: Vec::new(),
+                asr_confidence: None,
+                low_confidence_words: Vec::new(),
             };
             compute_cue_metrics(&mut cue, &standard_rules);
             assert_eq!(cue.cps, expected_cps);
@@ -4741,6 +4984,8 @@ mod tests {
                 translated_variants: std::collections::BTreeMap::new(),
                 cps: 0.0,
                 warnings: Vec::new(),
+                asr_confidence: None,
+                low_confidence_words: Vec::new(),
             };
             compute_cue_metrics(&mut cue, &rules);
             cue
@@ -4882,6 +5127,8 @@ mod tests {
                 translated_variants: std::collections::BTreeMap::new(),
                 cps: 0.0,
                 warnings: Vec::new(),
+                asr_confidence: None,
+                low_confidence_words: Vec::new(),
             };
             compute_cue_metrics(&mut cue, &rules);
             cue
@@ -5051,6 +5298,8 @@ mod tests {
                 translated_variants: std::collections::BTreeMap::new(),
                 cps: 0.0,
                 warnings: Vec::new(),
+                asr_confidence: None,
+                low_confidence_words: Vec::new(),
             };
             compute_cue_metrics(&mut cue, &rules);
             cue
@@ -5297,6 +5546,8 @@ mod tests {
                 translated_variants: std::collections::BTreeMap::new(),
                 cps: 10.0,
                 warnings: vec![],
+                asr_confidence: None,
+                low_confidence_words: Vec::new(),
             },
             SubtitleCue {
                 id: 2,
@@ -5307,6 +5558,8 @@ mod tests {
                 translated_variants: std::collections::BTreeMap::new(),
                 cps: 10.0,
                 warnings: vec![],
+                asr_confidence: None,
+                low_confidence_words: Vec::new(),
             },
             // 2. Genuine sentence-terminal boundary + uppercase next cue gets "- "
             SubtitleCue {
@@ -5318,6 +5571,8 @@ mod tests {
                 translated_variants: std::collections::BTreeMap::new(),
                 cps: 10.0,
                 warnings: vec![],
+                asr_confidence: None,
+                low_confidence_words: Vec::new(),
             },
             SubtitleCue {
                 id: 4,
@@ -5328,6 +5583,8 @@ mod tests {
                 translated_variants: std::collections::BTreeMap::new(),
                 cps: 10.0,
                 warnings: vec![],
+                asr_confidence: None,
+                low_confidence_words: Vec::new(),
             },
         ];
 
@@ -5339,5 +5596,246 @@ mod tests {
             cues[2].source_text,
             "- Da li se slažeš?\n- Naravno, potpuno se slažem."
         );
+    }
+
+    fn word_p(start_ms: u64, end_ms: u64, text: &str, probability: f64) -> TimedWord {
+        TimedWord {
+            start_ms,
+            end_ms,
+            text: text.to_string(),
+            probability,
+            speaker_change: false,
+        }
+    }
+
+    #[test]
+    fn asr_confidence_high_prob_cue_has_rounded_mean_and_no_warning() {
+        let words = vec![
+            word_p(0, 300, "Zdravo", 0.9124),
+            word_p(300, 650, "svima,", 0.9556),
+            word_p(650, 1000, "dobrodošli.", 0.9812),
+        ];
+        let cues = segment_words(&words, &SegmentRules::default());
+        assert_eq!(cues.len(), 1);
+        assert_eq!(cues[0].asr_confidence, Some(0.95));
+        assert!(cues[0].low_confidence_words.is_empty());
+        assert!(!cues[0].warnings.contains(&"low_asr_confidence".to_string()));
+
+        // Empty or non-finite probabilities -> None
+        let empty = AsrConfidenceStats::from_words(&[]);
+        assert_eq!(empty.prob_count, 0);
+        let nan_stats = AsrConfidenceStats::from_words(&[word_p(0, 200, "test", f64::NAN)]);
+        assert_eq!(nan_stats.prob_count, 0);
+        let mut cue = cues[0].clone();
+        nan_stats.apply_to_cue(&mut cue);
+        assert_eq!(cue.asr_confidence, None);
+        assert!(cue.low_confidence_words.is_empty());
+    }
+
+    #[test]
+    fn asr_confidence_flags_single_low_prob_word_and_low_mean() {
+        // High mean (> 0.68), but single word < 0.45 triggers warning + low_confidence_words
+        let single_low = vec![
+            word_p(0, 300, "We", 0.99),
+            word_p(300, 600, "watched", 0.98),
+            word_p(600, 900, "great", 0.97),
+            word_p(900, 1300, "Efes,", 0.40),
+            word_p(1300, 1700, "tonight.", 0.99),
+        ];
+        let cues = segment_words(&single_low, &SegmentRules::default());
+        assert_eq!(cues.len(), 1);
+        assert_eq!(cues[0].asr_confidence, Some(0.866));
+        assert_eq!(cues[0].low_confidence_words, vec!["Efes".to_string()]);
+        assert!(cues[0].warnings.contains(&"low_asr_confidence".to_string()));
+
+        // No single word < 0.45, but mean < 0.68 triggers warning
+        let low_mean = vec![
+            word_p(0, 300, "Maybe", 0.60),
+            word_p(300, 600, "this", 0.65),
+            word_p(600, 900, "phrase", 0.70),
+            word_p(900, 1200, "works.", 0.61),
+        ];
+        let cues_mean = segment_words(&low_mean, &SegmentRules::default());
+        assert_eq!(cues_mean.len(), 1);
+        assert_eq!(cues_mean[0].asr_confidence, Some(0.64));
+        assert!(cues_mean[0]
+            .warnings
+            .contains(&"low_asr_confidence".to_string()));
+        assert!(cues_mean[0].low_confidence_words.is_empty());
+    }
+
+    #[test]
+    fn asr_confidence_excludes_punctuation_and_short_words_and_caps_at_five() {
+        let words = vec![
+            word_p(0, 100, "a", 0.20),
+            word_p(100, 200, "I", 0.25),
+            word_p(200, 300, "...", 0.10),
+            word_p(300, 400, "—", 0.15),
+            word_p(400, 600, "alpha,", 0.40),
+            word_p(600, 800, "Alpha.", 0.41), // case-insensitive dup of alpha
+            word_p(800, 1000, "bravo", 0.42),
+            word_p(1000, 1200, "charlie", 0.43),
+            word_p(1200, 1400, "delta", 0.44),
+            word_p(1400, 1600, "echo", 0.50),
+            word_p(1600, 1800, "foxtrot", 0.51),
+            word_p(1800, 2000, "golf", 0.54),
+        ];
+        let stats = AsrConfidenceStats::from_words(&words);
+        assert_eq!(
+            stats.low_words,
+            vec!["alpha", "bravo", "charlie", "delta", "echo"]
+        );
+        assert_eq!(stats.low_words.len(), 5);
+    }
+
+    #[test]
+    fn compute_cue_metrics_preserves_low_asr_and_translation_fallback_warnings() {
+        let rules = SegmentRules::default();
+        let mut cue = SubtitleCue {
+            id: 1,
+            start_ms: 0,
+            end_ms: 2000,
+            source_text: "Ovo je malo brži titl sa trideset osam".to_string(),
+            translated_text: String::new(),
+            translated_variants: std::collections::BTreeMap::new(),
+            cps: 0.0,
+            warnings: vec![
+                "low_asr_confidence".to_string(),
+                "translation_fallback".to_string(),
+            ],
+            asr_confidence: Some(0.55),
+            low_confidence_words: vec!["brži".to_string()],
+        };
+        compute_cue_metrics(&mut cue, &rules);
+        assert!(cue.warnings.contains(&"high_cps".to_string()));
+        assert!(cue.warnings.contains(&"low_asr_confidence".to_string()));
+        assert!(cue.warnings.contains(&"translation_fallback".to_string()));
+
+        // Calling again does not duplicate preserved warnings
+        compute_cue_metrics(&mut cue, &rules);
+        assert_eq!(
+            cue.warnings
+                .iter()
+                .filter(|w| w.as_str() == "low_asr_confidence")
+                .count(),
+            1
+        );
+        assert_eq!(
+            cue.warnings
+                .iter()
+                .filter(|w| w.as_str() == "translation_fallback")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn asr_confidence_recomputes_across_micro_cue_coalescence_and_leading_conj_merge() {
+        let rules = SegmentRules::default();
+
+        // 1. Public coalesce_same_speaker_micro_cues merges confidence + low words + warning
+        let mut micro_cues = vec![
+            SubtitleCue {
+                id: 1,
+                start_ms: 0,
+                end_ms: 600,
+                source_text: "We".to_string(),
+                translated_text: String::new(),
+                translated_variants: std::collections::BTreeMap::new(),
+                cps: 0.0,
+                warnings: vec![],
+                asr_confidence: Some(0.95),
+                low_confidence_words: vec![],
+            },
+            SubtitleCue {
+                id: 2,
+                start_ms: 750,
+                end_ms: 1500,
+                source_text: "visited Singapur yesterday.".to_string(),
+                translated_text: String::new(),
+                translated_variants: std::collections::BTreeMap::new(),
+                cps: 0.0,
+                warnings: vec!["low_asr_confidence".to_string()],
+                asr_confidence: Some(0.71),
+                low_confidence_words: vec!["Singapur".to_string()],
+            },
+        ];
+        coalesce_same_speaker_micro_cues(&mut micro_cues, &[], &rules);
+        assert_eq!(micro_cues.len(), 1);
+        // Weighted by word counts (1 * 0.95 + 3 * 0.71) / 4 = 3.08 / 4 = 0.77
+        assert_eq!(micro_cues[0].asr_confidence, Some(0.77));
+        assert_eq!(micro_cues[0].low_confidence_words, vec!["Singapur".to_string()]);
+        assert!(micro_cues[0]
+            .warnings
+            .contains(&"low_asr_confidence".to_string()));
+
+        // 2. Leading conjunction merge via CueWithMeta recomputes exact word-weighted mean
+        let curr_words = vec![word_p(0, 200, "I,", 0.40)];
+        let next_words = vec![
+            word_p(1200, 1500, "zatim", 0.90),
+            word_p(1500, 1800, "smo", 0.95),
+            word_p(1800, 2100, "otišli.", 0.95),
+        ];
+        let curr_stats = AsrConfidenceStats::from_words(&curr_words);
+        let next_stats = AsrConfidenceStats::from_words(&next_words);
+
+        let mut curr_cue = SubtitleCue {
+            id: 1,
+            start_ms: 0,
+            end_ms: 1000,
+            source_text: "I,".to_string(),
+            translated_text: String::new(),
+            translated_variants: std::collections::BTreeMap::new(),
+            cps: 0.0,
+            warnings: vec![],
+            asr_confidence: None,
+            low_confidence_words: Vec::new(),
+        };
+        curr_stats.apply_to_cue(&mut curr_cue);
+        compute_cue_metrics(&mut curr_cue, &rules);
+
+        let mut next_cue = SubtitleCue {
+            id: 2,
+            start_ms: 1200,
+            end_ms: 2450,
+            source_text: "zatim smo otišli.".to_string(),
+            translated_text: String::new(),
+            translated_variants: std::collections::BTreeMap::new(),
+            cps: 0.0,
+            warnings: vec![],
+            asr_confidence: None,
+            low_confidence_words: Vec::new(),
+        };
+        next_stats.apply_to_cue(&mut next_cue);
+        compute_cue_metrics(&mut next_cue, &rules);
+
+        let merged = merge_isolated_leading_conjunction_cues(
+            vec![
+                CueWithMeta {
+                    cue: curr_cue,
+                    speech_end_ms: 200,
+                    starts_new_speaker: false,
+                    rolled_back_at_clause_boundary: false,
+                    asr_stats: curr_stats,
+                },
+                CueWithMeta {
+                    cue: next_cue,
+                    speech_end_ms: 2100,
+                    starts_new_speaker: false,
+                    rolled_back_at_clause_boundary: false,
+                    asr_stats: next_stats,
+                },
+            ],
+            &rules,
+            84,
+        );
+        assert_eq!(merged.len(), 1);
+        // Exact mean: (0.40 + 0.90 + 0.95 + 0.95) / 4 = 0.8
+        assert_eq!(merged[0].asr_confidence, Some(0.8));
+        // "I," is 1 char so excluded from low_confidence_words, while min_prob 0.40 < 0.45 triggers warning
+        assert!(merged[0].low_confidence_words.is_empty());
+        assert!(merged[0]
+            .warnings
+            .contains(&"low_asr_confidence".to_string()));
     }
 }

@@ -306,6 +306,8 @@ async fn main() -> Result<()> {
             topic_context: None,
             completed_translation_style: None,
             timeline_clips: Vec::new(),
+            last_usage: None,
+            matched_global_glossary_pack: None,
             error_message: None,
             updated_at: chrono::Utc::now().to_rfc3339(),
         };
@@ -334,6 +336,8 @@ async fn main() -> Result<()> {
                     model: "deepseek-chat".to_string(),
                     api_key: Some(api_key.clone()),
                     batch_size: 25,
+                    protocol: translator::LlmWireProtocol::OpenAiChatCompletions,
+                    extra_headers: Vec::new(),
                 },
             )
         } else {
@@ -351,6 +355,8 @@ async fn main() -> Result<()> {
                 model: "local-llm".to_string(),
                 api_key: Some(guard.api_key().to_string()),
                 batch_size: 25,
+                protocol: translator::LlmWireProtocol::OpenAiChatCompletions,
+                extra_headers: Vec::new(),
             };
             llama_guard = Some(guard);
             (start_ms, ep)

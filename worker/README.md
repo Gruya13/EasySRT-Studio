@@ -12,6 +12,8 @@ Cloudflare Worker that receives privacy-sanitized bug reports and crash reports 
 - `GET /health` — Health check (`200 { ok: true, service: "easysrt-telemetry" }`).
 - `POST /v1/report/bug` — Validates, sanitizes, and opens a GitHub Issue labeled `bug` (`201`).
 - `POST /v1/report/crash` — Validates, sanitizes, searches open issues for `crash-fp:<fingerprint>`, and either appends a comment to an existing issue (`200`, `deduplicated: true`) or opens a new issue labeled `crash-report` (`201`).
+- `GET / HEAD /v1/glossaries/index.json` — Read-only catalog of bundled Serbian Ekavian domain glossary packs (`{ schemaVersion, updatedAt, packs: [{ id, nameEn, nameSr, version, keywords, sha256, termCount }] }`) with `Cache-Control: public, max-age=3600` and lowercase hex SHA-256 digests computed over the exact served pack JSON string.
+- `GET / HEAD /v1/glossaries/packs/:id.json` — Read-only endpoint serving a bundled domain glossary pack (`basketball`, `football`, `tennis`, `tech_ai`, `automotive`, `gaming`, `medical`, `business_finance`) with `Cache-Control: public, max-age=3600` and `ETag`. Pack IDs are strictly validated against `^[a-z0-9_-]{1,32}$` (`400` invalid syntax, `404` unknown/not allowlisted, `405` any method other than `GET`/`HEAD`). No write endpoints exist for glossaries; updates are curated exclusively via Git review.
 
 ## Local Development & Verification
 
