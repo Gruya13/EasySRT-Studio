@@ -23,11 +23,11 @@
 ## Zašto kreatori biraju EasySRT Studio
 
 - **Spremno za rad bez ručnog podešavanja**: Windows instaler automatski postavlja FFmpeg, GPU ubrzanje i prepoznavanje govora u jednom koraku — pokrenite program, izaberite besplatan lokalni AI prevodilac ili unesite Cloud API ključ i odmah krenite sa radom.
-- **Media Bin i magnetni tajmlajn za više klipova**: Pripremite snimke u Media Bin listi bez automatskog zatrpavanja tajmlajna, prevucite višedelne snimke (`01.mp3`, `02.mp3`, …) u jednu neprekidnu magnetnu sekvencu za jedinstvenu transkripciju i prevod preko prelaza, ili pokrenite nezavisan **Batch** niz i izvezite **Jedinstvenu sekvencu** ili **Podeljeno po klipu**.
-- **Osveženi Cinema interfejs i 2000% striming tajmlajn**: Uređujte izvor i prevod paralelno u tamnom okruženju bez okvira sa **6 preglednih kartica Podešavanja** (uključujući posebnu karticu **Privatnost**), ujednačenim dijalozima bez okvira, automatskim čuvanjem na `600 ms`, striming reprodukcijom preko lokalnog HTTP/1.1 Range servera i glatkim zumiranjem do **2000%**.
-- **Prirodan srpski jezik (`Prirodni` i `Formalni` za 0 ms, zaključano `Vi`/`ti`)**: Trenutno prebacujte između živog govornog i formalnog ekavskog stila bez ponovnog prevođenja, zaključajte obraćanje (`Auto` / `Vi` / `ti`) konzistentno kroz ceo projekat, spajajte kratke mikro-titlove, uključite opcione **crtice za dijalog (`- `)**, koristite zajednički **Whisper + LLM rečnik termina**, skratite prebrze titlove jednim klikom (**Auto-Fit CPS**) i prebacujte **Latinica ↔ Ćirilica** bez grešaka u digrafima.
-- **Detekcija promene govornika i pametno prelamanje**: Akustička detekcija automatski otvara nov titl kada progovori drugi sagovornik, dok lingvistička pravila čuvaju prefikse, uklanjaju ponovljene ASR eho linije, prirodno seku duge rečenice na zapeti i balansirano prelamaju **1–4 reda** za TV/film ili Shorts/Reels.
-- **Pametna analiza snimka i otporan EN/SR Auto-Detect**: Pozadinska analiza pri uvozu prepoznaje broj govornika, temu razgovora i predloženo obraćanje, dok `Auto (EN / SR)` sprečava da strani akcenti zalutaju u pogrešan jezik (uz ručni izbor za DE, ES, FR, IT, RU, EL i druge jezike).
+- **12 AI provajdera, osvežavanje modela uživo i lokalni evidencionik troškova**: Radite 100% oflajn uz `localLlama` (automatski prilagođen `4096`/`3072` kontekst, spasavanje isečenog JSON-a i rezerva po jednom titlu kako se dvočasovni poslovi ne bi prekidali) ili se prekidačem **`Lokalno | API`** odmah prebacite na **11 Cloud provajdera** — DeepSeek, OpenAI, Anthropic (nativni Messages API), Gemini, OpenRouter, Groq, Mistral, xAI, Together, Fireworks i Custom OpenAI-kompatibilni — uz `/models` listu uživo, test konekcije i lokalni pregled potrošnje.
+- **Troslojni pojmovnik i dugme `+ Pojmovnik`**: Spojite svoj ručni profil pojmovnika, **8 globalnih SHA-256 verifikovanih ekavskih domenskih paketa** (Košarka, Fudbal, Tenis, Tech/AI, Automobilizam, Gejming, Medicina, Biznis i finansije — uz ugrađene oflajn početne pakete) i dinamički AI mini-pojmovnik, uz samoučeći čip **`+ Pojmovnik`** jednim klikom pri ručnoj ispravci.
+- **Ravni `1px` Studio interfejs, 4 promenljive linije i 22 prečice otporne na ćirilicu**: Uređujte paralelno u tamnom NLE okruženju bez nepotrebnih senki sa **4 nezavisna klizača za podelu panela**, **3 gotova rasporeda**, **7 kartica Podešavanja** (uključujući karticu **Prečice** sa fizičkim `KeyboardEvent.code` prepoznavanjem za srpsku ćirilicu), dvoredne redove sa lebdećim alatima na prelaz mišem, automatsko čuvanje na `600 ms` i glatko zumiranje tajmlajna do **2000%**.
+- **Media Bin i magnetni tajmlajn za više klipova**: Pripremite snimke u Media Bin listi bez zatrpavanja tajmlajna, prevucite višedelne snimke (`01.mp3`, `02.mp3`, …) u jednu neprekidnu magnetnu sekvencu za jedinstvenu transkripciju i prevod preko prelaza, ili pokrenite nezavisan **Batch** niz i izvezite **Jedinstvenu sekvencu** ili **Podeljeno po klipu**.
+- **Prirodan srpski, dvoprozorska analiza podkasta i brza ASR provera**: Prebacujte `Prirodni` ↔ `Formalni` za `0 ms`, zaključajte `Auto` / `Vi` / `ti` (uz dvoprozorsku `[Intro]` + `[Main conversation]` analizu za snimke duže od 5 minuta), pronađite nesigurne Whisper reči preko oznake **`Proveri: N`** i **`4×4px` žutih markera na tajmlajnu**, uključite automatsko skraćivanje prebrzih titlova (auto-CPS), izbegnite slučajno poliranje istog jezika uz oznaku **`SR → SR • Poliranje`** i dugme **`Prevedi na EN`**, i preslovljavajte **Latinica ↔ Ćirilica** deterministički.
 
 ---
 
@@ -36,7 +36,7 @@
 | Režim | Privatnost | Brzina | Potreban hardver |
 | :--- | :--- | :--- | :--- |
 | **100% Oflajn (Lokalni AI)** | Nula mrežnog saobraćaja — sve ostaje na računaru | ~3x brže od snimka | NVIDIA GPU sa 4 GB+ VRAM (ili Vulkan / CPU) |
-| **Hybrid Turbo (GPU + Cloud API)** | Audio ostaje lokalno; samo tekst titlova ide na DeepSeek / OpenAI | Do **28x brže od snimka** | Bilo koji GPU/CPU + DeepSeek ili OpenAI-kompatibilni API ključ |
+| **Hybrid Turbo (GPU + Cloud API)** | Audio ostaje lokalno; samo tekst titlova ide izabranom provajderu | Do **28x brže od snimka** | Bilo koji GPU/CPU + ključ za DeepSeek, OpenAI, Anthropic, Gemini, OpenRouter, Groq, Mistral, xAI, Together, Fireworks ili Custom |
 | **Samo transkripcija (Bez LLM-a)** | 100% lokalno prepoznavanje govora i tajming | ~27–34x brže na GPU-u | Bilo koji moderan Windows 10/11 ili Linux računar |
 
 ---
@@ -44,7 +44,7 @@
 ## Počnite u 3 koraka
 
 1. **Instalirajte**: Preuzmite **Windows Setup `.exe`** ili **Linux `.AppImage`** sa stranice **[GitHub Releases](https://github.com/Gruya13/EasySRT-Studio/releases/latest)**.
-2. **Izaberite prevodioca**: Odaberite besplatan lokalni AI model prilagođen vašoj grafičkoj kartici ili povežite **DeepSeek / OpenAI-kompatibilni** API ključ.
+2. **Izaberite prevodioca**: Odaberite besplatan lokalni AI model prilagođen vašoj grafičkoj kartici ili povežite bilo kog od **11 podržanih Cloud provajdera** (uključujući DeepSeek, OpenAI, Anthropic, Gemini i OpenRouter).
 3. **Ubacite snimak i izvezite**: Prevucite `.mp3`, `.mp4`, `.mkv`, `.webm`, `.wav`, `.m4a`, `.opus`, `.flac` ili postojeće `.srt`/`.vtt` titlove, doterajte na tajmlajnu i izvezite spremne **`.SRT`**, **`.VTT`** ili **`.TXT`** fajlove.
 
 Trebaju vam prečice na tastaturi, saveti za grafičku karticu ili pomoć oko podešavanja? Pogledajte **[Korisnički vodič](docs/user/sr/guide.md)** i **[Rešavanje problema i FAQ](docs/user/sr/troubleshooting.md)**.
@@ -53,9 +53,9 @@ Trebaju vam prečice na tastaturi, saveti za grafičku karticu ili pomoć oko po
 
 ## Privatnost, bezbednost i ažuriranja
 
-- **Zero-PII oflajn osnova:** Audio i video snimci, kompletni transkripti i API ključevi nikada se ne šalju ka IG-Systems serverima. API ključevi se čuvaju u sistemskom trezoru (OS Keyring ili opcioni šifrovani lokalni trezor).
-- **Izričita GDPR i ZZPL dobrovoljna telemetrija:** Izveštaji o padovima, metrike brzine i strukture titlova, K-anonimne (`k >= 5`) leksičke izmene malim slovima i `[NAME]`/`[NUM]` maskirani parovi za obuku su **podrazumevano isključeni**, uz ugrađen pregled tačnog JSON sadržaja pre pristanka (kao i globalne prekidače `DO_NOT_TRACK=1` i `EASYSRT_TELEMETRY_URL=off`).
-- **Potpisano 24h automatsko ažuriranje:** Ugrađena provera `minisign`-potpisanih izdanja radi jednom u 24 sata preko proksija bez čuvanja IP adresa (`easysrt-telemetry.ig-systems.rs`, uz automatski rezervu na GitHub Releases) i može se isključiti u Podešavanjima.
+- **Zero-PII oflajn osnova:** Audio i video snimci, kompletni transkripti, API ključevi i lokalni evidencionici potrošnje (`usage_ledger.json`, `model_pricing_cache.json`) nikada se ne šalju ka IG-Systems serverima. Ključevi su odvojeni po provajderu u sistemskom trezoru (ili opcionom šifrovanom lokalnom trezoru) i maskiraju se u dijagnostici (`sk-ant-`, `sk-or-`, `gsk_`, `xai-`, `fw_`, `tgp_v1_`, `AIza...` i dr.).
+- **Izričita GDPR i ZZPL dobrovoljna telemetrija:** Izveštaji o padovima, metrike brzine i strukture titlova, K-anonimne (`k >= 5`) leksičke izmene malim slovima i `[NAME]`/`[NUM]` maskirani parovi za obuku su **podrazumevano isključeni**, uz ugrađen pregled tačnog JSON sadržaja u Čarobnjaku i **Podešavanja → Privatnost** (kao i prekidače `DO_NOT_TRACK=1` i `EASYSRT_TELEMETRY_URL=off`).
+- **Read-Only SHA-256 sinhronizacija pojmovnika i potpisano 24h ažuriranje:** Opciona 24h sinhronizacija preuzima isključivo SHA-256 verifikovane ekavske domenske pakete bez slanja korisničkih podataka (lako se isključuje u Podešavanjima ili preko prekidača okruženja). Ugrađena provera `minisign`-potpisanih izdanja automatski otvara obaveštenje jednom u 24 sata kada postoji nova verzija preko proksija bez čuvanja IP adresa (`easysrt-telemetry.ig-systems.rs`, uz rezervu na GitHub Releases).
 
 Pročitajte kompletnu **[Politiku privatnosti (`PRIVACY.md`)](PRIVACY.md)** za tačne JSON šeme, rokove čuvanja i kontrole privatnosti.
 

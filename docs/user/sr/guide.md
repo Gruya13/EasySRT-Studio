@@ -20,80 +20,92 @@ Sve što vam je potrebno za instalaciju programa EasySRT Studio, izbor idealnog 
 
 ---
 
-## 2. Režimi rada i preporuke za hardver
+## 2. Režimi rada, 12 AI provajdera i evidencionik troškova
 
-Režim rada možete promeniti u bilo kom trenutku u panelu **Podešavanja / Settings** (`Obrada` / `Cloud API`):
+Između oflajn i Cloud režima možete se prebaciti u bilo kom trenutku prekidačem **`Lokalno | API`** u zaglavlju panela **Podešavanja** (strana `API` je zaključana dok ne unesete bar jedan Cloud ključ, a obe strane se zaključavaju tokom aktivnog batch posla). Kada imate `2+` podešenih provajdera, pored prekidača se prikazuje i brza padajuća lista **Provider Quick-Picker**.
 
 | Režim rada | Najbolji izbor za | Preporučena konfiguracija |
 | :--- | :--- | :--- |
-| **100% Oflajn (Lokalni AI)** | Poverljive snimke klijenata, intervjue pod NDA ugovorom i rad bez troškova API-ja | **4 GB VRAM:** `Gemma 3 4B (Q4_K_M)` ili `Qwen 3 4B`<br>**8 GB VRAM:** `Gemma 4 E4B (QAT Q4_0)` ili `Gemma 3 4B (Q8_0)`<br>**12 GB+ VRAM:** `Gemma 4 12B` ili `Gemma 3 12B` |
-| **Hybrid Turbo (GPU + Cloud API)** | Brzu obradu više fajlova (do **28x brže od snimka**) i najprirodniji stil prevoda | Lokalni GPU Whisper (`Large V3 Turbo Q5_0`) + **DeepSeek API** (`deepseek-chat`) ili bilo koji OpenAI-kompatibilni HTTPS servis |
+| **100% Oflajn (Lokalni AI)** | Poverljive snimke klijenata, intervjue pod NDA ugovorom i rad bez troškova API-ja | **4 GB VRAM:** `Gemma 3 4B (Q4_K_M)` ili `Qwen 3 4B` (`3072` ctx / `-fitc 2048` donja granica)<br>**8 GB VRAM:** `Gemma 4 E4B (QAT Q4_0)` ili `Gemma 3 4B (Q8_0)` (`4096` ctx)<br>**12 GB+ VRAM:** `Gemma 4 12B` ili `Gemma 3 12B` (`4096` ctx) |
+| **Hybrid Turbo (GPU + Cloud API)** | Brzu obradu više fajlova (do **28x brže od snimka**) i najprirodniji stil prevoda | Lokalni GPU Whisper (`Large V3 Turbo Q5_0`) + bilo koji od **11 Cloud provajdera** ispod |
 | **Samo transkripcija (Bez LLM-a)** | Titlove na izvornom jeziku kada prevođenje ili lektura nisu potrebni | `Whisper Large V3 Turbo (Q5_0)` na GPU-u ili `Whisper Medium (Q5_0)` na računarima bez zasebne grafičke kartice |
 
-- **Sekvencijalna zaštita VRAM memorije:** U oflajn režimu Whisper i lokalni LLM se nikada ne učitavaju u VRAM istovremeno — Whisper završava rad i oslobađa 100% memorije grafičke kartice pre nego što se pokrene `llama-server`.
+- **11 podržanih Cloud provajdera (`Podešavanja → Modeli`):** **DeepSeek** (`deepseek-chat`), **OpenAI** (`gpt-4.1-mini`), **Anthropic** (nativni Messages API, `claude-sonnet-4-5`), **Gemini** (`gemini-2.5-flash`), **OpenRouter** (`google/gemini-2.5-flash` uz cene uživo), **Groq** (`llama-3.3-70b-versatile`), **Mistral** (`mistral-medium-latest`), **xAI** (`grok-3-mini`), **Together** (`meta-llama/Llama-3.3-70B-Instruct-Turbo`), **Fireworks** (`accounts/fireworks/models/deepseek-v3`) i **Custom OpenAI-kompatibilni** HTTPS serveri. Svaki provajder ima odvojen API ključ, combobox za modele (preporučeni + **Osveži modele** preko `GET /models` + ručni unos) i dugme **Testiraj konekciju**.
+- **Lokalni evidencionik potrošnje i troškova:** Svaka LLM faza (`Prevod`, `Poliranje`, `Sažimanje CPS`, kontekst i klasifikacija teme) beleži se lokalno u `usage_ledger.json` (`0600` na Unix-u — nikada se ne šalje). U **Podešavanja → Modeli** možete pratiti **Danas**, **Ovaj mesec**, **Ukupno**, **Prosek / 10 min**, tabelu po provajderu i modelu, prilagođene cene `$/1M` i dugme **Resetuj statistiku**. Svaki red fajla prikazuje poslednju cenu (`~$0.004 • 12.4k tok` ili `Lokalno • $0`).
+- **Sekvencijalna zaštita VRAM-a i otpornost dvočasovnih poslova:** Oflajn režim nikada ne učitava Whisper i lokalni LLM istovremeno. Lokalni `llama-server` automatski prilagođava kontekst (`4096` za `8 GB+` VRAM, `3072` sa `-fitc 2048` za `4 GB`/CPU), ograničava `batch_size <= 12`, spasava gotove parove iz isečenog JSON odgovora i prelazi na jednostavan upit za jedan titl (ili čuva izvorni tekst uz oznaku `translation_fallback`) kako dugi snimci nikada ne bi pali zbog jednog titla.
 - **Pametna paketna (Batch) obrada:** Kod više fajlova u oflajn režimu prvo se transkribuju svi snimci, a zatim se jedan zagrejan lokalni LLM koristi za ceo niz; u Cloud režimu GPU transkripcija narednog fajla teče paralelno dok se prethodni fajl prevodi.
 
 ---
 
-## 3. Media Bin, magnetni tajmlajn za više klipova i 6 kartica Podešavanja
+## 3. Media Bin, dvoredna lista i 7 kartica Podešavanja
 
 - **Podržani audio i video formati:** `.mp3`, `.wav`, `.m4a`, `.flac`, `.ogg`, `.aac`, `.opus`, `.mp4`, `.mkv`, `.webm`.
 - **Direktan uvoz titlova:** Prevucite postojeće `.srt` ili `.vtt` fajlove radi prevođenja, srpske lekture, preslovljavanja, skraćivanja prebrzih titlova ili doterivanja tajminga na tajmlajnu.
-- **Media Bin priprema i režimi `Sekvenca (Sequence)` vs. `Paket (Batch)`:**
-  - Uvezeni fajlovi ulaze u **Media Bin** (gornji levi panel) gde se u pozadini pokreće **Intake Probe** analiza (broj govornika, jezik, tema i predloženo obraćanje) **bez automatskog ubacivanja na prazan tajmlajn**.
-  - **Režim `Sekvenca` (Magnetni tajmlajn za više klipova):** Označite više snimaka (`Klik`, `Ctrl+Klik`, `Shift+Klik`) i prevucite ih za ručku — ili kliknite **`+ Tajmlajn`** — da biste višedelne snimke (`01.mp3`, `02.mp3`, …) spojili uzastopno na Kanal 1. Prevlačenjem blokova na Kanalu 1 menjate redosled magnetno (podrazumevano bez praznina, uz `Delete`/`×` za uklanjanje), a klikom na **`Pokreni sekvencu`** FFmpeg spaja klipove u jedan neprekidan `16 kHz` tok za transkripciju i prevod preko prelaza bez kidanja rečenica.
-  - **Režim `Paket (Batch)` (Nezavisni fajlovi):** Prebacite zaglavlje Media Bin panela na **`Batch`** kada obrađujete nepovezane snimke koji treba da ostanu odvojeni projekti i posebni fajlovi titlova.
-- **Pozadinska analiza snimka (Intake Probe):** Tiho procenjuje broj govornika, jezik, temu i ton obraćanja (`Vi` ili `ti`) u pozadini i automatski staje u deliću sekunde čim pokrenete obradu.
-- **6 kartica Podešavanja (`Obrada`, `Titlovi`, `Modeli`, `Izvoz`, `Opšte`, `Privatnost`):**
-  - **`Obrada`:** Pregledan raspored u 2 kolone za izvorni/ciljni jezik, srpsko pismo (`Latinica` / `Ćirilica`), stil prevoda (`Prirodni` / `Formalni`), trodelni izbor obraćanja (**`Auto` | `Persiranje (Vi)` | `Neformalno (ti)`** uz diskretnu oznaku `Probe: Vi` / `Probe: ti` kada je aktivan `Auto`), kompaktnu matricu prekidača (**LLM lektura**, **Novi titl pri promeni govornika**, **Ispravka izvornog transkripta**, **Uklanjanje poštapalica** i prekidač **Dijaloške crte (`- `)** koji je podrazumevano **uključen** i može se isključiti po želji), kao i sklopivu fioku **Zajednički pojmovnik (Whisper + LLM)**.
-  - **Zajednički pojmovnik, sačuvani profili i imena iz naziva fajla:** Unesite ili nalepite više pojmova odvojenih zarezom ili novim redom (`pojam1, Izvor => Prevod`) na jednom mestu kako bi ih koristili i Whisper u početnom promptu (bez fonetskog kvarenja imena) i LLM prevodilac. Sačuvajte ponovno upotrebljive **Profile pojmovnika** (izbor, čuvanje/ažuriranje i brisanje direktno u fioci Zajedničkog pojmovnika) za različite emisije ili klijente. EasySRT Studio takođe automatski izdvaja vlastita imena i akronime iz naziva uvezenih audio/video fajlova i prosleđuje ih Whisper-u i prevodiocu uz niži prioritet u odnosu na vaš ručni pojmovnik.
-  - **`Titlovi`:** Profili `Standard` (`2 × 42`), `Reels / Shorts` (`1 × 20`) ili `Custom` (`1–4` balansirana reda), brojčane granice znakova/redova/CPS/trajanja i `Fit CPS (N)`.
-  - **`Modeli` i `Izvoz`:** Izbor Oflajn ili Cloud AI režima u kartici **`Modeli`**, odnosno izbor `.SRT`/`.VTT`/`.TXT` formata, UTF-8 BOM-a, dvostrukog izvoza i načina izvoza za više klipova (**`Jedinstvena sekvenca`** naspram **`Podeljeno po klipu`**) u kartici **`Izvoz`**.
-  - **`Opšte` i `Privatnost`:** Jezik interfejsa, podrazumevano pismo, putanja skladišta, sačuvane sesije, provera ažuriranja i prijava greške nalaze se u **`Opšte`**, dok su svi GDPR/ZZPL prekidači telemetrije i pregled JSON primera izdvojeni u posebnu karticu **`Privatnost`**.
+- **Media Bin priprema, dvoredni redovi i režimi `Sekvenca` vs. `Batch`:**
+  - Uvezeni fajlovi ulaze u **Media Bin** (gornji levi panel) gde se u pozadini pokreće **Intake Probe** analiza **bez automatskog ubacivanja na prazan tajmlajn**. Svaki kompaktni **dvoredni red** prikazuje status i ime fajla u 1. redu, a metapodatke, oznake analize, cenu, broj titlova za proveru (`⚠ N`) i eventualno brzo prebacivanje **`SR → SR • Poliranje`** u 2. redu — uz lebdeću `:hover` traku akcija sa punom pozadinom.
+  - Kada je u listi `4+` fajlova, automatski se prikazuje kompaktna traka za pretragu, filter i dugme **`Ukloni završene`**.
+  - **Režim `Sekvenca` (Magnetni tajmlajn za više klipova):** Označite više snimaka (`Klik`, `Ctrl+Klik`, `Shift+Klik`) i prevucite ih za ručku — ili kliknite **`+ Tajmlajn`** — da biste višedelne snimke spojili uzastopno na Kanal 1, zatim kliknite **`Pokreni sekvencu`** za neprekidnu transkripciju i prevod preko prelaza.
+  - **Režim `Batch` (Nezavisni fajlovi):** Prebacite zaglavlje Media Bin panela na **`Batch`** kada obrađujete nepovezane snimke koji treba da ostanu odvojeni projekti i posebni fajlovi titlova.
+- **7 kartica Podešavanja (`Obrada`, `Titlovi`, `Modeli`, `Izvoz`, `Prečice`, `Opšte`, `Privatnost`):**
+  - **`Obrada`:** Izvorni/ciljni jezik, srpsko pismo (`Latinica` / `Ćirilica`), stil prevoda (`Prirodni` / `Formalni`), trodelni izbor obraćanja (**`Auto` | `Persiranje (Vi)` | `Neformalno (ti)`** uz `Probe: Vi`/`ti`), matrica prekidača (**LLM lektura**, **Novi titl pri promeni govornika**, **Ispravka izvornog transkripta**, **Uklanjanje poštapalica**, **Dijaloške crte (`- `)** podrazumevano uključene) i upozorenje **`SR → SR • Poliranje`** sa dugmetom **`Prevedi na EN`** čim se prepoznati jezik poklopi sa ciljnim.
+  - **Troslojni sistem pojmovnika:** U kartici **`Obrada`** važi strog redosled prioriteta: **(1) Vaš ručni pojmovnik / sačuvani profil** (uključujući pojmove dodate klikom na **`+ Pojmovnik`** posle ručne izmene), **(2) Globalni Read-Only domenski paket** (8 ekavskih paketa: *Košarka, Fudbal, Tenis, Tech/AI, Automobilizam, Gejming, Medicina, Biznis i finansije*; automatski se bira prema temi/transkriptu i filtrira na `<= 20` aktivnih termina uz oznaku `Global: Košarka • 8 termina`, kao i meni **„Uvezi starter paket ▾“** za oflajn šablone) i **(3) Dinamički AI mini-pojmovnik** (`<= 15` termina).
+  - **`Titlovi`:** Profili `Standard` (`2 × 42`), `Reels / Shorts` (`1 × 20`) ili `Custom` (`1–4` balansirana reda), brojčane granice znakova/redova/CPS/trajanja, `Fit CPS (N)` i prekidač **`Automatski skrati preduge titlove (> max CPS)`** (`autoCondenseHighCps`, podrazumevano uključen za Cloud režim).
+  - **`Modeli`:** Izbor od 11 Cloud provajdera sa zelenim tačkama za podešene ključeve, osvežavanje modela uživo, **Testiraj konekciju**, unos ključeva po provajderu i kartica **Potrošnja i troškovi**.
+  - **`Izvoz`:** `.SRT`/`.VTT`/`.TXT`, UTF-8 BOM, dvostruki `.srt` i izbor **`Jedinstvena sekvenca`** vs. **`Podeljeno po klipu`**. Kada postoje titlovi preko `max_cps`, prozor za izvoz prikazuje neobavezujuću žutu traku sa dugmetom **`Fit CPS`** jednim klikom.
+  - **`Prečice`:** Interaktivni snimač za sve **22 studijske akcije** sa pretragom, resetovanjem pojedinačne ili svih prečica, `×` uklanjanjem, proverom bezbednosti za unos teksta, automatskim rešavanjem konflikata i **fizičkim `KeyboardEvent.code` prepoznavanjem** za srpsku ćirilicu.
+  - **`Opšte`:** Jezik interfejsa, podrazumevano pismo, putanja skladišta, sačuvane sesije, **3 gotova rasporeda panela** (`Uravnotežen`, `Fokus na editor`, `Fokus na tajmlajn`) + **Vrati podrazumevano**, provera ažuriranja i prijava greške.
+  - **`Privatnost`:** Dobrovoljni GDPR/ZZPL prekidači telemetrije, pregled tačnog JSON primera, prekidač za **24h proveru ažuriranja** i prekidač **`Sinhronizuj globalne domenske pojmovnike (Read-Only)`** + dugme **Sinhronizuj odmah** sa brojem paketa i vremenom poslednje sinhronizacije.
 
 ---
 
-## 4. Cinema dvostruki editor, tajmlajn i prečice na tastaturi
+## 4. Ravni `1px` NLE radni prostor, 4 promenljive linije i 22 prečice
 
-Radni prostor spaja paralelni editor za **Original** i **Prevod** (tamne Cinema kartice bez okvira i suvišnih klizača, uz nezavisnu veličinu fonta i automatsko čuvanje na svakih `600 ms`) sa trokanalnim striming **Magnetnim Waveform tajmlajnom**:
+Radni prostor koristi ravnu tamnu `#06070a` NLE estetiku sa oštrim `1px` ivicama, kontejnerski prilagodljivim karticama, automatskim čuvanjem na `600 ms`, striming **Magnetnim Waveform tajmlajnom** (`100%–2000%` zum oko kursora) i **4 nezavisna klizača za podelu panela**:
 
-- **Magnetni Kanal 1 (`MP3 / Audio`) i precizna reprodukcija:** Prevucite snimke iz Media Bin liste na Kanal 1 da biste spojili višedelne fajlove bez razmaka, promenili im redosled magnetno ili uklonili klip (`Delete` / `×`). Reprodukcija bez čujnog prekida prelazi sa klipa na klip putem Web Audio unapred zakazivanja (kraći snimci) ili lokalnog `127.0.0.1` HTTP/1.1 Range striming servera (duži audio/video snimci).
-- **Prati plejhed (`Follow Playhead`) i zadržavanje titla preko pauza:** Podrazumevano aktivno dugme na traci tajmlajna automatski skroluje pregled tokom uvećanja (`100%–2000%`) i zadržava aktivni titl prikazan i preko kratkih pauza bez treperenja na „Nema aktivnog titla“.
-- **Ekskluzivni `Space` transport:** Pritiskom na `Space` / `Shift+Space` van tekstualnih polja uvek pokrećete/zaustavljate tajmlajn (čak i ako je fokus bio na dugmetu ili preko virtuelne tastature), dok modalni dijalozi normalno zadržavaju fokus tastature.
+- **4 nezavisna klizača (Splitters):** Prevlačite granice između **(1) Fajlovi ↔ Podešavanja**, **(2) Gornji red ↔ Dvostruki editor**, **(3) Original ↔ Prevod** i **(4) Dvostruki editor ↔ Tajmlajn**. Svaki klizač podržava strelice (`16 px` korak), **dvoklik** za vraćanje samo te linije, ograničenje pri promeni veličine prozora i pamćenje u `localStorage`. Gotovi rasporedi su u **Podešavanja → Opšte**.
+- **Brza ASR provera (`Proveri: N` i markeri na tajmlajnu):** Verovatnoće Whisper reči računaju pouzdanost svakog titla (`asrConfidence`) i izdvajaju sumnjive reči (`lowConfidenceWords`, do `5` reči). Koristite žutu oznaku **`Proveri: N`** i dugmad **`<` / `>`** u zaglavlju editora da skačete isključivo između sumnjivih titlova, pregledate označene reči u **Originalu** i kliknete **`Potvrdi OK`** (`Alt + Enter`) — ili ručno izmenite titl — da uklonite upozorenje. Sumnjivi titlovi imaju i diskretne **`4×4px` žute markere u uglu** na tajmlajnu.
+- **Samoučeći čip `+ Pojmovnik`:** Ručna ispravka vlastitog imena ili pojma u polju **Prevod** prikazuje kratki čip **`+ Pojmovnik: "FS" → "Efes" [Dodaj] [×]`** iznad editora kako bi naredne serije odmah koristile tačan naziv.
+- **Inline izbor obraćanja i ekskluzivni `Space`:** Prebacujte `Auto | Vi | ti` direktno pored `Prirodni | Formalni` u zaglavlju **Prevoda**. `Space` uvek upravlja reprodukcijom van tekstualnih polja (i poštuje otvorene dijaloge).
 
-| Prečica / Akcija | Dejstvo |
-| :--- | :--- |
-| `Space` | Pusti / Pauziraj zvuk na trenutnoj poziciji markera |
-| `Shift + Space` | Pusti snimak od samog početka (`00:00.000`) |
-| `←` / `→` | Pomeri marker unazad / unapred za 1 frejm (`40 ms`) |
-| `Shift + ←` / `Shift + →` | Skoči unazad / unapred za `1 sekundu` |
-| `↑` / `↓` | Pređi na sledeći / prethodni titl i odmah ga preslušaj |
-| `C` | Preseci titl tačno na poziciji markera (uz čist razmak disanja od `80 ms`) |
-| `Alt + 1` / `Alt + 2` | Fokusiraj polje **Original** (`Alt+1`) ili **Prevod** (`Alt+2`) aktivnog titla |
-| `Ctrl + S` / `Ctrl + Enter` | Sačuvaj izmenu u polju za tekst (`Ctrl + Enter` ujedno vraća fokus na tajmlajn) |
-| `Esc` | Izađi iz polja za tekst nazad na prečice tajmlajna |
-| `Ctrl + Z` / `Ctrl + Y` | Opozovi (Undo) / Ponovi (Redo) izmene teksta i tajmlajna (`Ctrl + Shift + Z` takođe ponavlja) |
-| **Točkić miša na tajmlajnu** | Glatko zumiranje oko kursora od **100% do 2000%** |
-| **Prevlačenje leve / desne ivice titla** | Precizno podešavanje početka i kraja titla direktno prema zvučnom talasu |
+Svih **22 prečice** koriste fizički kod tastera (`KeyboardEvent.code`), pa rade identično i na **srpskoj ćirilici (`ЉЊЕРТЗ`)**, a mogu se prilagoditi u **Podešavanja → Prečice**:
+
+| Grupa | Akcija | Podrazumevana prečica | Dejstvo |
+| :--- | :--- | :--- | :--- |
+| Reprodukcija | Pusti / Pauziraj | `Space` | Pokreni / pauziraj reprodukciju na markeru |
+| Reprodukcija | Korak nazad / napred | `←` / `→` | Pomeri marker za 1 frejm (`40 ms`) |
+| Reprodukcija | Skok nazad / napred | `Shift + ←` / `Shift + →` | Pomeri marker za `1 sekundu` |
+| Navigacija | Prethodni / Sledeći titl | `↓` / `↑` | Pređi na prethodni / sledeći titl i preslušaj |
+| Navigacija | Prethodni / Sledeći sporan titl | `Alt + ↑` / `Alt + ↓` | Skači između titlova označenih za proveru (`Proveri: N`) |
+| Navigacija | Fokusiraj editor | `Alt + 2` | Fokusiraj polje **Prevod** aktivnog titla |
+| Navigacija | Fokusiraj pretragu | `Ctrl + F` | Fokusiraj pretragu liste / titlova |
+| Uređivanje | Preseci titl | `C` | Preseci titl na poziciji markera (`80 ms` razmak) |
+| Uređivanje | Spoji titl | `Alt + M` | Spoji aktivni titl sa sledećim |
+| Uređivanje | Obriši titl | `Alt + Backspace` | Obriši aktivni titl |
+| Uređivanje | Potvrdi OK | `Alt + Enter` | Ukloni `low_asr_confidence` upozorenje |
+| Uređivanje | Undo / Redo | `Ctrl + Z` / `Ctrl + Y` | Opozovi / ponovi izmene teksta i tajmlajna |
+| Tok rada | Prati plejhed | `Alt + F` | Uključi / isključi automatsko praćenje na tajmlajnu |
+| Tok rada | Fit CPS | `Alt + C` | Pokreni ciljano skraćivanje prebrzih titlova |
+| Tok rada | Prevedi projekat | `Alt + T` | Pokreni prevođenje / poliranje aktivnog projekta |
+| Tok rada | Sačuvaj projekat | `Ctrl + S` | Odmah sačuvaj izmene u checkpoint |
+| Tok rada | Izvezi titlove | `Ctrl + E` | Otvori prozor za izvoz |
 
 ---
 
 ## 5. Srpski jezički alati i izvoz titlova
 
-- **Zaključano obraćanje na nivou projekta (`Auto` / `Persiranje (Vi)` / `Neformalno (ti)`):** Nezavisno birajte govorni ili formalni ton od persiranja (`Vi`) ili obraćanja na `ti`. Kada je izabran `Auto`, oznaka pozadinske analize (`Probe: Vi` / `Probe: ti`) zaključava isti registar kroz sve pakete prevoda kako dugi intervjui ili podkasti nikada ne bi mešali `Vi` i `ti`.
-- **Spajanje mikro-titlova, zaštita prefiksa i uklanjanje kalkova:** Automatski spaja prekratke isečke istog govornika, čuva prefikse vezane za osnovu reči, uklanja ponovljene ASR eho linije, popravlja veliko slovo na granici titlova i primenjuje prirodnu srpsku rekciju glagola, vokativ stranih imena i pravopis zapeta (`I,`, `Tako da,`).
-- **Trenutna promena stila `Prirodni` ↔ `Formalni` (`0 ms`):** Uporedite ili jednim klikom prebacite između živog govornog srpskog jezika (`Natural`) i zvaničnog/televizijskog registra (`Formal`). Keširane varijante se menjaju trenutno uz čuvanje vaših ručnih izmena za svaki stil posebno.
-- **Ekavski standard i determinističko preslovljavanje `Latinica ↔ Ćirilica`:** Ugrađeni normalizator osigurava čist ekavski izgovor i preslovljava tekst uz pravilno pisanje digrafa (`Ljubav` ↔ `Љубав`, `LJUBAV` ↔ `ЉУБАВ`), morfološke izuzetke na granici prefiksa (`injekcija` → `инјекција`, `konjugacija` → `конјугација`, `Tanjug` → `Танјуг`) i netaknute HTML/ASS oznake i linkove.
-- **Auto-Fit CPS jednim klikom:** Ciljano sažima samo one titlove koji prelaze dozvoljenu brzinu čitanja (`high_cps` / `line_too_long`), dok ostale titlove ne dira.
-- **Višeformati i višeklipni izvoz (`Jedinstvena sekvenca` vs. `Podeljeno po klipu`):** Izvezite **`.SRT`**, **`.VTT`** ili čist **`.TXT`** transkript, uz opcioni **UTF-8 BOM** i opcioni dvostruki izvoz (prevedeni `.srt` + izvorni `.srt`). Kada sekvenca na tajmlajnu ima više klipova, izaberite **Jedinstvena sekvenca** (jedan neprekidan fajl od `00:00:00,000`) ili **Podeljeno po klipu** (automatska podela po granicama klipova sa vraćanjem vremena na `00:00:00,000` i rednim brojevima `1..N`). Ako ste uključili dobrovoljno deljenje anonimizovanih parova izmena, prozor za izvoz prikazuje broj izmenjenih titlova (maskiranih pomoću `[NAME]`/`[NUM]`) uz opciju **„Preskoči za ovaj izvoz“** jednim klikom.
+- **Dvoprozorska analiza podkasta (`> 5 min`):** Za snimke duže od `5 minuta`, pozadinska analiza uzima dva kratka uzorka — **`[Intro]`** (`0–18 s`) i **`[Main conversation]`** (`25 s` centrirano na `20%` trajanja) — kako formalan uvod ne bi nametnuo persiranje (`Vi`) dugom neformalnom podkastu.
+- **Prošireno uklanjanje srpskih poštapalica i jače `SR → SR` poliranje:** Kada je uključeno **Uklanjanje poštapalica**, govorne poštapalice (`kako da kažem`, `da kažem`, `hoću da kažem`, `mislim da kažem`, `u suštini`, `na neki način`, `znači`, `ovaj`, `onaj`, `kako se zove` itd.) izostavljaju se i za `SR → SR` i za `SR → EN` bez gubitka bukvalnog značenja. `PolishSerbian` ispravlja Whisper greške u rodu/padežu/broju uz prirodnu ekavicu, dok **Ispravka izvornog transkripta** oporavlja fonetske greške kod stranog akcenta.
+- **Trenutni prelaz `Prirodni` ↔ `Formalni` (`0 ms`) i ekavica / pismo:** Nezavisno čuvanje ručnih izmena po stilu, striktan ekavski standard i determinističko preslovljavanje **Latinica ↔ Ćirilica** uz pravilno pisanje digrafa (`Ljubav` ↔ `Љубав`, `LJUBAV` ↔ `ЉУБАВ`) i izuzetaka na granici prefiksa (`injekcija` → `инјекција`, `konjugacija` → `конјугација`, `Tanjug` → `Танјуг`).
+- **Auto-Fit CPS i upozorenje pri izvozu:** Uključite **`Automatski skrati preduge titlove`** u **Podešavanja → Titlovi** kako bi program posle prevoda sam skratio samo neusaglašene grupe, ili kliknite **`Fit CPS`** direktno iz neobavezujuće žute trake u prozoru za izvoz.
+- **Višeformati i višeklipni izvoz (`Jedinstvena sekvenca` vs. `Podeljeno po klipu`):** Izvezite **`.SRT`**, **`.VTT`** ili **`.TXT`** sa opcionim **UTF-8 BOM** i dvostrukim `.srt` fajlom, kao jednu sekvencu ili podeljeno po klipovima (`00:00:00,000`, `1..N`). Ako je Nivo 3 uključen, prozor za izvoz nudi dugme **„Preskoči za ovaj izvoz“**.
 
 ---
 
-## 6. Privatnost, dobrovoljna telemetrija i automatska ažuriranja
+## 6. Privatnost, dobrovoljna telemetrija, sinhronizacija pojmovnika i ažuriranja
 
-EasySRT Studio čuva audio i video snimke, kompletne transkripte i API ključeve isključivo na vašem računaru (pogledajte [`PRIVACY.md`](../../../PRIVACY.md) za detaljne šeme i rokove čuvanja):
+EasySRT Studio čuva audio i video snimke, kompletne transkripte, API ključeve i lokalni evidencionik troškova isključivo na vašem računaru (pogledajte [`PRIVACY.md`](../../../PRIVACY.md) za detaljne šeme i rokove čuvanja):
 
-- **Čarobnjak za podešavanje i prelazak sa `v0.4.0`:** Sva tri opciona prekidača telemetrije (**Izveštaji o padovima**, **Anonimne metrike korišćenja i kvaliteta** i **Anonimizovani parovi prevoda**) su **podrazumevano isključena**. Korisnici koji nadograđuju sa verzije `v0.4.0` moraju izričito potvrditi izbor u **Podešavanja → Privatnost** pre nego što bilo kakav izveštaj o padu bude poslat.
-- **Podešavanja (`Privatnost`) i pregled tačnog JSON-a:** Promenite bilo koji od tri prekidača telemetrije ili prekidač za **24-časovnu proveru ažuriranja** u **Podešavanja → Privatnost**. Kliknite na **„Pogledaj tačan primer JSON-a“** da vidite tačan anonimizovani JSON format za svaki nivo (i da li su aktivni `DO_NOT_TRACK=1` ili `EASYSRT_TELEMETRY_URL=off`).
-- **Preskakanje za pojedinačni izvoz:** Čak i ako ste uključili deljenje anonimizovanih parova izmena (Nivo 3), u prozoru za izvoz možete jednim klikom izabrati **„Preskoči za ovaj izvoz“** kada obrađujete poverljive materijale.
-- **Potpisano 24h automatsko ažuriranje:** Proverava nova izdanja jednom u 24 sata iz Rust pozadine (`easysrt-telemetry.ig-systems.rs/v1/update/latest.json`, uz automatski prelazak na GitHub Releases ako je potrebno) uz `minisign` kriptografsku proveru i bez čuvanja IP adresa.
+- **Izričit pristanak i bezbedna nadogradnja:** Sva tri opciona prekidača telemetrije (**Izveštaji o padovima**, **Anonimne metrike korišćenja i kvaliteta** i **Anonimizovani parovi prevoda**) su **podrazumevano isključena**. Korisnici starijih instalacija (`privacyConsentVersion: 0`) moraju potvrditi izbor u **Podešavanja → Privatnost** pre slanja bilo kog izveštaja o padu.
+- **Podešavanja (`Privatnost`) i pregled tačnog JSON-a:** Upravljajte sa sva tri prekidača telemetrije, **24-časovnom proverom ažuriranja** i **Read-Only sinhronizacijom globalnih pojmovnika** u **Podešavanja → Privatnost**. Kliknite na **„Pogledaj tačan primer JSON-a“** da vidite tačan format i status prekidača `DO_NOT_TRACK=1` / `EASYSRT_TELEMETRY_URL=off`.
+- **Read-Only SHA-256 sinhronizacija pojmovnika:** Preuzima samo javne ekavske domenske pakete preko `GET`/`HEAD` (`SHA-256` provera pre upisa; nula korisničkih podataka se šalje). Ugrađeni početni paketi (`basketball`, `medical`, `tech_ai`) rade i bez interneta ili kada su pozadinski zahtevi blokirani.
+- **Potpisano 24h automatsko ažuriranje (automatsko otvaranje obaveštenja):** Proverava nova izdanja jednom u 24 sata iz Rust pozadine (`easysrt-telemetry.ig-systems.rs/v1/update/latest.json`, uz rezervu na GitHub Releases) sa `minisign` proverom i bez čuvanja IP adresa. Kada postoji nova verzija pri pokretanju (a Čarobnjak je zatvoren), prozor **UpdaterModal** se automatski otvara jednom u 24 sata.
