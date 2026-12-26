@@ -251,6 +251,8 @@ fn parse_subtitle_content_internal(
             translated_variants: std::collections::BTreeMap::new(),
             cps: 0.0,
             warnings: Vec::new(),
+            asr_confidence: None,
+            low_confidence_words: Vec::new(),
         };
         segmenter::compute_cue_metrics(&mut cue, &normalized_rules);
         cues.push(cue);
@@ -363,6 +365,8 @@ pub fn import_subtitle_path(path: &Path, options: &JobOptions) -> Result<Subtitl
         timeline_clips: Vec::new(),
         error_message: None,
         updated_at: chrono::Utc::now().to_rfc3339(),
+        last_usage: None,
+        matched_global_glossary_pack: None,
     })
 }
 
@@ -643,6 +647,8 @@ pub fn try_load_companion_subtitles(
         timeline_clips: Vec::new(),
         error_message: None,
         updated_at: chrono::Utc::now().to_rfc3339(),
+        last_usage: None,
+        matched_global_glossary_pack: None,
     }))
 }
 

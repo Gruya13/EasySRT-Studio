@@ -559,6 +559,8 @@ mod tests {
                 translated_variants: std::collections::BTreeMap::new(),
                 cps: 12.0,
                 warnings: vec![],
+                asr_confidence: None,
+                low_confidence_words: Vec::new(),
             },
             SubtitleCue {
                 id: 2,
@@ -569,6 +571,8 @@ mod tests {
                 translated_variants: std::collections::BTreeMap::new(),
                 cps: 13.0,
                 warnings: vec![],
+                asr_confidence: None,
+                low_confidence_words: Vec::new(),
             },
         ]
     }
@@ -635,6 +639,8 @@ mod tests {
             timeline_clips: Vec::new(),
             error_message: None,
             updated_at: "2026-11-22T18:00:00Z".to_string(),
+            last_usage: None,
+            matched_global_glossary_pack: None,
         };
 
         let opts = ExportOptions {
@@ -690,6 +696,8 @@ mod tests {
             timeline_clips: Vec::new(),
             error_message: None,
             updated_at: "2026-11-22T18:00:00Z".to_string(),
+            last_usage: None,
+            matched_global_glossary_pack: None,
         };
 
         let export_opts = ExportOptions {
@@ -762,6 +770,8 @@ mod tests {
             timeline_clips: Vec::new(),
             error_message: None,
             updated_at: "2026-11-25T11:00:00Z".to_string(),
+            last_usage: None,
+            matched_global_glossary_pack: None,
         };
 
         let opts = ExportOptions {
@@ -822,6 +832,8 @@ mod tests {
                 translated_variants: std::collections::BTreeMap::new(),
                 cps: 10.0,
                 warnings: vec![],
+                asr_confidence: None,
+                low_confidence_words: Vec::new(),
             },
             SubtitleCue {
                 id: 2,
@@ -832,6 +844,8 @@ mod tests {
                 translated_variants: std::collections::BTreeMap::new(),
                 cps: 10.0,
                 warnings: vec![],
+                asr_confidence: None,
+                low_confidence_words: Vec::new(),
             },
             // Boundary-straddling cue with majority in clip 2 (10_500..12_200 = 1700ms vs 0ms in clip 1)
             SubtitleCue {
@@ -843,6 +857,8 @@ mod tests {
                 translated_variants: std::collections::BTreeMap::new(),
                 cps: 10.0,
                 warnings: vec![],
+                asr_confidence: None,
+                low_confidence_words: Vec::new(),
             },
             SubtitleCue {
                 id: 4,
@@ -853,6 +869,8 @@ mod tests {
                 translated_variants: std::collections::BTreeMap::new(),
                 cps: 10.0,
                 warnings: vec![],
+                asr_confidence: None,
+                low_confidence_words: Vec::new(),
             },
         ];
 
@@ -872,6 +890,8 @@ mod tests {
             timeline_clips: clips,
             error_message: None,
             updated_at: "2026-11-28T12:00:00Z".to_string(),
+            last_usage: None,
+            matched_global_glossary_pack: None,
         };
 
         // 1. Unified mode exports a single continuous SRT

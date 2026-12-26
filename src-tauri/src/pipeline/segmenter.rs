@@ -1940,6 +1940,8 @@ pub fn segment_words_with_dialogue_dashes(
         timeline_clips: Vec::new(),
         error_message: None,
         updated_at: chrono::Utc::now().to_rfc3339(),
+        last_usage: None,
+        matched_global_glossary_pack: None,
     })
 }
 
@@ -2399,6 +2401,8 @@ fn segment_words_core(
             translated_variants: std::collections::BTreeMap::new(),
             cps: 0.0,
             warnings: Vec::new(),
+            asr_confidence: None,
+            low_confidence_words: Vec::new(),
         };
         compute_cue_metrics(&mut cue, &rules);
         cues_with_meta.push(CueWithMeta {
@@ -3462,6 +3466,8 @@ mod tests {
             translated_variants: std::collections::BTreeMap::new(),
             cps: 0.0,
             warnings: Vec::new(),
+            asr_confidence: None,
+            low_confidence_words: Vec::new(),
         };
         compute_cue_metrics(&mut critical_cue, &rules);
         assert!(critical_cue.cps > rules.max_cps + 4.0);
@@ -3485,6 +3491,8 @@ mod tests {
             translated_variants: std::collections::BTreeMap::new(),
             cps: 0.0,
             warnings: Vec::new(),
+            asr_confidence: None,
+            low_confidence_words: Vec::new(),
         };
         compute_cue_metrics(&mut high_cue, &rules);
         assert_eq!(high_cue.cps, 19.0);
@@ -3500,6 +3508,8 @@ mod tests {
             translated_variants: std::collections::BTreeMap::new(),
             cps: 0.0,
             warnings: Vec::new(),
+            asr_confidence: None,
+            low_confidence_words: Vec::new(),
         };
         compute_cue_metrics(&mut long_cue, &rules);
         assert_eq!(long_cue.warnings, vec!["duration_too_long".to_string()]);
@@ -3802,6 +3812,8 @@ mod tests {
                 translated_variants: std::collections::BTreeMap::new(),
                 cps: 0.0,
                 warnings: Vec::new(),
+                asr_confidence: None,
+                low_confidence_words: Vec::new(),
             };
             compute_cue_metrics(&mut cue, &rules);
             CueWithMeta {
@@ -4030,6 +4042,8 @@ mod tests {
                 translated_variants: std::collections::BTreeMap::new(),
                 cps: 0.0,
                 warnings: Vec::new(),
+                asr_confidence: None,
+                low_confidence_words: Vec::new(),
             };
             compute_cue_metrics(&mut cue, &norm);
             CueWithMeta {
@@ -4388,6 +4402,8 @@ mod tests {
                 translated_variants: std::collections::BTreeMap::new(),
                 cps: 0.0,
                 warnings: Vec::new(),
+                asr_confidence: None,
+                low_confidence_words: Vec::new(),
             };
             compute_cue_metrics(&mut cue, &rules);
             cue
@@ -4688,6 +4704,8 @@ mod tests {
                 translated_variants: std::collections::BTreeMap::new(),
                 cps: 0.0,
                 warnings: Vec::new(),
+                asr_confidence: None,
+                low_confidence_words: Vec::new(),
             };
             compute_cue_metrics(&mut cue, &standard_rules);
             assert_eq!(cue.cps, expected_cps);
@@ -4741,6 +4759,8 @@ mod tests {
                 translated_variants: std::collections::BTreeMap::new(),
                 cps: 0.0,
                 warnings: Vec::new(),
+                asr_confidence: None,
+                low_confidence_words: Vec::new(),
             };
             compute_cue_metrics(&mut cue, &rules);
             cue
@@ -4882,6 +4902,8 @@ mod tests {
                 translated_variants: std::collections::BTreeMap::new(),
                 cps: 0.0,
                 warnings: Vec::new(),
+                asr_confidence: None,
+                low_confidence_words: Vec::new(),
             };
             compute_cue_metrics(&mut cue, &rules);
             cue
@@ -5051,6 +5073,8 @@ mod tests {
                 translated_variants: std::collections::BTreeMap::new(),
                 cps: 0.0,
                 warnings: Vec::new(),
+                asr_confidence: None,
+                low_confidence_words: Vec::new(),
             };
             compute_cue_metrics(&mut cue, &rules);
             cue
@@ -5297,6 +5321,8 @@ mod tests {
                 translated_variants: std::collections::BTreeMap::new(),
                 cps: 10.0,
                 warnings: vec![],
+                asr_confidence: None,
+                low_confidence_words: Vec::new(),
             },
             SubtitleCue {
                 id: 2,
@@ -5307,6 +5333,8 @@ mod tests {
                 translated_variants: std::collections::BTreeMap::new(),
                 cps: 10.0,
                 warnings: vec![],
+                asr_confidence: None,
+                low_confidence_words: Vec::new(),
             },
             // 2. Genuine sentence-terminal boundary + uppercase next cue gets "- "
             SubtitleCue {
@@ -5318,6 +5346,8 @@ mod tests {
                 translated_variants: std::collections::BTreeMap::new(),
                 cps: 10.0,
                 warnings: vec![],
+                asr_confidence: None,
+                low_confidence_words: Vec::new(),
             },
             SubtitleCue {
                 id: 4,
@@ -5328,6 +5358,8 @@ mod tests {
                 translated_variants: std::collections::BTreeMap::new(),
                 cps: 10.0,
                 warnings: vec![],
+                asr_confidence: None,
+                low_confidence_words: Vec::new(),
             },
         ];
 

@@ -3292,6 +3292,8 @@ mod tests {
                     translated_variants: BTreeMap::new(),
                     cps: 11.0,
                     warnings: vec![],
+                    asr_confidence: None,
+                    low_confidence_words: Vec::new(),
                 },
                 SubtitleCue {
                     id: 2,
@@ -3302,6 +3304,8 @@ mod tests {
                     translated_variants: BTreeMap::new(),
                     cps: 10.0,
                     warnings: vec![],
+                    asr_confidence: None,
+                    low_confidence_words: Vec::new(),
                 },
                 SubtitleCue {
                     id: 3,
@@ -3312,6 +3316,8 @@ mod tests {
                     translated_variants: BTreeMap::new(),
                     cps: 15.0,
                     warnings: vec![],
+                    asr_confidence: None,
+                    low_confidence_words: Vec::new(),
                 },
                 SubtitleCue {
                     id: 4,
@@ -3322,6 +3328,8 @@ mod tests {
                     translated_variants: BTreeMap::new(),
                     cps: 11.5,
                     warnings: vec![],
+                    asr_confidence: None,
+                    low_confidence_words: Vec::new(),
                 },
             ],
             phase: JobPhase::Translating,
@@ -3331,6 +3339,8 @@ mod tests {
             timeline_clips: Vec::new(),
             error_message: None,
             updated_at: "2026-11-22T18:00:00Z".to_string(),
+            last_usage: None,
+            matched_global_glossary_pack: None,
         }
     }
 
@@ -3835,6 +3845,8 @@ mod tests {
                     translated_variants: BTreeMap::new(),
                     cps: 16.0,
                     warnings: vec![],
+                    asr_confidence: None,
+                    low_confidence_words: Vec::new(),
                 },
                 SubtitleCue {
                     id: 2,
@@ -3845,6 +3857,8 @@ mod tests {
                     translated_variants: BTreeMap::new(),
                     cps: 8.0,
                     warnings: vec![],
+                    asr_confidence: None,
+                    low_confidence_words: Vec::new(),
                 },
             ],
             phase: JobPhase::Translating,
@@ -3854,6 +3868,8 @@ mod tests {
             timeline_clips: Vec::new(),
             error_message: None,
             updated_at: "2026-11-22T22:00:00Z".to_string(),
+            last_usage: None,
+            matched_global_glossary_pack: None,
         };
 
         let endpoint = LlmEndpointConfig {
@@ -4576,6 +4592,8 @@ mod tests {
                 translated_variants: BTreeMap::new(),
                 cps: 8.0,
                 warnings: vec![],
+                asr_confidence: None,
+                low_confidence_words: Vec::new(),
             },
             SubtitleCue {
                 id: 2,
@@ -4586,6 +4604,8 @@ mod tests {
                 translated_variants: BTreeMap::new(),
                 cps: 0.0,
                 warnings: vec![],
+                asr_confidence: None,
+                low_confidence_words: Vec::new(),
             },
             SubtitleCue {
                 id: 3,
@@ -4596,6 +4616,8 @@ mod tests {
                 translated_variants: BTreeMap::new(),
                 cps: 0.0,
                 warnings: vec![],
+                asr_confidence: None,
+                low_confidence_words: Vec::new(),
             },
             SubtitleCue {
                 id: 4,
@@ -4606,6 +4628,8 @@ mod tests {
                 translated_variants: BTreeMap::new(),
                 cps: 12.9,
                 warnings: vec![],
+                asr_confidence: None,
+                low_confidence_words: Vec::new(),
             },
         ];
         prune_empty_filler_cues(&mut cues);
@@ -4625,6 +4649,8 @@ mod tests {
             translated_variants: BTreeMap::new(),
             cps: 0.0,
             warnings: vec![],
+            asr_confidence: None,
+            low_confidence_words: Vec::new(),
         }];
         prune_empty_filler_cues(&mut single_filler);
         assert!(single_filler.is_empty());
@@ -4706,6 +4732,8 @@ mod tests {
                 translated_variants: BTreeMap::new(),
                 cps: 10.0,
                 warnings: vec![],
+                asr_confidence: None,
+                low_confidence_words: Vec::new(),
             },
             SubtitleCue {
                 id: 2,
@@ -4716,6 +4744,8 @@ mod tests {
                 translated_variants: BTreeMap::new(),
                 cps: 11.0,
                 warnings: vec![],
+                asr_confidence: None,
+                low_confidence_words: Vec::new(),
             },
             SubtitleCue {
                 id: 3,
@@ -4726,6 +4756,8 @@ mod tests {
                 translated_variants: BTreeMap::new(),
                 cps: 11.0,
                 warnings: vec![],
+                asr_confidence: None,
+                low_confidence_words: Vec::new(),
             },
         ];
 
@@ -4791,6 +4823,8 @@ mod tests {
                 translated_variants: BTreeMap::new(),
                 cps: 6.0,
                 warnings: vec![],
+                asr_confidence: None,
+                low_confidence_words: Vec::new(),
             },
             SubtitleCue {
                 id: 2,
@@ -4801,6 +4835,8 @@ mod tests {
                 translated_variants: BTreeMap::new(),
                 cps: 6.0,
                 warnings: vec![],
+                asr_confidence: None,
+                low_confidence_words: Vec::new(),
             },
         ];
 
@@ -4838,6 +4874,8 @@ mod tests {
                 translated_variants: BTreeMap::new(),
                 cps: 10.0,
                 warnings: vec![],
+                asr_confidence: None,
+                low_confidence_words: Vec::new(),
             },
             SubtitleCue {
                 id: 2,
@@ -4848,6 +4886,8 @@ mod tests {
                 translated_variants: BTreeMap::new(),
                 cps: 6.0,
                 warnings: vec![],
+                asr_confidence: None,
+                low_confidence_words: Vec::new(),
             },
         ];
         shift_trailing_orphan_starters(&mut comma_cues, &rules);
@@ -4866,6 +4906,8 @@ mod tests {
                 translated_variants: BTreeMap::new(),
                 cps: 10.0,
                 warnings: vec![],
+                asr_confidence: None,
+                low_confidence_words: Vec::new(),
             },
             SubtitleCue {
                 id: 2,
@@ -4876,6 +4918,8 @@ mod tests {
                 translated_variants: BTreeMap::new(),
                 cps: 11.0,
                 warnings: vec![],
+                asr_confidence: None,
+                low_confidence_words: Vec::new(),
             },
         ];
         shift_trailing_orphan_starters(&mut vocative, &rules);
@@ -4893,6 +4937,8 @@ mod tests {
                 translated_variants: BTreeMap::new(),
                 cps: 12.0,
                 warnings: vec![],
+                asr_confidence: None,
+                low_confidence_words: Vec::new(),
             },
             SubtitleCue {
                 id: 2,
@@ -4903,6 +4949,8 @@ mod tests {
                 translated_variants: BTreeMap::new(),
                 cps: 7.0,
                 warnings: vec![],
+                asr_confidence: None,
+                low_confidence_words: Vec::new(),
             },
             SubtitleCue {
                 id: 3,
@@ -4913,6 +4961,8 @@ mod tests {
                 translated_variants: BTreeMap::new(),
                 cps: 8.0,
                 warnings: vec![],
+                asr_confidence: None,
+                low_confidence_words: Vec::new(),
             },
         ];
         shift_trailing_orphan_starters(&mut abbrev_and_pause, &rules);
@@ -4941,6 +4991,8 @@ mod tests {
                 translated_variants: BTreeMap::new(),
                 cps: 9.0,
                 warnings: vec![],
+                asr_confidence: None,
+                low_confidence_words: Vec::new(),
             },
             SubtitleCue {
                 id: 2,
@@ -4951,6 +5003,8 @@ mod tests {
                 translated_variants: BTreeMap::new(),
                 cps: 13.0,
                 warnings: vec![],
+                asr_confidence: None,
+                low_confidence_words: Vec::new(),
             },
         ];
         shift_trailing_orphan_starters(&mut full_next, &reels_rules);
@@ -5461,6 +5515,8 @@ mod tests {
             translated_variants: BTreeMap::new(),
             cps: 10.0,
             warnings: vec![],
+            asr_confidence: None,
+            low_confidence_words: Vec::new(),
         };
 
         for (prefix, dangling, tail) in [
@@ -5510,6 +5566,8 @@ mod tests {
             translated_variants: BTreeMap::new(),
             cps: 10.0,
             warnings: vec![],
+            asr_confidence: None,
+            low_confidence_words: Vec::new(),
         };
 
         // 1. Single post-comma orphan shifts across 1000ms gap when next cue starts lowercase
@@ -5571,6 +5629,8 @@ mod tests {
             translated_variants: BTreeMap::new(),
             cps: 10.0,
             warnings: vec![],
+            asr_confidence: None,
+            low_confidence_words: Vec::new(),
         };
 
         let mut cues = vec![
@@ -5670,6 +5730,8 @@ mod tests {
             translated_variants: BTreeMap::new(),
             cps: 10.0,
             warnings: vec![],
+            asr_confidence: None,
+            low_confidence_words: Vec::new(),
         };
 
         let mut latin = vec![
@@ -5723,6 +5785,8 @@ mod tests {
             translated_variants: BTreeMap::new(),
             cps: 10.0,
             warnings: vec![],
+            asr_confidence: None,
+            low_confidence_words: Vec::new(),
         };
 
         let cues = vec![
@@ -5836,6 +5900,8 @@ mod tests {
                     translated_variants: BTreeMap::new(),
                     cps: 10.0,
                     warnings: vec![],
+                    asr_confidence: None,
+                    low_confidence_words: Vec::new(),
                 },
                 SubtitleCue {
                     id: (i * 2 + 2) as u32,
@@ -5846,6 +5912,8 @@ mod tests {
                     translated_variants: BTreeMap::new(),
                     cps: 10.0,
                     warnings: vec![],
+                    asr_confidence: None,
+                    low_confidence_words: Vec::new(),
                 },
             ];
             shift_trailing_orphan_starters(&mut cues, &rules);
@@ -5867,6 +5935,8 @@ mod tests {
             translated_variants: BTreeMap::new(),
             cps: 10.0,
             warnings: vec![],
+            asr_confidence: None,
+            low_confidence_words: Vec::new(),
         };
 
         // 1. Mid-sentence and lowercase dialogue dashes must be stripped; genuine turn dashes remain

@@ -1708,6 +1708,8 @@ mod tests {
             translated_variants: BTreeMap::new(),
             cps: 12.0,
             warnings: Vec::new(),
+            asr_confidence: None,
+            low_confidence_words: Vec::new(),
         }
     }
 

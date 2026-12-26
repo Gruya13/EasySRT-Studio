@@ -614,7 +614,17 @@ async fn probe_media_file_entry(
             let mut local_guard: Option<llama_server::LlamaServerGuard> = None;
 
             let endpoint_opt = match config.translation.provider {
-                TranslationProviderKind::DeepSeek | TranslationProviderKind::CustomOpenAi => {
+                TranslationProviderKind::DeepSeek
+                | TranslationProviderKind::OpenAi
+                | TranslationProviderKind::Anthropic
+                | TranslationProviderKind::Gemini
+                | TranslationProviderKind::OpenRouter
+                | TranslationProviderKind::Groq
+                | TranslationProviderKind::Mistral
+                | TranslationProviderKind::Xai
+                | TranslationProviderKind::Together
+                | TranslationProviderKind::Fireworks
+                | TranslationProviderKind::CustomOpenAi => {
                     let app_ep = app.clone();
                     let cfg_ep = config.clone();
                     let prov = config.translation.provider;

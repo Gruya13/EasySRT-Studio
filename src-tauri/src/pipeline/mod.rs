@@ -219,6 +219,15 @@ fn llm_provider_label(provider: TranslationProviderKind) -> &'static str {
     match provider {
         TranslationProviderKind::LocalLlama => "localLlama",
         TranslationProviderKind::DeepSeek => "deepSeek",
+        TranslationProviderKind::OpenAi => "openAi",
+        TranslationProviderKind::Anthropic => "anthropic",
+        TranslationProviderKind::Gemini => "gemini",
+        TranslationProviderKind::OpenRouter => "openRouter",
+        TranslationProviderKind::Groq => "groq",
+        TranslationProviderKind::Mistral => "mistral",
+        TranslationProviderKind::Xai => "xai",
+        TranslationProviderKind::Together => "together",
+        TranslationProviderKind::Fireworks => "fireworks",
         TranslationProviderKind::CustomOpenAi => "customOpenAi",
     }
 }
@@ -290,6 +299,13 @@ fn resolve_llm_model_label(
             }
         }
         TranslationProviderKind::CustomOpenAi => "custom".to_string(),
+        other => config
+            .translation
+            .provider_models
+            .get(&other)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "unknown".to_string()),
     }
 }
 
@@ -760,6 +776,8 @@ async fn transcribe_audio_with_flag(
         timeline_clips: persisted_clips,
         error_message: None,
         updated_at: chrono::Utc::now().to_rfc3339(),
+        last_usage: None,
+        matched_global_glossary_pack: None,
     };
 
     storage::save_checkpoint(app, &project)?;
@@ -897,6 +915,10 @@ pub(crate) fn resolve_cloud_endpoint(
         }
         TranslationProviderKind::LocalLlama => Err(anyhow!(
             "resolve_cloud_endpoint called with LocalLlama provider"
+        )),
+        other => Err(anyhow!(
+            "Cloud provider '{}' endpoint registry is not yet wired",
+            llm_provider_label(other)
         )),
     }
 }
@@ -1959,6 +1981,8 @@ mod tests {
             timeline_clips: Vec::new(),
             error_message: None,
             updated_at: "2026-11-22T18:00:00Z".to_string(),
+            last_usage: None,
+            matched_global_glossary_pack: None,
         };
 
         let resegmented = resegment_project(
@@ -2007,6 +2031,8 @@ mod tests {
             timeline_clips: Vec::new(),
             error_message: None,
             updated_at: "2026-12-02T16:00:00Z".to_string(),
+            last_usage: None,
+            matched_global_glossary_pack: None,
         };
 
         let resegmented = resegment_project(project, SegmentRules::default()).unwrap();
@@ -2319,6 +2345,8 @@ EOF
                 address_form: AddressForm::Auto,
                 remove_fillers: true,
                 provider_override: Some(TranslationProviderKind::CustomOpenAi),
+                auto_condense_high_cps: false,
+                use_global_domain_glossary: true,
             },
             words: whisper_out.words,
             cues: standard_cues,
@@ -2329,6 +2357,8 @@ EOF
             timeline_clips: Vec::new(),
             error_message: None,
             updated_at: chrono::Utc::now().to_rfc3339(),
+            last_usage: None,
+            matched_global_glossary_pack: None,
         };
 
         let endpoint = LlmEndpointConfig {
@@ -2498,6 +2528,8 @@ EOF
             timeline_clips: Vec::new(),
             error_message: None,
             updated_at: "2026-11-22T22:00:00Z".to_string(),
+            last_usage: None,
+            matched_global_glossary_pack: None,
         };
 
         assert_eq!(
@@ -2639,6 +2671,8 @@ http.server.HTTPServer(("127.0.0.1", port), Handler).serve_forever()
                 translated_variants: BTreeMap::new(),
                 cps: 6.0,
                 warnings: vec![],
+                asr_confidence: None,
+                low_confidence_words: Vec::new(),
             }],
             phase: JobPhase::Translating,
             completed_translation_batches: 0,
@@ -2647,6 +2681,8 @@ http.server.HTTPServer(("127.0.0.1", port), Handler).serve_forever()
             timeline_clips: Vec::new(),
             error_message: None,
             updated_at: "2026-11-22T22:00:00Z".to_string(),
+            last_usage: None,
+            matched_global_glossary_pack: None,
         };
 
         let mut p2 = SubtitleProject {
@@ -2666,6 +2702,8 @@ http.server.HTTPServer(("127.0.0.1", port), Handler).serve_forever()
                 translated_variants: BTreeMap::new(),
                 cps: 7.5,
                 warnings: vec![],
+                asr_confidence: None,
+                low_confidence_words: Vec::new(),
             }],
             phase: JobPhase::Polishing,
             completed_translation_batches: 0,
@@ -2674,6 +2712,8 @@ http.server.HTTPServer(("127.0.0.1", port), Handler).serve_forever()
             timeline_clips: Vec::new(),
             error_message: None,
             updated_at: "2026-11-22T22:00:00Z".to_string(),
+            last_usage: None,
+            matched_global_glossary_pack: None,
         };
 
         for p in [&mut p1, &mut p2] {
@@ -2761,6 +2801,8 @@ http.server.HTTPServer(("127.0.0.1", port), Handler).serve_forever()
             timeline_clips: Vec::new(),
             error_message: None,
             updated_at: "2026-11-24T22:00:00Z".to_string(),
+            last_usage: None,
+            matched_global_glossary_pack: None,
         };
 
         let split_project = resegment_project(
@@ -2810,6 +2852,8 @@ http.server.HTTPServer(("127.0.0.1", port), Handler).serve_forever()
             translated_variants: variants,
             cps: 8.0,
             warnings: vec![],
+            asr_confidence: None,
+            low_confidence_words: Vec::new(),
         }];
 
         let cyr = convert_cues_script(cues, SerbianScript::Cyrillic).unwrap();
@@ -2885,6 +2929,8 @@ http.server.HTTPServer(("127.0.0.1", port), Handler).serve_forever()
             timeline_clips: Vec::new(),
             error_message: None,
             updated_at: "2026-11-25T10:00:00Z".to_string(),
+            last_usage: None,
+            matched_global_glossary_pack: None,
         };
 
         let stripped = resegment_project(mk_proj(true), SegmentRules::default()).unwrap();
@@ -2905,6 +2951,8 @@ http.server.HTTPServer(("127.0.0.1", port), Handler).serve_forever()
             translated_variants: BTreeMap::new(),
             cps: 4.0,
             warnings: vec![],
+            asr_confidence: None,
+            low_confidence_words: Vec::new(),
         }];
         let h1 = compute_cues_export_hash(&cues);
         let h2 = compute_cues_export_hash(&cues);
@@ -3053,6 +3101,8 @@ http.server.HTTPServer(("127.0.0.1", port), Handler).serve_forever()
             timeline_clips: Vec::new(),
             error_message: None,
             updated_at: "2026-11-28T12:00:00Z".to_string(),
+            last_usage: None,
+            matched_global_glossary_pack: None,
         };
 
         let dashed = resegment_project(
