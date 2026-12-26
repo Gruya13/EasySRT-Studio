@@ -854,6 +854,8 @@ pub(crate) fn build_local_endpoint(
         model: "local-llm".to_string(),
         api_key: Some(guard.api_key().to_string()),
         batch_size: config.translation.batch_size,
+        protocol: crate::pipeline::translator::LlmWireProtocol::OpenAiChatCompletions,
+        extra_headers: Vec::new(),
     }
 }
 
@@ -886,6 +888,8 @@ pub(crate) fn resolve_cloud_endpoint(
                 model,
                 api_key: Some(api_key),
                 batch_size: config.translation.batch_size,
+                protocol: crate::pipeline::translator::LlmWireProtocol::OpenAiChatCompletions,
+                extra_headers: Vec::new(),
             })
         }
         TranslationProviderKind::CustomOpenAi => {
@@ -914,6 +918,8 @@ pub(crate) fn resolve_cloud_endpoint(
                 model,
                 api_key,
                 batch_size: config.translation.batch_size,
+                protocol: crate::pipeline::translator::LlmWireProtocol::OpenAiChatCompletions,
+                extra_headers: Vec::new(),
             })
         }
         TranslationProviderKind::LocalLlama => Err(anyhow!(
@@ -2369,6 +2375,8 @@ EOF
             model: "mock-qwen".to_string(),
             api_key: Some("e2e-key".to_string()),
             batch_size: 2,
+            protocol: crate::pipeline::translator::LlmWireProtocol::OpenAiChatCompletions,
+            extra_headers: Vec::new(),
         };
 
         let mut translate_checkpoints = 0usize;
