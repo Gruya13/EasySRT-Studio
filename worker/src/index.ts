@@ -1,3 +1,12 @@
+import basketballPack from "../glossaries/basketball.json" with { type: "json" };
+import footballPack from "../glossaries/football.json" with { type: "json" };
+import tennisPack from "../glossaries/tennis.json" with { type: "json" };
+import techAiPack from "../glossaries/tech_ai.json" with { type: "json" };
+import automotivePack from "../glossaries/automotive.json" with { type: "json" };
+import gamingPack from "../glossaries/gaming.json" with { type: "json" };
+import medicalPack from "../glossaries/medical.json" with { type: "json" };
+import businessFinancePack from "../glossaries/business_finance.json" with { type: "json" };
+
 export interface Env {
   GITHUB_REPO: string;
   GITHUB_ISSUES_TOKEN: string;
@@ -138,6 +147,32 @@ export interface TrainingPairsPayload {
   pairs: TrainingCuePair[];
 }
 
+export interface DomainGlossaryPack {
+  schemaVersion: number;
+  id: string;
+  nameEn: string;
+  nameSr: string;
+  version: string;
+  keywords: string[];
+  terms: Record<string, string>;
+}
+
+export interface GlossaryPackIndexEntry {
+  id: string;
+  nameEn: string;
+  nameSr: string;
+  version: string;
+  keywords: string[];
+  sha256: string;
+  termCount: number;
+}
+
+export interface GlossaryIndexResponse {
+  schemaVersion: number;
+  updatedAt: string;
+  packs: GlossaryPackIndexEntry[];
+}
+
 export type RateLimitRoute =
   | "bug"
   | "crash"
@@ -148,6 +183,9 @@ export type RateLimitRoute =
   | "admin";
 
 export const SERVICE_NAME = "easysrt-telemetry";
+export const GLOSSARY_SCHEMA_VERSION = 1;
+export const GLOSSARY_UPDATED_AT = "2026-12-26T00:00:00.000Z";
+export const GLOSSARY_CACHE_CONTROL = "public, max-age=3600";
 export const MAX_BODY_BYTES = 131_072; // 128 KiB hard cap for bug/crash reports
 export const MAX_TELEMETRY_BODY_BYTES = 32_768; // 32 KiB cap for job-metrics & export telemetry
 export const MAX_TRAINING_PAIRS_BODY_BYTES = 65_536; // 64 KiB cap for training-pairs
@@ -186,6 +224,19 @@ const LANG_CODE_RE = /^[A-Za-z0-9_-]{1,24}$/;
 const MODEL_ID_RE = /^[A-Za-z0-9_.:/ -]{1,80}$/;
 const LANG_PAIR_RE = /^[a-z]{2,8}(?:->|-)[a-z]{2,8}$/;
 const COHORT_PROOF_RE = /^[a-f0-9]{16,64}$/i;
+const GLOSSARY_PACK_ID_RE = /^[a-z0-9_-]{1,32}$/;
+const GLOSSARY_PACKS_PREFIX = "/v1/glossaries/packs/";
+
+const BUNDLED_GLOSSARY_PACKS: readonly DomainGlossaryPack[] = [
+  basketballPack,
+  footballPack,
+  tennisPack,
+  techAiPack,
+  automotivePack,
+  gamingPack,
+  medicalPack,
+  businessFinancePack,
+];
 const NGRAM_ALLOWED_CHARS_RE = /^[\p{Ll}\s'-]+$/u;
 const UPPERCASE_CHAR_RE = /\p{Lu}/u;
 const DIGIT_CHAR_RE = /\p{Nd}/u;
@@ -437,7 +488,8 @@ export async function computeSubnetHash(
 
 /**
  * Extra server-side privacy sanitization: redacts URL userinfo credentials,
- * API keys, HuggingFace/Gemini/GitHub tokens, Bearer tokens, x-api-key headers,
+ * API keys (OpenAI/DeepSeek/Anthropic/OpenRouter/Gemini/Groq/xAI/Fireworks/Together),
+ * HuggingFace/GitHub tokens, Bearer tokens, x-api-key headers,
  * and Windows/Linux/macOS home directory usernames.
  */
 export function sanitizeText(raw: string): string {
@@ -453,8 +505,20 @@ export function sanitizeText(raw: string): string {
     "$1<redacted>@$2",
   );
 
-  // Redact OpenAI / DeepSeek / Stripe-style sk- keys
+  // Redact OpenAI / DeepSeek / Anthropic (sk-ant-) / OpenRouter (sk-or-) / Stripe-style sk- keys
   out = out.replace(/\bsk-[A-Za-z0-9_-]{8,}/g, "[REDACTED_API_KEY]");
+
+  // Redact Groq API keys (gsk_...)
+  out = out.replace(/\bgsk_[A-Za-z0-9]{16,}/g, "[REDACTED_API_KEY]");
+
+  // Redact xAI API keys (xai-...)
+  out = out.replace(/\bxai-[A-Za-z0-9_-]{16,}/g, "[REDACTED_API_KEY]");
+
+  // Redact Fireworks API keys (fw_...)
+  out = out.replace(/\bfw_[A-Za-z0-9_-]{16,}/g, "[REDACTED_API_KEY]");
+
+  // Redact Together API keys (tgp_v1_...)
+  out = out.replace(/\btgp_v1_[A-Za-z0-9_-]{16,}/g, "[REDACTED_API_KEY]");
 
   // Redact HuggingFace access tokens (hf_...)
   out = out.replace(/\bhf_[A-Za-z0-9]{10,}/g, "[REDACTED_HF_TOKEN]");
@@ -2639,6 +2703,87 @@ export async function runScheduledCleanup(
   return { ok: true, ngramCutoffIso, trainingCutoffIso };
 }
 
+interface PreparedGlossaryStore {
+  indexJson: string;
+  indexSha256: string;
+  packsById: Map<string, { json: string; sha256: string }>;
+}
+
+let preparedGlossaryStorePromise: Promise<PreparedGlossaryStore> | null = null;
+
+async function getGlossaryStore(): Promise<PreparedGlossaryStore> {
+  if (!preparedGlossaryStorePromise) {
+    preparedGlossaryStorePromise = (async () => {
+      const packsById = new Map<string, { json: string; sha256: string }>();
+      const entries: GlossaryPackIndexEntry[] = [];
+
+      for (const pack of BUNDLED_GLOSSARY_PACKS) {
+        const json = JSON.stringify(pack);
+        const sha256 = await sha256Hex(json);
+        packsById.set(pack.id, { json, sha256 });
+        entries.push({
+          id: pack.id,
+          nameEn: pack.nameEn,
+          nameSr: pack.nameSr,
+          version: pack.version,
+          keywords: pack.keywords,
+          sha256,
+          termCount: Object.keys(pack.terms).length,
+        });
+      }
+
+      const indexPayload: GlossaryIndexResponse = {
+        schemaVersion: GLOSSARY_SCHEMA_VERSION,
+        updatedAt: GLOSSARY_UPDATED_AT,
+        packs: entries,
+      };
+      const indexJson = JSON.stringify(indexPayload);
+      const indexSha256 = await sha256Hex(indexJson);
+
+      return { indexJson, indexSha256, packsById };
+    })();
+  }
+  return await preparedGlossaryStorePromise;
+}
+
+async function handleGlossaryIndex(request: Request): Promise<Response> {
+  const store = await getGlossaryStore();
+  return new Response(request.method === "HEAD" ? null : store.indexJson, {
+    status: 200,
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": GLOSSARY_CACHE_CONTROL,
+      ETag: `"${store.indexSha256}"`,
+    },
+  });
+}
+
+async function handleGlossaryPack(request: Request, pathname: string): Promise<Response> {
+  const tail = pathname.slice(GLOSSARY_PACKS_PREFIX.length);
+  if (!tail.endsWith(".json")) {
+    return jsonResponse({ ok: false, error: "Not found" }, 404);
+  }
+  const packId = tail.slice(0, -".json".length);
+  if (!GLOSSARY_PACK_ID_RE.test(packId)) {
+    return jsonResponse({ ok: false, error: "Invalid glossary pack ID" }, 400);
+  }
+
+  const store = await getGlossaryStore();
+  const entry = store.packsById.get(packId);
+  if (!entry) {
+    return jsonResponse({ ok: false, error: "Glossary pack not found" }, 404);
+  }
+
+  return new Response(request.method === "HEAD" ? null : entry.json, {
+    status: 200,
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": GLOSSARY_CACHE_CONTROL,
+      ETag: `"${entry.sha256}"`,
+    },
+  });
+}
+
 function hasBrowserOrigin(request: Request): boolean {
   return request.headers.has("Origin");
 }
@@ -2688,6 +2833,27 @@ export default {
           return methodNotAllowed("GET");
         }
         return await handleUpdateManifest(request, env, ctx);
+      }
+
+      if (pathname === "/v1/glossaries/index.json") {
+        if (request.method !== "GET" && request.method !== "HEAD") {
+          return methodNotAllowed("GET, HEAD");
+        }
+        return await handleGlossaryIndex(request);
+      }
+
+      if (pathname.startsWith(GLOSSARY_PACKS_PREFIX)) {
+        if (request.method !== "GET" && request.method !== "HEAD") {
+          return methodNotAllowed("GET, HEAD");
+        }
+        return await handleGlossaryPack(request, pathname);
+      }
+
+      if (pathname === "/v1/glossaries" || pathname.startsWith("/v1/glossaries/")) {
+        if (request.method !== "GET" && request.method !== "HEAD") {
+          return methodNotAllowed("GET, HEAD");
+        }
+        return jsonResponse({ ok: false, error: "Not found" }, 404);
       }
 
       if (pathname === "/v1/telemetry/job-metrics") {

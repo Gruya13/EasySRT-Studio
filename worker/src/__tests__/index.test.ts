@@ -16,7 +16,10 @@ import worker, {
   neutralizeGitHubMentions,
   runScheduledCleanup,
   sanitizeText,
+  sha256Hex,
+  type DomainGlossaryPack,
   type Env,
+  type GlossaryIndexResponse,
 } from "../index.ts";
 
 const TEST_ENV: Env = {
@@ -1697,5 +1700,193 @@ describe("Admin Digest & Subnet HMAC Hardening (SEC-051-M4)", () => {
     } finally {
       console.error = originalError;
     }
+  });
+});
+
+describe("Read-Only Domain Glossary Endpoints", () => {
+  const EXPECTED_PACK_IDS = [
+    "basketball",
+    "football",
+    "tennis",
+    "tech_ai",
+    "automotive",
+    "gaming",
+    "medical",
+    "business_finance",
+  ];
+
+  it("serves index.json with schema v1, all 8 packs, valid SHA-256 digests, and public cache headers", async () => {
+    const res = await worker.fetch(
+      new Request("https://telemetry.example.workers.dev/v1/glossaries/index.json", {
+        method: "GET",
+      }),
+      TEST_ENV,
+    );
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get("Content-Type"), "application/json; charset=utf-8");
+    assert.equal(res.headers.get("Cache-Control"), "public, max-age=3600");
+    assert.equal(res.headers.get("Access-Control-Allow-Origin"), null);
+
+    const index = (await res.json()) as GlossaryIndexResponse;
+    assert.equal(index.schemaVersion, 1);
+    assert.ok(Number.isFinite(Date.parse(index.updatedAt)));
+    assert.equal(index.packs.length, EXPECTED_PACK_IDS.length);
+    assert.deepEqual(
+      index.packs.map((p) => p.id),
+      EXPECTED_PACK_IDS,
+    );
+
+    for (const entry of index.packs) {
+      assert.match(entry.id, /^[a-z0-9_-]{1,32}$/);
+      assert.ok(entry.nameEn.trim().length > 0);
+      assert.ok(entry.nameSr.trim().length > 0);
+      assert.equal(entry.version, "1.0.0");
+      assert.ok(entry.keywords.length >= 5);
+      assert.match(entry.sha256, /^[0-9a-f]{64}$/);
+      assert.ok(entry.termCount >= 15);
+
+      const packRes = await worker.fetch(
+        new Request(`https://telemetry.example.workers.dev/v1/glossaries/packs/${entry.id}.json`, {
+          method: "GET",
+        }),
+        TEST_ENV,
+      );
+      assert.equal(packRes.status, 200);
+      assert.equal(packRes.headers.get("Content-Type"), "application/json; charset=utf-8");
+      assert.equal(packRes.headers.get("Cache-Control"), "public, max-age=3600");
+      assert.equal(packRes.headers.get("ETag"), `"${entry.sha256}"`);
+
+      const rawJson = await packRes.text();
+      assert.equal(await sha256Hex(rawJson), entry.sha256);
+
+      const pack = JSON.parse(rawJson) as DomainGlossaryPack;
+      assert.equal(pack.schemaVersion, 1);
+      assert.equal(pack.id, entry.id);
+      assert.equal(pack.nameEn, entry.nameEn);
+      assert.equal(pack.nameSr, entry.nameSr);
+      assert.equal(pack.version, entry.version);
+      assert.equal(Object.keys(pack.terms).length, entry.termCount);
+
+      for (const [k, v] of Object.entries(pack.terms)) {
+        assert.ok(k.length > 0 && k.length <= 60, `Key length out of bounds in ${entry.id}: ${k}`);
+        assert.ok(v.length > 0 && v.length <= 60, `Value length out of bounds in ${entry.id}: ${v}`);
+        assert.ok(!k.includes("=>") && !v.includes("=>"));
+        assert.ok(!/[\r\n]/.test(k) && !/[\r\n]/.test(v));
+      }
+    }
+  });
+
+  it("supports HEAD on index.json and valid pack routes with empty body", async () => {
+    const indexHead = await worker.fetch(
+      new Request("https://telemetry.example.workers.dev/v1/glossaries/index.json", {
+        method: "HEAD",
+      }),
+      TEST_ENV,
+    );
+    assert.equal(indexHead.status, 200);
+    assert.equal(indexHead.headers.get("Cache-Control"), "public, max-age=3600");
+    assert.equal(await indexHead.text(), "");
+
+    const packHead = await worker.fetch(
+      new Request("https://telemetry.example.workers.dev/v1/glossaries/packs/basketball.json", {
+        method: "HEAD",
+      }),
+      TEST_ENV,
+    );
+    assert.equal(packHead.status, 200);
+    assert.equal(packHead.headers.get("Cache-Control"), "public, max-age=3600");
+    assert.match(packHead.headers.get("ETag") ?? "", /^"[0-9a-f]{64}"$/);
+    assert.equal(await packHead.text(), "");
+  });
+
+  it("rejects invalid pack IDs with 400 and unknown valid IDs with 404", async () => {
+    const invalidIds = [
+      "",
+      "UPPERCASE",
+      "bad.id",
+      "a/b",
+      "%2e%2e%2fsecret",
+      "has space",
+      "bang!",
+      "a".repeat(33),
+    ];
+
+    for (const badId of invalidIds) {
+      const res = await worker.fetch(
+        new Request(`https://telemetry.example.workers.dev/v1/glossaries/packs/${badId}.json`, {
+          method: "GET",
+        }),
+        TEST_ENV,
+      );
+      assert.equal(res.status, 400, `Expected 400 for invalid pack ID: ${JSON.stringify(badId)}`);
+    }
+
+    const unknownIds = ["unknown_pack", "constructor", "tostring", "__proto__"];
+    for (const id of unknownIds) {
+      const res = await worker.fetch(
+        new Request(`https://telemetry.example.workers.dev/v1/glossaries/packs/${id}.json`, {
+          method: "GET",
+        }),
+        TEST_ENV,
+      );
+      assert.equal(res.status, 404, `Expected 404 for unknown pack ID: ${id}`);
+    }
+  });
+
+  it("rejects non-GET/HEAD methods on glossary routes with 405", async () => {
+    const methods = ["POST", "PUT", "PATCH", "DELETE", "OPTIONS"];
+    const paths = [
+      "/v1/glossaries/index.json",
+      "/v1/glossaries/packs/basketball.json",
+      "/v1/glossaries/packs/new_pack.json",
+      "/v1/glossaries",
+    ];
+
+    for (const path of paths) {
+      for (const method of methods) {
+        const res = await worker.fetch(
+          new Request(`https://telemetry.example.workers.dev${path}`, { method }),
+          TEST_ENV,
+        );
+        assert.equal(res.status, 405, `Expected 405 for ${method} ${path}`);
+        assert.equal(res.headers.get("Allow"), "GET, HEAD");
+      }
+    }
+  });
+
+  it("rejects browser Origin requests to glossary endpoints with 403", async () => {
+    const res = await worker.fetch(
+      new Request("https://telemetry.example.workers.dev/v1/glossaries/index.json", {
+        method: "GET",
+        headers: { Origin: "https://evil.example" },
+      }),
+      TEST_ENV,
+    );
+    assert.equal(res.status, 403);
+    assert.equal(res.headers.get("Access-Control-Allow-Origin"), null);
+  });
+});
+
+describe("Expanded Multi-Provider API Key Redaction", () => {
+  it("redacts Anthropic, OpenRouter, Groq, xAI, Fireworks, and Together keys", () => {
+    const keys = [
+      ["Anthropic", ["sk-ant-", "api03-AbCdEf0123456789xyz"].join("")],
+      ["OpenRouter", ["sk-or-", "v1-AbCdEf0123456789xyz"].join("")],
+      ["Groq", ["gsk_", "AbCdEfGhIjKlMnOpQrStUv0123456"].join("")],
+      ["xAI", ["xai-", "AbCdEfGhIjKlMnOp_QrSt-012345"].join("")],
+      ["Fireworks", ["fw_", "3AbCdEfGhIjKlMnOpQrStUv012345"].join("")],
+      ["Together", ["tgp_v1_", "AbCdEfGhIjKlMnOp_QrSt-012345"].join("")],
+    ] as const;
+
+    const input = keys.map(([name, val]) => `${name} key: ${val}`).join("\n");
+    const clean = sanitizeText(input);
+
+    for (const [name, val] of keys) {
+      assert.ok(!clean.includes(val), `${name} key leaked in sanitized text`);
+      assert.ok(clean.includes(`${name} key: [REDACTED_API_KEY]`), `Missing redaction marker for ${name}`);
+    }
+
+    // Idempotency
+    assert.equal(sanitizeText(clean), clean);
   });
 });
