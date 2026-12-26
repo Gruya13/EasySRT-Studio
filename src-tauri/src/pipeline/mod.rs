@@ -5,13 +5,16 @@
 pub mod diarizer;
 pub mod exporter;
 pub mod ffmpeg;
+pub mod global_glossary;
 pub mod importer;
 pub mod llama_server;
 pub mod probe;
+pub mod providers;
 pub mod segmenter;
 pub mod sr_script;
 pub mod telemetry_diff;
 pub mod translator;
+pub mod usage_ledger;
 pub mod whisper;
 
 use crate::models::{
