@@ -5,6 +5,7 @@
 //! `--api-key` token, logs to a private `0600` temp file outside `/tmp`, retries port bind
 //! collisions, and terminates automatically on `stop()`, `Drop`, or parent process crash.
 
+use crate::models::VramTier;
 use anyhow::{anyhow, Context, Result};
 use std::fs::{self, File, OpenOptions};
 use std::net::TcpListener;
@@ -21,6 +22,45 @@ const CREATE_NO_WINDOW: u32 = 0x08000000;
 
 const MAX_PORT_BIND_ATTEMPTS: usize = 3;
 const LLAMA_VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Legacy v0.5.x default local LLM context window that is auto-scaled by GPU tier.
+pub const LEGACY_DEFAULT_CONTEXT_WINDOW: u32 = 2048;
+/// Default local LLM context window for `Vram8Gb` and `Vram12GbPlus` GPUs.
+pub const GPU_HIGH_TIER_CONTEXT_WINDOW: u32 = 4096;
+/// Default local LLM context window for `Vram4Gb` and `CpuOnly` hardware.
+pub const LOW_TIER_CONTEXT_WINDOW: u32 = 3072;
+/// Minimum `-fitc` auto-fit floor for `Vram4Gb` and `CpuOnly` hardware.
+pub const LOW_TIER_FITC_FLOOR: u32 = 2048;
+
+/// Returns the recommended local context window for a detected [`VramTier`].
+pub fn recommended_ctx_for_tier(tier: VramTier) -> u32 {
+    match tier {
+        VramTier::Vram8Gb | VramTier::Vram12GbPlus => GPU_HIGH_TIER_CONTEXT_WINDOW,
+        VramTier::Vram4Gb | VramTier::CpuOnly => LOW_TIER_CONTEXT_WINDOW,
+    }
+}
+
+/// Resolves the effective `(ctx_size, fit_ctx_size)` pair passed as `-c` and `-fitc` to
+/// `llama-server` for the given configured `context_window` and GPU [`VramTier`].
+///
+/// - Clamps requested context to `2048..=32768`.
+/// - Automatically upgrades the legacy `2048` default to `4096` on `Vram8Gb`/`Vram12GbPlus`
+///   and scales it to `3072` on `Vram4Gb`/`CpuOnly`.
+/// - Uses `-fitc <ctx_size>` on `Vram8Gb`/`Vram12GbPlus` (preventing silent truncation back down
+///   to `2048`) and `-fitc 2048` floor on `Vram4Gb`/`CpuOnly`.
+pub fn resolve_context_window_for_tier(context_window: u32, tier: VramTier) -> (u32, u32) {
+    let clamped = context_window.clamp(LEGACY_DEFAULT_CONTEXT_WINDOW, 32768);
+    let ctx_size = if clamped == LEGACY_DEFAULT_CONTEXT_WINDOW {
+        recommended_ctx_for_tier(tier)
+    } else {
+        clamped
+    };
+    let fit_ctx_size = match tier {
+        VramTier::Vram8Gb | VramTier::Vram12GbPlus => ctx_size,
+        VramTier::Vram4Gb | VramTier::CpuOnly => ctx_size.min(LOW_TIER_FITC_FLOOR),
+    };
+    (ctx_size, fit_ctx_size)
+}
 
 #[cfg(target_os = "linux")]
 mod linux_pdeathsig {
@@ -169,6 +209,8 @@ pub struct LlamaServerGuard {
     base_url: String,
     api_key: String,
     log_path: Option<PathBuf>,
+    /// `true` when GPU auto-fit startup failed and `llama-server` fell back to CPU-only (`-ngl 0`).
+    pub used_cpu_fallback: bool,
     #[cfg(target_os = "windows")]
     job_object: Option<windows_job::JobObjectGuard>,
 }
@@ -329,6 +371,7 @@ async fn spawn_and_wait_healthy_once(
     llama_bin: &Path,
     llm_model_path: &Path,
     ctx_size: u32,
+    fit_ctx_size: u32,
     force_cpu: bool,
     cancel_flag: &Arc<AtomicBool>,
     startup_timeout: Duration,
@@ -378,7 +421,7 @@ async fn spawn_and_wait_healthy_once(
         cmd.arg("-ngl").arg("0");
     } else {
         cmd.arg("-fitc")
-            .arg("2048")
+            .arg(fit_ctx_size.to_string())
             .arg("-fitt")
             .arg("128");
     }
@@ -415,6 +458,7 @@ async fn spawn_and_wait_healthy_once(
         base_url,
         api_key: api_key.clone(),
         log_path: Some(log_path.clone()),
+        used_cpu_fallback: force_cpu,
         #[cfg(target_os = "windows")]
         job_object,
     };
@@ -483,6 +527,7 @@ async fn spawn_and_wait_healthy(
     llama_bin: &Path,
     llm_model_path: &Path,
     ctx_size: u32,
+    fit_ctx_size: u32,
     force_cpu: bool,
     cancel_flag: &Arc<AtomicBool>,
     startup_timeout: Duration,
@@ -495,6 +540,7 @@ async fn spawn_and_wait_healthy(
             llama_bin,
             llm_model_path,
             ctx_size,
+            fit_ctx_size,
             force_cpu,
             cancel_flag,
             startup_timeout,
@@ -581,10 +627,57 @@ impl LlamaServerGuard {
         .await
     }
 
+    /// Spawns `llama-server` with an explicit private `log_dir`, [`VramTier`], and default 90s startup timeout.
+    pub async fn start_in_log_dir_for_tier(
+        llama_bin: &Path,
+        llm_model_path: &Path,
+        context_window: u32,
+        vram_tier: VramTier,
+        cancel_flag: &Arc<AtomicBool>,
+        log_dir: &Path,
+    ) -> Result<Self> {
+        Self::start_with_timeout_and_log_dir_for_tier(
+            llama_bin,
+            llm_model_path,
+            context_window,
+            vram_tier,
+            cancel_flag,
+            Duration::from_secs(90),
+            Some(log_dir),
+        )
+        .await
+    }
+
     pub async fn start_with_timeout_and_log_dir(
         llama_bin: &Path,
         llm_model_path: &Path,
         context_window: u32,
+        cancel_flag: &Arc<AtomicBool>,
+        startup_timeout: Duration,
+        log_dir: Option<&Path>,
+    ) -> Result<Self> {
+        let vram_tier = tokio::task::spawn_blocking(crate::hardware::detect_gpu)
+            .await
+            .map(|gpu| gpu.recommended_tier)
+            .unwrap_or(VramTier::CpuOnly);
+        Self::start_with_timeout_and_log_dir_for_tier(
+            llama_bin,
+            llm_model_path,
+            context_window,
+            vram_tier,
+            cancel_flag,
+            startup_timeout,
+            log_dir,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn start_with_timeout_and_log_dir_for_tier(
+        llama_bin: &Path,
+        llm_model_path: &Path,
+        context_window: u32,
+        vram_tier: VramTier,
         cancel_flag: &Arc<AtomicBool>,
         startup_timeout: Duration,
         log_dir: Option<&Path>,
@@ -606,12 +699,13 @@ impl LlamaServerGuard {
             ));
         }
 
-        let ctx_size = context_window.clamp(2048, 32768);
+        let (ctx_size, fit_ctx_size) = resolve_context_window_for_tier(context_window, vram_tier);
 
         match spawn_and_wait_healthy(
             llama_bin,
             llm_model_path,
             ctx_size,
+            fit_ctx_size,
             false,
             cancel_flag,
             startup_timeout,
@@ -631,6 +725,7 @@ impl LlamaServerGuard {
                     llama_bin,
                     llm_model_path,
                     ctx_size,
+                    fit_ctx_size,
                     true,
                     cancel_flag,
                     startup_timeout,
@@ -648,6 +743,11 @@ impl LlamaServerGuard {
                 })
             }
         }
+    }
+
+    /// Returns `true` if GPU auto-fit startup failed and this guard fell back to CPU-only mode.
+    pub fn used_cpu_fallback(&self) -> bool {
+        self.used_cpu_fallback
     }
 
     /// Returns the OpenAI-compatible v1 base URL (`http://127.0.0.1:<port>/v1`).
@@ -727,6 +827,7 @@ mod tests {
             base_url: "http://127.0.0.1:12345/v1".to_string(),
             api_key: "test-token".to_string(),
             log_path: None,
+            used_cpu_fallback: false,
         };
         guard.stop();
         assert!(guard.child.is_none());
@@ -814,7 +915,9 @@ http.server.HTTPServer(("127.0.0.1", port), Handler).serve_forever()
         .await
         .expect("CPU fallback should succeed when GPU auto-fit exits with code 1");
 
-        // Verify ephemeral API key & private 0600 log file inside log_dir
+        // Verify ephemeral API key, CPU fallback flag & private 0600 log file inside log_dir
+        assert!(guard.used_cpu_fallback, "expected used_cpu_fallback=true after GPU failure");
+        assert!(guard.used_cpu_fallback());
         assert!(!guard.api_key().is_empty());
         let active_log = guard.log_path().expect("expected active log path").to_path_buf();
         assert_eq!(active_log.parent(), Some(log_dir.as_path()));
@@ -913,8 +1016,119 @@ http.server.HTTPServer(("127.0.0.1", port), Handler).serve_forever()
 
         let attempts: usize = fs::read_to_string(&counter_file).unwrap().trim().parse().unwrap();
         assert_eq!(attempts, 3);
+        assert!(!guard.used_cpu_fallback);
 
         guard.stop();
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn context_window_scales_by_vram_tier_and_upgrades_legacy_default() {
+        assert_eq!(recommended_ctx_for_tier(VramTier::Vram12GbPlus), 4096);
+        assert_eq!(recommended_ctx_for_tier(VramTier::Vram8Gb), 4096);
+        assert_eq!(recommended_ctx_for_tier(VramTier::Vram4Gb), 3072);
+        assert_eq!(recommended_ctx_for_tier(VramTier::CpuOnly), 3072);
+
+        // Legacy 2048 default auto-upgrades on Vram8Gb+ and scales to 3072 / -fitc 2048 on lower tiers
+        assert_eq!(resolve_context_window_for_tier(2048, VramTier::Vram12GbPlus), (4096, 4096));
+        assert_eq!(resolve_context_window_for_tier(2048, VramTier::Vram8Gb), (4096, 4096));
+        assert_eq!(resolve_context_window_for_tier(2048, VramTier::Vram4Gb), (3072, 2048));
+        assert_eq!(resolve_context_window_for_tier(2048, VramTier::CpuOnly), (3072, 2048));
+
+        // Explicit user overrides > 2048 are preserved; -fitc tracks ctx_size on 8GB+ and floors at 2048 below
+        assert_eq!(resolve_context_window_for_tier(8192, VramTier::Vram12GbPlus), (8192, 8192));
+        assert_eq!(resolve_context_window_for_tier(6144, VramTier::Vram8Gb), (6144, 6144));
+        assert_eq!(resolve_context_window_for_tier(4096, VramTier::Vram4Gb), (4096, 2048));
+
+        // Out-of-range values clamp safely
+        assert_eq!(resolve_context_window_for_tier(512, VramTier::Vram8Gb), (4096, 4096));
+        assert_eq!(resolve_context_window_for_tier(512, VramTier::CpuOnly), (3072, 2048));
+        assert_eq!(resolve_context_window_for_tier(99999, VramTier::Vram12GbPlus), (32768, 32768));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn passes_tier_scaled_ctx_and_fitc_and_clears_fallback_flag_on_gpu_success() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp_dir = std::env::temp_dir().join(format!(
+            "easysrt-llama-tier-args-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let log_dir = temp_dir.join("logs");
+        fs::create_dir_all(&temp_dir).unwrap();
+
+        let mock_model = temp_dir.join("dummy.gguf");
+        fs::write(&mock_model, b"GGUF").unwrap();
+
+        let args_log = temp_dir.join("invocations.log");
+        let mock_bin = temp_dir.join("mock-llama-tier");
+
+        let script = format!(
+            r#"#!/usr/bin/env python3
+import http.server
+import sys
+
+args = sys.argv[1:]
+with open({args_log:?}, "a", encoding="utf-8") as f:
+    f.write(" ".join(args) + "\n")
+
+port = int(args[args.index("--port") + 1])
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b'{{"status":"ok"}}')
+    def log_message(self, format, *args):
+        pass
+
+http.server.HTTPServer(("127.0.0.1", port), Handler).serve_forever()
+"#,
+            args_log = args_log.to_string_lossy().to_string(),
+        );
+
+        fs::write(&mock_bin, script).unwrap();
+        fs::set_permissions(&mock_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut guard_high = LlamaServerGuard::start_with_timeout_and_log_dir_for_tier(
+            &mock_bin,
+            &mock_model,
+            2048,
+            VramTier::Vram8Gb,
+            &cancel,
+            Duration::from_secs(10),
+            Some(&log_dir),
+        )
+        .await
+        .unwrap();
+        assert!(!guard_high.used_cpu_fallback);
+        assert!(!guard_high.used_cpu_fallback());
+        guard_high.stop();
+
+        let mut guard_low = LlamaServerGuard::start_with_timeout_and_log_dir_for_tier(
+            &mock_bin,
+            &mock_model,
+            2048,
+            VramTier::Vram4Gb,
+            &cancel,
+            Duration::from_secs(10),
+            Some(&log_dir),
+        )
+        .await
+        .unwrap();
+        assert!(!guard_low.used_cpu_fallback);
+        guard_low.stop();
+
+        let logged = fs::read_to_string(&args_log).unwrap();
+        let lines: Vec<&str> = logged.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].contains("-c 4096"), "Vram8Gb legacy 2048 must upgrade to -c 4096: {}", lines[0]);
+        assert!(lines[0].contains("-fitc 4096"), "Vram8Gb must pass -fitc 4096: {}", lines[0]);
+        assert!(lines[1].contains("-c 3072"), "Vram4Gb legacy 2048 must scale to -c 3072: {}", lines[1]);
+        assert!(lines[1].contains("-fitc 2048"), "Vram4Gb must use -fitc 2048 floor: {}", lines[1]);
+
         let _ = fs::remove_dir_all(&temp_dir);
     }
 }
