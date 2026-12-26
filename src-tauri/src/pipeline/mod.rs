@@ -20,14 +20,14 @@ pub mod whisper;
 use crate::models::{
     recompute_magnetic_clip_offsets, AddressForm, AppConfig, CatalogItemKind, ExportOptions,
     ExportResult, JobMetricsPayload, JobOptions, JobPhase, JobProgressEvent, SegmentPreset,
-    SegmentRules, SerbianScript, SubtitleCue, SubtitleProject, TimelineAudioClip,
+    SegmentRules, SerbianScript, SubtitleCue, SubtitleProject, TimelineAudioClip, TokenUsage,
     TranslationProviderKind, TranslationStyle, VramTier, EVENT_JOB_PROGRESS,
 };
-use crate::pipeline::translator::{BatchOperation, LlmEndpointConfig};
+use crate::pipeline::translator::{BatchOperation, LlmEndpointConfig, LlmRunStats, LlmWireProtocol};
 use crate::{diagnostics, hardware, setup_manager, storage};
 use anyhow::{anyhow, Result};
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 use std::sync::{
@@ -63,9 +63,23 @@ impl Drop for ProbeRunGuard {
 pub struct PipelineState {
     active_jobs: Mutex<HashMap<String, Arc<AtomicBool>>>,
     active_probe: Mutex<Option<ActiveProbeEntry>>,
+    pending_whisper_stats: Mutex<HashMap<String, WhisperStageStats>>,
 }
 
 impl PipelineState {
+    pub(crate) async fn cache_whisper_stats(&self, job_id: &str, stats: WhisperStageStats) {
+        let mut map = self.pending_whisper_stats.lock().await;
+        if map.len() >= 256 {
+            map.clear();
+        }
+        map.insert(job_id.to_string(), stats);
+    }
+
+    pub(crate) async fn take_whisper_stats(&self, job_id: &str) -> Option<WhisperStageStats> {
+        let mut map = self.pending_whisper_stats.lock().await;
+        map.remove(job_id)
+    }
+
     pub async fn register_job(&self, job_id: &str) -> Arc<AtomicBool> {
         let flag = Arc::new(AtomicBool::new(false));
         let mut jobs = self.active_jobs.lock().await;
@@ -180,10 +194,11 @@ impl PipelineState {
 }
 
 #[derive(Debug, Clone)]
-struct WhisperStageStats {
+pub(crate) struct WhisperStageStats {
     whisper_elapsed_ms: u64,
     diarizer_elapsed_ms: u64,
     whisper_backend: String,
+    whisper_model_stem: Option<String>,
 }
 
 type ExportDedupeSet = StdMutex<HashSet<(String, String, &'static str)>>;
@@ -192,10 +207,24 @@ static CONDENSED_JOBS: OnceLock<StdMutex<HashSet<String>>> = OnceLock::new();
 
 fn detect_whisper_backend(whisper_bin: &Path) -> &'static str {
     if let Some(dir) = whisper_bin.parent() {
-        if dir.join("ggml-cuda.dll").is_file() {
+        if dir.join("ggml-cuda.dll").is_file() || dir.join("libggml-cuda.so").is_file() {
             return "cuda";
         }
-        if dir.join("ggml-vulkan.dll").is_file() || dir.join("libggml-vulkan.so").is_file() {
+        let mut found_vulkan =
+            dir.join("ggml-vulkan.dll").is_file() || dir.join("libggml-vulkan.so").is_file();
+        if let Ok(entries) = fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let file_name = entry.file_name();
+                let name = file_name.to_string_lossy().to_ascii_lowercase();
+                if name.starts_with("libggml-cuda.so.") && entry.path().is_file() {
+                    return "cuda";
+                }
+                if name.starts_with("libggml-vulkan.so.") && entry.path().is_file() {
+                    found_vulkan = true;
+                }
+            }
+        }
+        if found_vulkan {
             return "vulkan";
         }
     }
@@ -206,6 +235,30 @@ fn detect_whisper_backend(whisper_bin: &Path) -> &'static str {
         "vulkan"
     } else {
         "cpu"
+    }
+}
+
+fn sanitize_model_stem(path: &Path) -> Option<String> {
+    let raw = path.file_stem()?.to_str()?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let mut sanitized = String::with_capacity(raw.len().min(64));
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.') {
+            sanitized.push(ch);
+        } else {
+            sanitized.push('_');
+        }
+        if sanitized.len() >= 64 {
+            break;
+        }
+    }
+    let trimmed = sanitized.trim_matches(|c| matches!(c, '.' | '_' | '-'));
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
     }
 }
 
@@ -263,7 +316,7 @@ fn is_custom_model_id(config: &AppConfig, model_id: &str) -> bool {
         || config.custom_models.iter().any(|m| m.id == model_id)
 }
 
-fn resolve_whisper_model_label(config: &AppConfig) -> String {
+fn resolve_whisper_model_label(config: &AppConfig, fallback_stem: Option<&str>) -> String {
     match config.active_whisper_model_id.as_deref().map(str::trim) {
         Some(id) if !id.is_empty() => {
             if is_custom_model_id(config, id) {
@@ -272,7 +325,11 @@ fn resolve_whisper_model_label(config: &AppConfig) -> String {
                 id.to_string()
             }
         }
-        _ => "unknown".to_string(),
+        _ => fallback_stem
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| "unknown".to_string()),
     }
 }
 
@@ -293,22 +350,15 @@ fn resolve_llm_model_label(
                 _ => "unknown".to_string(),
             }
         }
-        TranslationProviderKind::DeepSeek => {
-            let trimmed = config.translation.deepseek_model.trim();
-            if trimmed.is_empty() {
-                "deepseek-chat".to_string()
+        TranslationProviderKind::CustomOpenAi => "custom".to_string(),
+        other => {
+            let resolved = providers::resolve_provider_model(&config.translation, other);
+            if resolved.trim().is_empty() {
+                "unknown".to_string()
             } else {
-                trimmed.to_string()
+                resolved
             }
         }
-        TranslationProviderKind::CustomOpenAi => "custom".to_string(),
-        other => config
-            .translation
-            .provider_models
-            .get(&other)
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "unknown".to_string()),
     }
 }
 
@@ -342,6 +392,8 @@ fn emit_job_metrics_if_consented(
     project: &SubtitleProject,
     whisper_stats: Option<&WhisperStageStats>,
     llm_elapsed_ms: u64,
+    oom_cpu_fallback: bool,
+    batch_subdivision_retries: u32,
 ) {
     if cfg!(test)
         || !config.can_share_usage_metrics()
@@ -372,7 +424,10 @@ fn emit_job_metrics_if_consented(
         0.0
     };
 
-    let whisper_model_id = resolve_whisper_model_label(config);
+    let whisper_model_id = resolve_whisper_model_label(
+        config,
+        whisper_stats.and_then(|s| s.whisper_model_stem.as_deref()),
+    );
     let llm_model_id = resolve_llm_model_label(config, provider);
     let cue_count = u32::try_from(project.cues.len()).unwrap_or(u32::MAX);
     let translation_style = translation_style_label(project.options.translation_style).to_string();
@@ -402,8 +457,8 @@ fn emit_job_metrics_if_consented(
                 llm_elapsed_ms,
                 asr_rtf,
                 llm_rtf,
-                oom_cpu_fallback: false,
-                batch_subdivision_retries: 0,
+                oom_cpu_fallback,
+                batch_subdivision_retries,
                 cue_count,
                 source_lang: src_lang,
                 target_lang,
@@ -561,6 +616,7 @@ async fn transcribe_audio_with_flag(
     let whisper_bin = setup_manager::resolve_binary_path(app, CatalogItemKind::WhisperBin)?;
     let whisper_backend = detect_whisper_backend(&whisper_bin).to_string();
     let whisper_model = setup_manager::resolve_active_whisper_model_path(app)?;
+    let whisper_model_stem = sanitize_model_stem(&whisper_model);
     let vad_model = setup_manager::resolve_vad_model_path(app)?;
     let storage_paths = storage::resolve_storage_paths(app, None)?;
 
@@ -791,6 +847,7 @@ async fn transcribe_audio_with_flag(
             whisper_elapsed_ms,
             diarizer_elapsed_ms,
             whisper_backend,
+            whisper_model_stem,
         },
     ))
 }
@@ -853,10 +910,63 @@ pub(crate) fn build_local_endpoint(
         base_url: guard.base_url().to_string(),
         model: "local-llm".to_string(),
         api_key: Some(guard.api_key().to_string()),
-        batch_size: config.translation.batch_size,
-        protocol: crate::pipeline::translator::LlmWireProtocol::OpenAiChatCompletions,
+        batch_size: config.translation.batch_size.clamp(1, 12),
+        protocol: LlmWireProtocol::OpenAiChatCompletions,
         extra_headers: Vec::new(),
     }
+}
+
+pub(crate) fn build_cloud_endpoint_from_key(
+    config: &crate::models::AppConfig,
+    provider: TranslationProviderKind,
+    api_key: Option<String>,
+) -> Result<LlmEndpointConfig> {
+    if provider == TranslationProviderKind::LocalLlama {
+        return Err(anyhow!(
+            "build_cloud_endpoint_from_key called with LocalLlama provider"
+        ));
+    }
+
+    let spec = providers::get_provider_spec(provider);
+    let clean_key = api_key
+        .map(|k| k.trim().to_string())
+        .filter(|k| !k.is_empty());
+
+    if spec.requires_api_key && clean_key.is_none() {
+        return Err(anyhow!(
+            "{} API key is not configured. Please add your key in Settings -> Models.",
+            spec.display_name
+        ));
+    }
+
+    let base_url = providers::resolve_provider_base_url(&config.translation, provider)
+        .ok_or_else(|| {
+            anyhow!(
+                "{} base URL is not configured in Settings.",
+                spec.display_name
+            )
+        })?;
+    let validated_url =
+        translator::validate_translation_base_url(&base_url, clean_key.is_some())?;
+
+    let mut model = providers::resolve_provider_model(&config.translation, provider);
+    if model.trim().is_empty() {
+        model = "default".to_string();
+    }
+
+    let protocol = match spec.wire_protocol {
+        providers::WireProtocol::AnthropicMessages => LlmWireProtocol::AnthropicMessages,
+        providers::WireProtocol::OpenAiChatCompletions => LlmWireProtocol::OpenAiChatCompletions,
+    };
+
+    Ok(LlmEndpointConfig {
+        base_url: validated_url.as_str().trim_end_matches('/').to_string(),
+        model,
+        api_key: clean_key,
+        batch_size: config.translation.batch_size.clamp(1, 50),
+        protocol,
+        extra_headers: providers::provider_extra_headers(provider),
+    })
 }
 
 pub(crate) fn resolve_cloud_endpoint(
@@ -864,71 +974,96 @@ pub(crate) fn resolve_cloud_endpoint(
     config: &crate::models::AppConfig,
     provider: TranslationProviderKind,
 ) -> Result<LlmEndpointConfig> {
-    match provider {
-        TranslationProviderKind::DeepSeek => {
-            let api_key = storage::get_api_key_with_opt_in(
-                app,
-                TranslationProviderKind::DeepSeek,
-                config.allow_local_encrypted_vault,
-            )?
-            .map(|k| k.trim().to_string())
-            .filter(|k| !k.is_empty())
-            .ok_or_else(|| {
-                anyhow!(
-                    "DeepSeek API key is not configured. Please add your key in Settings -> Cloud API."
-                )
-            })?;
-            let model = if config.translation.deepseek_model.trim().is_empty() {
-                "deepseek-chat".to_string()
-            } else {
-                config.translation.deepseek_model.trim().to_string()
-            };
-            Ok(LlmEndpointConfig {
-                base_url: "https://api.deepseek.com/v1".to_string(),
-                model,
-                api_key: Some(api_key),
-                batch_size: config.translation.batch_size,
-                protocol: crate::pipeline::translator::LlmWireProtocol::OpenAiChatCompletions,
-                extra_headers: Vec::new(),
-            })
-        }
-        TranslationProviderKind::CustomOpenAi => {
-            let api_key = storage::get_api_key_with_opt_in(
-                app,
-                TranslationProviderKind::CustomOpenAi,
-                config.allow_local_encrypted_vault,
-            )?
-            .map(|k| k.trim().to_string())
-            .filter(|k| !k.is_empty());
-            let base_url = config.translation.custom_base_url.trim().to_string();
-            if base_url.is_empty() {
-                return Err(anyhow!(
-                    "Custom OpenAI-compatible base URL is not configured in Settings."
-                ));
-            }
-            let validated_url =
-                translator::validate_translation_base_url(&base_url, api_key.is_some())?;
-            let model = if config.translation.custom_model.trim().is_empty() {
-                "default".to_string()
-            } else {
-                config.translation.custom_model.trim().to_string()
-            };
-            Ok(LlmEndpointConfig {
-                base_url: validated_url.as_str().trim_end_matches('/').to_string(),
-                model,
-                api_key,
-                batch_size: config.translation.batch_size,
-                protocol: crate::pipeline::translator::LlmWireProtocol::OpenAiChatCompletions,
-                extra_headers: Vec::new(),
-            })
-        }
-        TranslationProviderKind::LocalLlama => Err(anyhow!(
+    if provider == TranslationProviderKind::LocalLlama {
+        return Err(anyhow!(
             "resolve_cloud_endpoint called with LocalLlama provider"
-        )),
-        other => Err(anyhow!(
-            "Cloud provider '{}' endpoint registry is not yet wired",
-            llm_provider_label(other)
-        )),
+        ));
+    }
+    let api_key =
+        storage::get_api_key_with_opt_in(app, provider, config.allow_local_encrypted_vault)?;
+    build_cloud_endpoint_from_key(config, provider, api_key)
+}
+
+/// Strictly merges the 3 glossary layers (case-insensitive key precedence):
+/// 1. User manual / profile glossary (highest priority, uncapped)
+/// 2. Matched global / seeded domain pack (fills missing keys, up to 20 terms)
+/// 3. Dynamic AI `contextBrief.domainGlossary` (fills remaining missing keys, up to 15 terms)
+pub(crate) fn merge_three_layer_glossary(
+    user_glossary: &BTreeMap<String, String>,
+    global_glossary: &BTreeMap<String, String>,
+    ai_glossary: &BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+    let clean_user = translator::sanitize_glossary_map(user_glossary, None);
+    let clean_global = translator::sanitize_glossary_map(
+        global_glossary,
+        Some(global_glossary::MAX_MATCHED_TERMS),
+    );
+    let clean_ai = translator::sanitize_glossary_map(ai_glossary, Some(15));
+
+    let mut seen_lower: HashSet<String> = clean_user.keys().map(|k| k.to_lowercase()).collect();
+    let mut merged = clean_user;
+    for (k, v) in clean_global {
+        if seen_lower.insert(k.to_lowercase()) {
+            merged.insert(k, v);
+        }
+    }
+    for (k, v) in clean_ai {
+        if seen_lower.insert(k.to_lowercase()) {
+            merged.insert(k, v);
+        }
+    }
+    merged
+}
+
+fn has_high_cps_cue(cues: &[SubtitleCue], rules: &SegmentRules) -> bool {
+    cues.iter().any(|cue| {
+        let mut probe = cue.clone();
+        segmenter::compute_cue_metrics(&mut probe, rules);
+        probe.cps > rules.max_cps
+    })
+}
+
+fn has_recordable_usage(provider: TranslationProviderKind, usage: &TokenUsage) -> bool {
+    provider == TranslationProviderKind::LocalLlama
+        || usage.input_tokens > 0
+        || usage.cached_input_tokens > 0
+        || usage.output_tokens > 0
+        || usage.reported_cost_usd.is_some()
+}
+
+fn record_job_usage_quiet(
+    app: &AppHandle,
+    config: &AppConfig,
+    project: &mut SubtitleProject,
+    provider: TranslationProviderKind,
+    ledger_model: &str,
+    usage: &TokenUsage,
+) {
+    if !has_recordable_usage(provider, usage) {
+        return;
+    }
+    let Ok(paths) = storage::resolve_storage_paths(app, config.models_dir_override.as_deref())
+    else {
+        return;
+    };
+    match usage_ledger::record_usage_for_paths(
+        &paths,
+        &project.job_id,
+        provider,
+        ledger_model,
+        project.duration_ms,
+        usage,
+        &config.translation.custom_pricing_per_1m,
+    ) {
+        Ok(summary) => {
+            project.last_usage = Some(summary);
+        }
+        Err(err) => {
+            tracing::warn!(
+                job_id = %project.job_id,
+                "Failed to persist usage ledger entry: {err:#}"
+            );
+        }
     }
 }
 
@@ -943,18 +1078,21 @@ fn resolve_effective_address_override(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn execute_llm_operation_with_brief(
     app: &AppHandle,
+    config: &AppConfig,
     project: &mut SubtitleProject,
     operation: BatchOperation,
     phase: JobPhase,
     endpoint: &LlmEndpointConfig,
     suggested_address: Option<AddressForm>,
     cancel_flag: &Arc<AtomicBool>,
-) -> Result<()> {
+) -> Result<LlmRunStats> {
     let job_id = project.job_id.clone();
     let remove_fillers = project.options.remove_fillers;
-    let mut merged_glossary: Option<std::collections::BTreeMap<String, String>> = None;
+    let mut total_stats = LlmRunStats::default();
+    let mut ai_domain_glossary: BTreeMap<String, String> = BTreeMap::new();
     let mut inferred_address: Option<AddressForm> =
         resolve_effective_address_override(project.options.address_form, suggested_address);
 
@@ -965,7 +1103,7 @@ async fn execute_llm_operation_with_brief(
         && !project.cues.is_empty()
     {
         let (eff_src, _) = resolved_source_and_target_lang(project);
-        match translator::build_translation_context_brief(
+        match translator::build_translation_context_brief_with_usage(
             endpoint,
             &project.cues,
             &eff_src,
@@ -975,7 +1113,8 @@ async fn execute_llm_operation_with_brief(
         )
         .await
         {
-            Ok(brief) => {
+            Ok((brief, brief_usage)) => {
+                translator::accumulate_token_usage(&mut total_stats.usage, &brief_usage);
                 if let Some(probed_topic) = brief.topic {
                     match project.topic_context.as_deref() {
                         None => {
@@ -995,10 +1134,7 @@ async fn execute_llm_operation_with_brief(
                     }
                 }
                 if !brief.domain_glossary.is_empty() {
-                    merged_glossary = Some(translator::merge_glossaries(
-                        &project.options.glossary,
-                        &brief.domain_glossary,
-                    ));
+                    ai_domain_glossary = brief.domain_glossary;
                 }
                 if project.options.address_form == AddressForm::Auto && inferred_address.is_none() {
                     inferred_address = brief
@@ -1018,8 +1154,44 @@ async fn execute_llm_operation_with_brief(
         }
     }
 
+    let mut merged_glossary: Option<BTreeMap<String, String>> = None;
+    if matches!(
+        operation,
+        BatchOperation::Translate | BatchOperation::PolishSerbian
+    ) && !project.cues.is_empty()
+    {
+        let (global_terms, pack_meta) = if project.options.use_global_domain_glossary {
+            match storage::resolve_storage_paths(app, config.models_dir_override.as_deref()) {
+                Ok(paths) => global_glossary::resolve_matched_global_glossary(
+                    &paths,
+                    project.topic_context.as_deref(),
+                    &project.cues,
+                    true,
+                ),
+                Err(err) => {
+                    tracing::warn!(
+                        job_id = %job_id,
+                        "Failed to resolve storage paths for global glossary: {err:#}"
+                    );
+                    (BTreeMap::new(), None)
+                }
+            }
+        } else {
+            (BTreeMap::new(), None)
+        };
+        project.matched_global_glossary_pack = pack_meta;
+
+        if !global_terms.is_empty() || !ai_domain_glossary.is_empty() {
+            merged_glossary = Some(merge_three_layer_glossary(
+                &project.options.glossary,
+                &global_terms,
+                &ai_domain_glossary,
+            ));
+        }
+    }
+
     let topic_context = project.topic_context.clone();
-    translator::run_batch_operation_with_overrides(
+    let op_stats = translator::run_batch_operation_with_overrides_and_stats(
         project,
         operation,
         endpoint,
@@ -1033,7 +1205,83 @@ async fn execute_llm_operation_with_brief(
         merged_glossary.as_ref(),
         inferred_address,
     )
+    .await?;
+
+    translator::accumulate_token_usage(&mut total_stats.usage, &op_stats.usage);
+    total_stats.subdivision_retries = total_stats
+        .subdivision_retries
+        .saturating_add(op_stats.subdivision_retries);
+    Ok(total_stats)
+}
+
+async fn maybe_run_auto_condense_high_cps(
+    app: &AppHandle,
+    project: &mut SubtitleProject,
+    operation: BatchOperation,
+    endpoint: &LlmEndpointConfig,
+    total_stats: &mut LlmRunStats,
+    cancel_flag: &Arc<AtomicBool>,
+) -> Result<bool> {
+    if !project.options.auto_condense_high_cps
+        || !matches!(
+            operation,
+            BatchOperation::Translate | BatchOperation::PolishSerbian
+        )
+        || cancel_flag.load(Ordering::SeqCst)
+        || !has_high_cps_cue(&project.cues, &project.options.segment_rules)
+    {
+        return Ok(false);
+    }
+
+    let job_id = project.job_id.clone();
+    let saved_batches = project.completed_translation_batches;
+    project.completed_translation_batches = 0;
+    project.phase = JobPhase::Polishing;
+    emit_job_progress(
+        app,
+        &job_id,
+        JobPhase::Polishing,
+        5.0,
+        "Auto-condensing high-CPS subtitle cues...",
+    );
+
+    match translator::condense_cps_cues_with_stats(
+        project,
+        endpoint,
+        cancel_flag,
+        |proj| storage::save_checkpoint(app, proj),
+        |pct, detail| {
+            emit_job_progress(app, &job_id, JobPhase::Polishing, pct, detail);
+        },
+    )
     .await
+    {
+        Ok(condense_stats) => {
+            translator::accumulate_token_usage(&mut total_stats.usage, &condense_stats.usage);
+            total_stats.subdivision_retries = total_stats
+                .subdivision_retries
+                .saturating_add(condense_stats.subdivision_retries);
+            mark_job_condensed(&project.job_id);
+            project.phase = JobPhase::Completed;
+            project.error_message = None;
+            project.updated_at = chrono::Utc::now().to_rfc3339();
+            Ok(true)
+        }
+        Err(err) => {
+            project.completed_translation_batches = saved_batches;
+            if cancel_flag.load(Ordering::SeqCst) {
+                return Err(err);
+            }
+            tracing::warn!(
+                job_id = %job_id,
+                "Auto-condense high-CPS pass failed non-fatally: {err:#}"
+            );
+            project.phase = JobPhase::Completed;
+            project.error_message = None;
+            project.updated_at = chrono::Utc::now().to_rfc3339();
+            Ok(false)
+        }
+    }
 }
 
 async fn run_project_llm_stage_with_asr_stats(
@@ -1049,6 +1297,7 @@ async fn run_project_llm_stage_with_asr_stats(
         .options
         .provider_override
         .unwrap_or(config.translation.provider);
+    let ledger_model = resolve_llm_model_label(&config, provider);
 
     let phase = match operation {
         BatchOperation::Translate => JobPhase::Translating,
@@ -1075,13 +1324,19 @@ async fn run_project_llm_stage_with_asr_stats(
 
     let llm_started = Instant::now();
     let mut llama_guard = None;
-    let op_res: Result<()> = async {
+    let mut used_cpu_fallback = false;
+    let op_res: Result<(LlmRunStats, bool)> = async {
         let endpoint = match provider {
             TranslationProviderKind::LocalLlama => {
                 let llama_bin = setup_manager::resolve_binary_path(app, CatalogItemKind::LlamaBin)?;
                 let llm_model = setup_manager::resolve_active_llm_model_path(app)?;
                 let storage_paths = storage::resolve_storage_paths(app, None)?;
                 let temp_dir = Path::new(&storage_paths.data_dir).join("temp");
+                let gpu_tier = tokio::task::spawn_blocking(|| {
+                    hardware::detect_gpu().recommended_tier
+                })
+                .await
+                .unwrap_or(VramTier::CpuOnly);
                 emit_job_progress(
                     app,
                     &job_id,
@@ -1089,14 +1344,16 @@ async fn run_project_llm_stage_with_asr_stats(
                     5.0,
                     "Starting local llama-server...",
                 );
-                let guard = llama_server::LlamaServerGuard::start_in_log_dir(
+                let guard = llama_server::LlamaServerGuard::start_in_log_dir_for_tier(
                     &llama_bin,
                     &llm_model,
                     config.translation.context_window,
+                    gpu_tier,
                     cancel_flag,
                     &temp_dir,
                 )
                 .await?;
+                used_cpu_fallback = guard.used_cpu_fallback;
                 let ep = build_local_endpoint(&guard, &config);
                 llama_guard = Some(guard);
                 ep
@@ -1104,8 +1361,9 @@ async fn run_project_llm_stage_with_asr_stats(
             other => resolve_cloud_endpoint(app, &config, other)?,
         };
 
-        execute_llm_operation_with_brief(
+        let mut total_stats = execute_llm_operation_with_brief(
             app,
+            &config,
             project,
             operation,
             phase,
@@ -1113,7 +1371,44 @@ async fn run_project_llm_stage_with_asr_stats(
             suggested_address,
             cancel_flag,
         )
-        .await
+        .await?;
+
+        if matches!(
+            operation,
+            BatchOperation::Translate | BatchOperation::PolishSerbian
+        ) {
+            save_baseline_sidecar_quiet(app, project);
+        } else if operation == BatchOperation::CondenseCps {
+            mark_job_condensed(&project.job_id);
+        }
+
+        let did_auto_condense = if project.options.auto_condense_high_cps
+            && matches!(
+                operation,
+                BatchOperation::Translate | BatchOperation::PolishSerbian
+            )
+            && has_high_cps_cue(&project.cues, &project.options.segment_rules)
+        {
+            // Persist main translation/polish checkpoint before optional auto-CPS pass
+            project.phase = JobPhase::Completed;
+            project.error_message = None;
+            project.updated_at = chrono::Utc::now().to_rfc3339();
+            storage::save_checkpoint(app, project)?;
+
+            maybe_run_auto_condense_high_cps(
+                app,
+                project,
+                operation,
+                &endpoint,
+                &mut total_stats,
+                cancel_flag,
+            )
+            .await?
+        } else {
+            false
+        };
+
+        Ok((total_stats, did_auto_condense))
     }
     .await;
     let llm_elapsed_ms = llm_started.elapsed().as_millis() as u64;
@@ -1124,20 +1419,27 @@ async fn run_project_llm_stage_with_asr_stats(
     }
 
     match op_res {
-        Ok(()) => {
+        Ok((total_stats, _did_auto_condense)) => {
+            record_job_usage_quiet(
+                app,
+                &config,
+                project,
+                provider,
+                &ledger_model,
+                &total_stats.usage,
+            );
             project.phase = JobPhase::Completed;
             project.error_message = None;
             project.updated_at = chrono::Utc::now().to_rfc3339();
             storage::save_checkpoint(app, project)?;
-            if matches!(
-                operation,
-                BatchOperation::Translate | BatchOperation::PolishSerbian
-            ) {
-                save_baseline_sidecar_quiet(app, project);
-            } else if operation == BatchOperation::CondenseCps {
-                mark_job_condensed(&project.job_id);
-            }
-            emit_job_metrics_if_consented(&config, project, asr_stats, llm_elapsed_ms);
+            emit_job_metrics_if_consented(
+                &config,
+                project,
+                asr_stats,
+                llm_elapsed_ms,
+                used_cpu_fallback,
+                total_stats.subdivision_retries,
+            );
             Ok(())
         }
         Err(err) => {
@@ -1230,8 +1532,18 @@ async fn transcribe_audio_entry(
     match res {
         Ok((project, stats)) => {
             save_baseline_sidecar_quiet(app, &project);
-            if let Ok(config) = storage::load_config(app) {
-                emit_job_metrics_if_consented(&config, &project, Some(&stats), 0);
+            let target_is_none = project
+                .options
+                .target_language
+                .trim()
+                .eq_ignore_ascii_case("none");
+            if target_is_none || determine_llm_operation(&project).is_none() {
+                if let Ok(config) = storage::load_config(app) {
+                    emit_job_metrics_if_consented(&config, &project, Some(&stats), 0, false, 0);
+                }
+            } else {
+                // Defer telemetry until follow-up translate/polish emits one merged ASR+LLM event.
+                state.cache_whisper_stats(&resolved_job_id, stats).await;
             }
             emit_job_progress(
                 app,
@@ -1380,13 +1692,15 @@ pub async fn translate_project(
     let _ = state.cancel_active_probe(None).await;
 
     let job_id = project.job_id.clone();
+    let cached_asr = state.take_whisper_stats(&job_id).await;
     let cancel_flag = state.register_job(&job_id).await;
-    let res = run_project_llm_stage(
+    let res = run_project_llm_stage_with_asr_stats(
         app,
         &mut project,
         BatchOperation::Translate,
         suggested_address,
         &cancel_flag,
+        cached_asr.as_ref(),
     )
     .await;
     state.finish_job(&job_id).await;
@@ -1411,13 +1725,15 @@ pub async fn polish_project(
     let _ = state.cancel_active_probe(None).await;
 
     let job_id = project.job_id.clone();
+    let cached_asr = state.take_whisper_stats(&job_id).await;
     let cancel_flag = state.register_job(&job_id).await;
-    let res = run_project_llm_stage(
+    let res = run_project_llm_stage_with_asr_stats(
         app,
         &mut project,
         BatchOperation::PolishSerbian,
         None,
         &cancel_flag,
+        cached_asr.as_ref(),
     )
     .await;
     state.finish_job(&job_id).await;
@@ -1518,17 +1834,13 @@ async fn run_full_pipeline_entry(
                 storage::save_checkpoint(app, &project)?;
                 save_baseline_sidecar_quiet(app, &project);
                 if let Ok(config) = storage::load_config(app) {
-                    emit_job_metrics_if_consented(&config, &project, Some(&asr_stats), 0);
+                    emit_job_metrics_if_consented(&config, &project, Some(&asr_stats), 0, false, 0);
                 }
                 return Ok(project);
             }
         }
 
-        project.phase = JobPhase::Completed;
-        project.error_message = None;
-        project.updated_at = chrono::Utc::now().to_rfc3339();
-        storage::save_checkpoint(app, &project)?;
-
+        // BUG-8: `run_project_llm_stage_with_asr_stats` already persisted Completed checkpoint.
         Ok(project)
     }
     .await;
@@ -1609,6 +1921,7 @@ pub async fn run_local_llm_batch(
     }
 
     let mut llama_guard: Option<llama_server::LlamaServerGuard> = None;
+    let mut local_used_cpu_fallback = false;
 
     let batch_res: Result<()> = async {
         let needs_local_llama = projects.iter().any(|p| {
@@ -1625,6 +1938,9 @@ pub async fn run_local_llm_batch(
             let llm_model = setup_manager::resolve_active_llm_model_path(app)?;
             let storage_paths = storage::resolve_storage_paths(app, None)?;
             let temp_dir = Path::new(&storage_paths.data_dir).join("temp");
+            let gpu_tier = tokio::task::spawn_blocking(|| hardware::detect_gpu().recommended_tier)
+                .await
+                .unwrap_or(VramTier::CpuOnly);
 
             for project in &projects {
                 if let Some(op) = determine_llm_operation(project) {
@@ -1658,16 +1974,18 @@ pub async fn run_local_llm_batch(
                 }
             });
 
-            let guard_res = llama_server::LlamaServerGuard::start_in_log_dir(
+            let guard_res = llama_server::LlamaServerGuard::start_in_log_dir_for_tier(
                 &llama_bin,
                 &llm_model,
                 config.translation.context_window,
+                gpu_tier,
                 &startup_cancel,
                 &temp_dir,
             )
             .await;
             watcher.abort();
             let guard = guard_res?;
+            local_used_cpu_fallback = guard.used_cpu_fallback;
             let ep = build_local_endpoint(&guard, &config);
             llama_guard = Some(guard);
             Some(ep)
@@ -1700,6 +2018,7 @@ pub async fn run_local_llm_batch(
                     .options
                     .provider_override
                     .unwrap_or(config.translation.provider);
+                let ledger_model = resolve_llm_model_label(&config, provider);
                 let endpoint = match provider {
                     TranslationProviderKind::LocalLlama => local_endpoint
                         .clone()
@@ -1725,8 +2044,9 @@ pub async fn run_local_llm_batch(
                 );
 
                 let llm_started = Instant::now();
-                let res = execute_llm_operation_with_brief(
+                let mut res = execute_llm_operation_with_brief(
                     app,
+                    &config,
                     project,
                     operation,
                     phase,
@@ -1735,31 +2055,81 @@ pub async fn run_local_llm_batch(
                     cancel_flag,
                 )
                 .await;
+
+                if let Ok(ref mut total_stats) = res {
+                    if matches!(
+                        operation,
+                        BatchOperation::Translate | BatchOperation::PolishSerbian
+                    ) {
+                        save_baseline_sidecar_quiet(app, project);
+                    } else if operation == BatchOperation::CondenseCps {
+                        mark_job_condensed(&project.job_id);
+                    }
+
+                    if project.options.auto_condense_high_cps
+                        && matches!(
+                            operation,
+                            BatchOperation::Translate | BatchOperation::PolishSerbian
+                        )
+                        && has_high_cps_cue(&project.cues, &project.options.segment_rules)
+                    {
+                        project.phase = JobPhase::Completed;
+                        project.error_message = None;
+                        project.updated_at = chrono::Utc::now().to_rfc3339();
+                        let _ = storage::save_checkpoint(app, project);
+
+                        if let Err(err) = maybe_run_auto_condense_high_cps(
+                            app,
+                            project,
+                            operation,
+                            &endpoint,
+                            total_stats,
+                            cancel_flag,
+                        )
+                        .await
+                        {
+                            res = Err(err);
+                        }
+                    }
+                }
                 let llm_elapsed_ms = llm_started.elapsed().as_millis() as u64;
 
-                if let Err(err) = res {
-                    let is_cancelled = cancel_flag.load(Ordering::SeqCst);
-                    project.phase = if is_cancelled {
-                        JobPhase::Cancelled
-                    } else {
-                        JobPhase::Failed
-                    };
-                    project.error_message = Some(err.to_string());
-                    project.updated_at = chrono::Utc::now().to_rfc3339();
-                    let _ = storage::save_checkpoint(app, project);
-                    emit_job_progress(app, &job_id, project.phase, 0.0, err.to_string());
-                    return Err(err);
-                }
+                let total_stats = match res {
+                    Ok(stats) => stats,
+                    Err(err) => {
+                        let is_cancelled = cancel_flag.load(Ordering::SeqCst);
+                        project.phase = if is_cancelled {
+                            JobPhase::Cancelled
+                        } else {
+                            JobPhase::Failed
+                        };
+                        project.error_message = Some(err.to_string());
+                        project.updated_at = chrono::Utc::now().to_rfc3339();
+                        let _ = storage::save_checkpoint(app, project);
+                        emit_job_progress(app, &job_id, project.phase, 0.0, err.to_string());
+                        return Err(err);
+                    }
+                };
 
-                if matches!(
-                    operation,
-                    BatchOperation::Translate | BatchOperation::PolishSerbian
-                ) {
-                    save_baseline_sidecar_quiet(app, project);
-                } else if operation == BatchOperation::CondenseCps {
-                    mark_job_condensed(&project.job_id);
-                }
-                emit_job_metrics_if_consented(&config, project, None, llm_elapsed_ms);
+                record_job_usage_quiet(
+                    app,
+                    &config,
+                    project,
+                    provider,
+                    &ledger_model,
+                    &total_stats.usage,
+                );
+                let cached_asr = state.take_whisper_stats(&job_id).await;
+                let used_fallback =
+                    provider == TranslationProviderKind::LocalLlama && local_used_cpu_fallback;
+                emit_job_metrics_if_consented(
+                    &config,
+                    project,
+                    cached_asr.as_ref(),
+                    llm_elapsed_ms,
+                    used_fallback,
+                    total_stats.subdivision_retries,
+                );
             } else {
                 let (src_lang, target_lang) = resolved_source_and_target_lang(project);
                 if target_lang == "sr" || src_lang == "sr" {
@@ -2994,7 +3364,7 @@ http.server.HTTPServer(("127.0.0.1", port), Handler).serve_forever()
             active_llm_model_id: Some("custom-local-gguf".to_string()),
             ..AppConfig::default()
         };
-        assert_eq!(resolve_whisper_model_label(&cfg), "whisper-large-v3-turbo-q5_0");
+        assert_eq!(resolve_whisper_model_label(&cfg, None), "whisper-large-v3-turbo-q5_0");
         assert_eq!(
             resolve_llm_model_label(&cfg, TranslationProviderKind::LocalLlama),
             "custom"
@@ -3249,5 +3619,216 @@ http.server.HTTPServer(("127.0.0.1", port), Handler).serve_forever()
         }
 
         assert!(!state.has_active_jobs().await);
+    }
+
+    #[test]
+    fn detect_whisper_backend_finds_linux_cuda_and_vulkan_versioned_siblings() {
+        let base = std::env::temp_dir().join(format!(
+            "easysrt_whisper_backend_test_{}",
+            uuid::Uuid::new_v4()
+        ));
+
+        // Plain Linux dir -> cpu
+        let cpu_dir = base.join("bin_plain");
+        fs::create_dir_all(&cpu_dir).unwrap();
+        let cpu_bin = cpu_dir.join("whisper-cli");
+        fs::write(&cpu_bin, b"bin").unwrap();
+        assert_eq!(detect_whisper_backend(&cpu_bin), "cpu");
+
+        // Exact libggml-cuda.so -> cuda
+        let cuda_exact_dir = base.join("bin_cuda_exact");
+        fs::create_dir_all(&cuda_exact_dir).unwrap();
+        let cuda_exact_bin = cuda_exact_dir.join("whisper-cli");
+        fs::write(&cuda_exact_bin, b"bin").unwrap();
+        fs::write(cuda_exact_dir.join("libggml-cuda.so"), b"so").unwrap();
+        assert_eq!(detect_whisper_backend(&cuda_exact_bin), "cuda");
+
+        // Versioned libggml-cuda.so.0.9.5 -> cuda (and takes precedence over libggml-vulkan.so.1)
+        let cuda_ver_dir = base.join("bin_cuda_ver");
+        fs::create_dir_all(&cuda_ver_dir).unwrap();
+        let cuda_ver_bin = cuda_ver_dir.join("whisper-cli");
+        fs::write(&cuda_ver_bin, b"bin").unwrap();
+        fs::write(cuda_ver_dir.join("libggml-vulkan.so.1"), b"so").unwrap();
+        fs::write(cuda_ver_dir.join("libggml-cuda.so.0.9.5"), b"so").unwrap();
+        assert_eq!(detect_whisper_backend(&cuda_ver_bin), "cuda");
+
+        // Versioned libggml-vulkan.so.0 -> vulkan
+        let vulkan_ver_dir = base.join("bin_vulkan_ver");
+        fs::create_dir_all(&vulkan_ver_dir).unwrap();
+        let vulkan_ver_bin = vulkan_ver_dir.join("whisper-cli");
+        fs::write(&vulkan_ver_bin, b"bin").unwrap();
+        fs::write(vulkan_ver_dir.join("libggml-vulkan.so.0"), b"so").unwrap();
+        assert_eq!(detect_whisper_backend(&vulkan_ver_bin), "vulkan");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn resolve_whisper_model_label_falls_back_to_sanitized_stem() {
+        let cfg_none = AppConfig {
+            active_whisper_model_id: None,
+            ..AppConfig::default()
+        };
+        assert_eq!(
+            resolve_whisper_model_label(&cfg_none, sanitize_model_stem(Path::new("/models/ggml-large-v3-turbo-q5_0.bin")).as_deref()),
+            "ggml-large-v3-turbo-q5_0"
+        );
+        assert_eq!(
+            resolve_whisper_model_label(&cfg_none, sanitize_model_stem(Path::new("/models/my weird model! (1).bin")).as_deref()),
+            "my_weird_model___1"
+        );
+        assert_eq!(resolve_whisper_model_label(&cfg_none, None), "unknown");
+
+        // Explicit active_whisper_model_id always wins over stem fallback
+        let cfg_explicit = AppConfig {
+            active_whisper_model_id: Some("whisper-large-v3".to_string()),
+            ..AppConfig::default()
+        };
+        assert_eq!(
+            resolve_whisper_model_label(&cfg_explicit, Some("other-stem")),
+            "whisper-large-v3"
+        );
+
+        let cfg_custom = AppConfig {
+            active_whisper_model_id: Some("custom-whisper-1".to_string()),
+            ..AppConfig::default()
+        };
+        assert_eq!(
+            resolve_whisper_model_label(&cfg_custom, Some("some-stem")),
+            "custom"
+        );
+    }
+
+    #[test]
+    fn merge_three_layer_glossary_enforces_strict_priority_and_caps() {
+        let mut user = BTreeMap::new();
+        user.insert("Paint".to_string(), "reketa (korisnik)".to_string());
+        user.insert("Turnover".to_string(), "greška (korisnik)".to_string());
+
+        let mut global = BTreeMap::new();
+        global.insert("paint".to_string(), "reket (global)".to_string());
+        global.insert("Fast Break".to_string(), "kontranapad (global)".to_string());
+        for i in 0..19 {
+            global.insert(format!("global_term_{i}"), format!("prevod_{i}"));
+        }
+
+        let mut ai = BTreeMap::new();
+        ai.insert("PAINT".to_string(), "boja (ai)".to_string());
+        ai.insert("fast break".to_string(), "brzi prekid (ai)".to_string());
+        ai.insert("Lockdown".to_string(), "jaka odbrana (ai)".to_string());
+
+        let merged = merge_three_layer_glossary(&user, &global, &ai);
+
+        // Layer 1 wins over Layers 2 and 3 (case-insensitive)
+        assert_eq!(merged.get("Paint").map(String::as_str), Some("reketa (korisnik)"));
+        assert!(!merged.contains_key("paint"));
+        assert!(!merged.contains_key("PAINT"));
+        assert_eq!(merged.get("Turnover").map(String::as_str), Some("greška (korisnik)"));
+
+        // Layer 2 wins over Layer 3 (case-insensitive)
+        assert_eq!(merged.get("Fast Break").map(String::as_str), Some("kontranapad (global)"));
+        assert!(!merged.contains_key("fast break"));
+
+        // Layer 3 fills keys missing from Layers 1 & 2
+        assert_eq!(merged.get("Lockdown").map(String::as_str), Some("jaka odbrana (ai)"));
+
+        // Layer 2 is capped at MAX_MATCHED_TERMS (20), not truncated to 15
+        let global_kept = merged.keys().filter(|k| k.starts_with("global_term_")).count();
+        assert!(global_kept >= 18, "expected >= 18 global terms kept, got {global_kept}");
+    }
+
+    #[test]
+    fn build_cloud_endpoint_supports_all_11_cloud_providers_and_anthropic_protocol() {
+        let mut cfg = AppConfig::default();
+        cfg.translation.custom_base_url = "https://example.com/v1".to_string();
+        cfg.translation.custom_model = "my-custom-model".to_string();
+        cfg.translation.batch_size = 30;
+
+        // LocalLlama rejected by cloud builder
+        assert!(build_cloud_endpoint_from_key(
+            &cfg,
+            TranslationProviderKind::LocalLlama,
+            Some("unused".to_string())
+        )
+        .is_err());
+
+        let cloud_providers = [
+            TranslationProviderKind::DeepSeek,
+            TranslationProviderKind::OpenAi,
+            TranslationProviderKind::Anthropic,
+            TranslationProviderKind::Gemini,
+            TranslationProviderKind::OpenRouter,
+            TranslationProviderKind::Groq,
+            TranslationProviderKind::Mistral,
+            TranslationProviderKind::Xai,
+            TranslationProviderKind::Together,
+            TranslationProviderKind::Fireworks,
+            TranslationProviderKind::CustomOpenAi,
+        ];
+
+        for provider in cloud_providers {
+            let ep = build_cloud_endpoint_from_key(&cfg, provider, Some("test-secret-key".to_string()))
+                .unwrap_or_else(|e| panic!("failed to build endpoint for {provider:?}: {e:#}"));
+            assert!(ep.base_url.starts_with("https://"), "{provider:?} must use HTTPS");
+            assert!(!ep.model.trim().is_empty(), "{provider:?} must resolve a model");
+            assert_eq!(ep.api_key.as_deref(), Some("test-secret-key"));
+            assert_eq!(ep.batch_size, 30);
+
+            if provider == TranslationProviderKind::Anthropic {
+                assert_eq!(ep.protocol, LlmWireProtocol::AnthropicMessages);
+                assert!(ep
+                    .extra_headers
+                    .iter()
+                    .any(|(k, v)| k.eq_ignore_ascii_case("anthropic-version") && v == "2023-06-01"));
+            } else {
+                assert_eq!(ep.protocol, LlmWireProtocol::OpenAiChatCompletions);
+            }
+
+            if provider == TranslationProviderKind::OpenRouter {
+                assert!(ep
+                    .extra_headers
+                    .iter()
+                    .any(|(k, _)| k.eq_ignore_ascii_case("HTTP-Referer")));
+                assert!(ep
+                    .extra_headers
+                    .iter()
+                    .any(|(k, _)| k.eq_ignore_ascii_case("X-Title")));
+            }
+        }
+
+        // CustomOpenAi with remote HTTP + key must fail SEC-H2 validation
+        cfg.translation.custom_base_url = "http://remote.example.com/v1".to_string();
+        assert!(build_cloud_endpoint_from_key(
+            &cfg,
+            TranslationProviderKind::CustomOpenAi,
+            Some("test-key".to_string())
+        )
+        .is_err());
+
+        // Missing key for required provider fails cleanly
+        assert!(
+            build_cloud_endpoint_from_key(&cfg, TranslationProviderKind::Anthropic, None).is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn pipeline_state_caches_and_consumes_whisper_stats_once() {
+        let state = PipelineState::default();
+        let stats = WhisperStageStats {
+            whisper_elapsed_ms: 1234,
+            diarizer_elapsed_ms: 56,
+            whisper_backend: "cuda".to_string(),
+            whisper_model_stem: Some("ggml-large-v3-turbo".to_string()),
+        };
+        state.cache_whisper_stats("job-merge-1", stats).await;
+
+        let taken = state.take_whisper_stats("job-merge-1").await.unwrap();
+        assert_eq!(taken.whisper_elapsed_ms, 1234);
+        assert_eq!(taken.whisper_backend, "cuda");
+        assert_eq!(
+            taken.whisper_model_stem.as_deref(),
+            Some("ggml-large-v3-turbo")
+        );
+        assert!(state.take_whisper_stats("job-merge-1").await.is_none());
     }
 }
