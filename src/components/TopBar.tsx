@@ -1,6 +1,10 @@
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { getDictionary, normalizeUiLanguage } from "../i18n";
+import {
+  formatShortcutForDisplay,
+  resolveEffectiveShortcuts,
+} from "../lib/shortcuts";
 import { isTauriRuntime } from "../lib/subtitleUtils";
 import { setWindowMaximized } from "../lib/tauri";
 import { useAppStore } from "../stores/appStore";
@@ -38,6 +42,17 @@ export function TopBar() {
 
   const lang = normalizeUiLanguage(config.uiLanguage);
   const t = getDictionary(lang);
+  const isMac =
+    typeof navigator !== "undefined" &&
+    /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent);
+  const effectiveShortcuts = resolveEffectiveShortcuts(config.shortcuts);
+  const exportShortcutLabel = formatShortcutForDisplay(
+    effectiveShortcuts.exportSubtitles,
+    isMac,
+  );
+  const exportTooltip = exportShortcutLabel
+    ? `${t.topBar.export} (${exportShortcutLabel})`
+    : t.topBar.export;
   const needsSetupDot =
     !(setupStatus?.coreRuntimeReady ?? false) ||
     (config.translation.provider === "localLlama" &&
@@ -203,7 +218,7 @@ export function TopBar() {
           className="tb-quick-btn"
           disabled={!canExport}
           onClick={() => setExportOpen(true)}
-          title={t.topBar.export}
+          title={exportTooltip}
         >
           <span>{lang === "en" ? "Export" : "Izvoz"}</span>
         </button>

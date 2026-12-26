@@ -1,4 +1,5 @@
 import {
+  AlertTriangle,
   CheckCircle2,
   FileDown,
   FolderOpen,
@@ -26,10 +27,15 @@ export function ExportModal() {
   const setExportOpen = useAppStore((s) => s.setExportOpen);
   const config = useAppStore((s) => s.config);
   const activeProject = useAppStore((s) => s.activeProject);
+  const isRunningBatch = useAppStore((s) => s.isRunningBatch);
   const runExportSubtitles = useAppStore((s) => s.runExportSubtitles);
+  const condenseActiveProjectCps = useAppStore(
+    (s) => s.condenseActiveProjectCps,
+  );
 
   const [options, setOptions] = useState<ExportOptions>(config.export);
   const [exporting, setExporting] = useState(false);
+  const [fittingCps, setFittingCps] = useState(false);
   const [writtenFiles, setWrittenFiles] = useState<string[]>([]);
   const [modifiedCueCount, setModifiedCueCount] = useState<number>(0);
   const [skipTrainingDonation, setSkipTrainingDonation] = useState(false);
@@ -82,6 +88,24 @@ export function ExportModal() {
   const hasMultipleClips = timelineClipCount > 1;
   const multiClipMode: MultiClipExportMode =
     options.multiClipMode ?? "unified";
+  const maxCps =
+    activeProject.options.segmentRules.maxCps ||
+    config.defaultSegmentRules.maxCps ||
+    17;
+  const highCpsCount = activeProject.cues.filter(
+    (cue) =>
+      cue.warnings.includes("high_cps") ||
+      cue.warnings.includes("critical_cps"),
+  ).length;
+
+  const handleFitCps = async () => {
+    setFittingCps(true);
+    try {
+      await condenseActiveProjectCps();
+    } finally {
+      setFittingCps(false);
+    }
+  };
 
   const toggleFormat = (fmt: ExportFormat) => {
     const exists = options.formats.includes(fmt);
@@ -332,6 +356,42 @@ export function ExportModal() {
               </div>
             )}
           </div>
+
+          {/* BUG-6 Non-blocking High-CPS warning banner */}
+          {highCpsCount > 0 && (
+            <div
+              data-testid="export-high-cps-banner"
+              className="studio-modal-alert amber flex flex-wrap items-center justify-between gap-2 px-3 py-2.5 text-[11px]"
+              role="status"
+            >
+              <div className="flex min-w-0 items-center gap-2">
+                <AlertTriangle className="h-4 w-4 shrink-0 text-amber-400" />
+                <span>
+                  {lang === "en"
+                    ? `${highCpsCount} ${highCpsCount === 1 ? "cue exceeds" : "cues exceed"} ${maxCps} CPS — Fit CPS before export`
+                    : `${highCpsCount} ${highCpsCount === 1 ? "titl prelazi" : "titlova prelazi"} ${maxCps} CPS — skratite CPS pre izvoza`}
+                </span>
+              </div>
+              <button
+                type="button"
+                data-testid="export-fit-cps-btn"
+                disabled={fittingCps || exporting || isRunningBatch}
+                onClick={() => void handleFitCps()}
+                className="s-mini-btn amber compact shrink-0"
+              >
+                {fittingCps ? (
+                  <>
+                    <Loader2 className="h-3 w-3 animate-spin" />
+                    <span>
+                      {lang === "en" ? "Fitting..." : "Skraćujem..."}
+                    </span>
+                  </>
+                ) : (
+                  <span>{lang === "en" ? "Fit CPS" : "Skrati CPS"}</span>
+                )}
+              </button>
+            </div>
+          )}
 
           {/* Written Files Result */}
           {writtenFiles.length > 0 && (

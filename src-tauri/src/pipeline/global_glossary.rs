@@ -802,7 +802,7 @@ mod tests {
 
         // Below threshold (only 2 cue hits, no topic hit) -> no match
         let (none_map, none_meta) = match_global_glossary_from_packs(
-            &[pack.clone()],
+            std::slice::from_ref(&pack),
             None,
             &[cue(1, "alpha beta term0")],
         );
