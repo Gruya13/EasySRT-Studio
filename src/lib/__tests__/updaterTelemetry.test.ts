@@ -256,6 +256,7 @@ describe("v0.5.0 privacy consent & CSP-safe updater (store)", () => {
       assert.deepEqual(calls, [false]);
       assert.deepEqual(fetchCalls, []);
       assert.equal(store.getState().availableUpdateVersion, "0.6.0");
+      assert.equal(store.getState().isUpdaterOpen, true);
       assert.equal(store.getState().config.lastUpdateCheckEpochSec, 1_800_000_123);
     } finally {
       g.fetch = prevFetch;
@@ -284,8 +285,77 @@ describe("v0.5.0 privacy consent & CSP-safe updater (store)", () => {
     await failingStore.getState().initApp();
     await settle();
     assert.equal(failingStore.getState().initialized, true);
-    assert.equal(failingStore.getState().banner, null);
-    assert.equal(failingStore.getState().availableUpdateVersion, null);
+      assert.equal(failingStore.getState().banner, null);
+      assert.equal(failingStore.getState().availableUpdateVersion, null);
+    });
+
+  it("BUG-7: does NOT auto-open UpdaterModal when first-run Setup wizard is open", async () => {
+    const store = createAppStore(
+      makeDeps(makeLegacyConfig({ hasCompletedSetup: false }), {
+        getSetupStatus: async () => ({
+          ...makeSetupStatus(),
+          coreRuntimeReady: false,
+          hasLlmModel: false,
+          readyForOffline: false,
+        }),
+        checkAppUpdate: async () =>
+          makeUpdateResult({
+            updateAvailable: true,
+            latestVersion: "v0.6.0",
+            releaseNotes: "New release",
+          }),
+      }),
+    );
+    await store.getState().initApp();
+    await settle();
+
+    assert.equal(store.getState().isSetupOpen, true);
+    assert.equal(store.getState().availableUpdateVersion, "0.6.0");
+    assert.equal(store.getState().isUpdaterOpen, false);
+  });
+
+  it("runs background global glossary sync on initApp only when autoSyncGlobalGlossaries is enabled", async () => {
+    const enabledCalls: boolean[] = [];
+    const enabledStore = createAppStore(
+      makeDeps(makeLegacyConfig({ autoSyncGlobalGlossaries: true }), {
+        checkAppUpdate: async () => makeUpdateResult({ checked: false }),
+        syncGlobalGlossaries: async (force) => {
+          enabledCalls.push(force);
+          return {
+            enabled: true,
+            cachedPackCount: 3,
+            lastSyncedAt: "2026-12-26T20:00:00Z",
+            packs: [],
+          };
+        },
+      }),
+    );
+    await enabledStore.getState().initApp();
+    await settle();
+    assert.deepEqual(enabledCalls, [false]);
+    assert.equal(
+      enabledStore.getState().globalGlossaryStatus?.lastSyncedAt,
+      "2026-12-26T20:00:00Z",
+    );
+
+    const disabledCalls: boolean[] = [];
+    const disabledStore = createAppStore(
+      makeDeps(makeLegacyConfig({ autoSyncGlobalGlossaries: false }), {
+        checkAppUpdate: async () => makeUpdateResult({ checked: false }),
+        syncGlobalGlossaries: async (force) => {
+          disabledCalls.push(force);
+          return {
+            enabled: false,
+            cachedPackCount: 0,
+            lastSyncedAt: null,
+            packs: [],
+          };
+        },
+      }),
+    );
+    await disabledStore.getState().initApp();
+    await settle();
+    assert.deepEqual(disabledCalls, []);
   });
 
   it("passes skipTrainingDonation through runExportSubtitles to the exportSubtitles IPC", async () => {

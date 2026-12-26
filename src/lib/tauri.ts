@@ -14,11 +14,15 @@ import type {
   DownloadProgressEvent,
   ExportOptions,
   ExportResult,
+  GlobalGlossarySyncStatus,
   InstalledComponentStatus,
   JobOptions,
   JobProgressEvent,
   MediaProbeResult,
   PlaybackMediaSource,
+  ProviderConnectionTestResult,
+  ProviderDescriptorDto,
+  ProviderModelOption,
   ReportSubmitResult,
   SegmentRules,
   SerbianScript,
@@ -29,6 +33,7 @@ import type {
   TimelineAudioClip,
   TranslationProviderKind,
   UpdateCheckResult,
+  UsageLedgerSummary,
   WaveformPreviewData,
 } from "../types/models.ts";
 import { browserFallback } from "./browserFallback.ts";
@@ -517,6 +522,69 @@ export function getProjectModifiedCueCount(jobId: string): Promise<number> {
     return browserFallback.getProjectModifiedCueCount(jobId);
   }
   return invoke<number>("get_project_modified_cue_count", { jobId });
+}
+
+// ---------------------------------------------------------------------------
+// Multi-Provider AI Registry, Usage Ledger & Global Glossaries (v0.6.0)
+// ---------------------------------------------------------------------------
+
+export function listProviderDescriptors(): Promise<ProviderDescriptorDto[]> {
+  if (!isTauriRuntime()) {
+    return browserFallback.listProviderDescriptors();
+  }
+  return invoke<ProviderDescriptorDto[]>("list_provider_descriptors");
+}
+
+export function fetchProviderModels(
+  provider: TranslationProviderKind,
+): Promise<ProviderModelOption[]> {
+  if (!isTauriRuntime()) {
+    return browserFallback.fetchProviderModels(provider);
+  }
+  return invoke<ProviderModelOption[]>("fetch_provider_models", { provider });
+}
+
+export function testProviderConnection(
+  provider: TranslationProviderKind,
+  modelOverride?: string | null,
+): Promise<ProviderConnectionTestResult> {
+  if (!isTauriRuntime()) {
+    return browserFallback.testProviderConnection(provider, modelOverride);
+  }
+  return invoke<ProviderConnectionTestResult>("test_provider_connection", {
+    provider,
+    modelOverride: modelOverride ?? null,
+  });
+}
+
+export function getUsageLedgerSummary(): Promise<UsageLedgerSummary> {
+  if (!isTauriRuntime()) {
+    return browserFallback.getUsageLedgerSummary();
+  }
+  return invoke<UsageLedgerSummary>("get_usage_ledger_summary");
+}
+
+export function resetUsageLedger(): Promise<void> {
+  if (!isTauriRuntime()) {
+    return browserFallback.resetUsageLedger();
+  }
+  return invoke<void>("reset_usage_ledger");
+}
+
+export function getGlobalGlossaryStatus(): Promise<GlobalGlossarySyncStatus> {
+  if (!isTauriRuntime()) {
+    return browserFallback.getGlobalGlossaryStatus();
+  }
+  return invoke<GlobalGlossarySyncStatus>("get_global_glossary_status");
+}
+
+export function syncGlobalGlossaries(
+  force: boolean,
+): Promise<GlobalGlossarySyncStatus> {
+  if (!isTauriRuntime()) {
+    return browserFallback.syncGlobalGlossaries(force);
+  }
+  return invoke<GlobalGlossarySyncStatus>("sync_global_glossaries", { force });
 }
 
 // ---------------------------------------------------------------------------

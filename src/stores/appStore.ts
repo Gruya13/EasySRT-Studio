@@ -32,19 +32,23 @@ import {
   deleteCheckpoint,
   deleteModel,
   exportSubtitles,
+  fetchProviderModels,
   flushPendingCrashReports,
   getApiKeyStatus,
   getCatalog,
   getConfig,
+  getGlobalGlossaryStatus,
   getProjectModifiedCueCount,
   getSetupStatus,
   getTelemetrySamplePayloads,
+  getUsageLedgerSummary,
   importCustomModel,
   importSubtitleFile,
   installComponent,
   installCoreRuntime,
   installRecommendedBundle,
   listCheckpoints,
+  listProviderDescriptors,
   loadCheckpoint,
   onDownloadProgress,
   onJobProgress,
@@ -52,11 +56,14 @@ import {
   polishProject,
   probeMediaFile,
   resegmentProject,
+  resetUsageLedger,
   runFullPipeline,
   runLocalLlmBatch,
   saveConfig,
   saveProjectCheckpoint,
   setApiKey,
+  syncGlobalGlossaries,
+  testProviderConnection,
   transcribeAudio,
   translateProject,
   tryLoadCompanionSubtitles,
@@ -71,10 +78,14 @@ import {
   type DownloadProgressEvent,
   type ExportOptions,
   type ExportResult,
+  type GlobalGlossarySyncStatus,
   type GlossaryProfile,
   type JobOptions,
   type JobPhase,
   type MediaProbeResult,
+  type ProviderConnectionTestResult,
+  type ProviderDescriptorDto,
+  type ProviderModelOption,
   type SegmentPreset,
   type SegmentRules,
   type SerbianScript,
@@ -85,6 +96,7 @@ import {
   type TranslationProviderKind,
   type TranslationStyle,
   type UpdateCheckResult,
+  type UsageLedgerSummary,
 } from "../types/models.ts";
 
 export interface BatchQueueItem {
@@ -138,10 +150,134 @@ export const EDITOR_TRANSLATED_FONT_MAX = 36;
 export const EDITOR_TRANSLATED_FONT_DEFAULT = 22;
 export const CHECKPOINT_AUTOSAVE_DEBOUNCE_MS = 600;
 
+export const CLOUD_PROVIDER_KINDS: readonly TranslationProviderKind[] = [
+  "deepSeek",
+  "openAi",
+  "anthropic",
+  "gemini",
+  "openRouter",
+  "groq",
+  "mistral",
+  "xai",
+  "together",
+  "fireworks",
+  "customOpenAi",
+];
+
+const METRIC_WARNING_IDS = new Set([
+  "critical_cps",
+  "high_cps",
+  "line_too_long",
+  "too_many_lines",
+  "duration_too_short",
+  "duration_too_long",
+]);
+
 export function isCloudTranslationProvider(
   provider: TranslationProviderKind,
 ): boolean {
-  return provider === "deepSeek" || provider === "customOpenAi";
+  return provider !== "localLlama";
+}
+
+export function hasConfiguredProviderKey(
+  status: ApiKeyStatus,
+  provider: TranslationProviderKind,
+): boolean {
+  if (provider === "localLlama") {
+    return false;
+  }
+  const mapVal = status.providerKeys?.[provider];
+  if (mapVal === true) {
+    return true;
+  }
+  if (provider === "deepSeek") {
+    return Boolean(status.hasDeepSeekKey);
+  }
+  if (provider === "customOpenAi") {
+    return Boolean(status.hasCustomApiKey);
+  }
+  return false;
+}
+
+export function hasAnyConfiguredCloudKey(status: ApiKeyStatus): boolean {
+  if (status.hasDeepSeekKey || status.hasCustomApiKey) {
+    return true;
+  }
+  if (status.providerKeys) {
+    for (const provider of CLOUD_PROVIDER_KINDS) {
+      if (status.providerKeys[provider] === true) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * BUG-2 helper: returns true when detected/source language resolves to
+ * same-language polishing (e.g., sr -> sr, hr/bs -> sr, en -> en).
+ */
+export function isSameLanguagePolish(
+  detectedLang?: string | null,
+  targetLang?: string | null,
+): boolean {
+  const src = (detectedLang ?? "").trim().toLowerCase();
+  const dst = (targetLang ?? "").trim().toLowerCase();
+  if (!src || !dst || src === "auto" || dst === "none" || dst === "auto") {
+    return false;
+  }
+  if (src === dst) {
+    return true;
+  }
+  return (src === "hr" || src === "bs") && dst === "sr";
+}
+
+export function getFlaggedCueIds(project: SubtitleProject | null): number[] {
+  if (!project) {
+    return [];
+  }
+  const ids: number[] = [];
+  for (const cue of project.cues) {
+    if (cue.warnings.includes("low_asr_confidence")) {
+      ids.push(cue.id);
+    }
+  }
+  return ids;
+}
+
+export function sanitizeGlossaryTermInput(raw: string): string {
+  return raw
+    .replace(/[\u0000-\u001f\u007f]/g, " ")
+    .replace(/=>/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 60)
+    .trim();
+}
+
+function recalculateCuePreservingFlags(
+  cue: SubtitleCue,
+  rules: SegmentRules,
+  clearLowAsr = false,
+): SubtitleCue {
+  const preserved = cue.warnings.filter(
+    (w) =>
+      !METRIC_WARNING_IDS.has(w) &&
+      !(clearLowAsr && w === "low_asr_confidence"),
+  );
+  const next = recalculateCue(cue, rules);
+  if (preserved.length === 0) {
+    return clearLowAsr ? { ...next, lowConfidenceWords: [] } : next;
+  }
+  const mergedWarnings = [...next.warnings];
+  for (const flag of preserved) {
+    if (!mergedWarnings.includes(flag)) {
+      mergedWarnings.push(flag);
+    }
+  }
+  return clearLowAsr
+    ? { ...next, warnings: mergedWarnings, lowConfidenceWords: [] }
+    : { ...next, warnings: mergedWarnings };
 }
 
 export function normalizeAddressForm(value?: AddressForm | null): AddressForm {
@@ -263,6 +399,8 @@ export function seedProjectTranslatedVariants(
     ),
     addressForm: normalizeAddressForm(project.options.addressForm),
     removeFillers: project.options.removeFillers ?? true,
+    autoCondenseHighCps: project.options.autoCondenseHighCps ?? false,
+    useGlobalDomainGlossary: project.options.useGlobalDomainGlossary ?? true,
   };
 
   let changed = false;
@@ -372,6 +510,8 @@ const DEFAULT_CONFIG: AppConfig = {
     deepseekModel: "deepseek-chat",
     customBaseUrl: "https://api.openai.com/v1",
     customModel: "gpt-4o-mini",
+    providerModels: {},
+    customPricingPer1m: {},
     batchSize: 20,
     contextWindow: 4096,
   },
@@ -400,6 +540,8 @@ const DEFAULT_CONFIG: AppConfig = {
   allowLocalEncryptedVault: false,
   glossaryProfiles: [],
   activeGlossaryProfileId: null,
+  shortcuts: {},
+  autoSyncGlobalGlossaries: true,
 };
 
 const DEFAULT_JOB_OPTIONS: JobOptions = {
@@ -413,6 +555,8 @@ const DEFAULT_JOB_OPTIONS: JobOptions = {
   translationStyle: "natural",
   addressForm: "auto",
   removeFillers: true,
+  autoCondenseHighCps: false,
+  useGlobalDomainGlossary: true,
   providerOverride: null,
 };
 
@@ -449,6 +593,13 @@ export interface AppStoreDeps {
   checkAppUpdate: typeof checkAppUpdate;
   getTelemetrySamplePayloads: typeof getTelemetrySamplePayloads;
   getProjectModifiedCueCount: typeof getProjectModifiedCueCount;
+  listProviderDescriptors: typeof listProviderDescriptors;
+  fetchProviderModels: typeof fetchProviderModels;
+  testProviderConnection: typeof testProviderConnection;
+  getUsageLedgerSummary: typeof getUsageLedgerSummary;
+  resetUsageLedger: typeof resetUsageLedger;
+  getGlobalGlossaryStatus: typeof getGlobalGlossaryStatus;
+  syncGlobalGlossaries: typeof syncGlobalGlossaries;
   probeMediaFile: typeof probeMediaFile;
   cancelMediaProbe: typeof cancelMediaProbe;
   onDownloadProgress: typeof onDownloadProgress;
@@ -491,6 +642,13 @@ const DEFAULT_STORE_DEPS: AppStoreDeps = {
   checkAppUpdate,
   getTelemetrySamplePayloads,
   getProjectModifiedCueCount,
+  listProviderDescriptors,
+  fetchProviderModels,
+  testProviderConnection,
+  getUsageLedgerSummary,
+  resetUsageLedger,
+  getGlobalGlossaryStatus,
+  syncGlobalGlossaries,
   probeMediaFile,
   cancelMediaProbe,
   onDownloadProgress,
@@ -509,6 +667,15 @@ export interface AppStoreState {
   catalog: CatalogManifest | null;
   config: AppConfig;
   apiKeyStatus: ApiKeyStatus;
+  hasConfiguredCloudKey: boolean;
+  providerDescriptors: ProviderDescriptorDto[];
+  providerModelsCache: Partial<Record<TranslationProviderKind, ProviderModelOption[]>>;
+  fetchingModelsProvider: TranslationProviderKind | null;
+  testingConnectionProvider: TranslationProviderKind | null;
+  lastConnectionTest: Partial<Record<TranslationProviderKind, ProviderConnectionTestResult>>;
+  usageLedger: UsageLedgerSummary | null;
+  globalGlossaryStatus: GlobalGlossarySyncStatus | null;
+  syncingGlobalGlossaries: boolean;
   checkpoints: SubtitleProject[];
 
   jobOptions: JobOptions;
@@ -516,6 +683,7 @@ export interface AppStoreState {
   batchQueue: BatchQueueItem[];
   activeJobId: string | null;
   activeProject: SubtitleProject | null;
+  flaggedCueIds: number[];
   isRunningBatch: boolean;
   queueCancelRequested: boolean;
   sequenceProgress: {
@@ -585,10 +753,29 @@ export interface AppStoreState {
   ) => Promise<void>;
   runClearApiKey: (provider: TranslationProviderKind) => Promise<void>;
 
+  loadProviderDescriptors: () => Promise<void>;
+  refreshProviderModels: (
+    provider: TranslationProviderKind,
+  ) => Promise<ProviderModelOption[]>;
+  runTestProviderConnection: (
+    provider: TranslationProviderKind,
+    modelOverride?: string | null,
+  ) => Promise<ProviderConnectionTestResult | null>;
+  loadUsageLedger: () => Promise<void>;
+  runResetUsageLedger: () => Promise<void>;
+  loadGlobalGlossaryStatus: () => Promise<void>;
+  runSyncGlobalGlossaries: (
+    force: boolean,
+  ) => Promise<GlobalGlossarySyncStatus | null>;
+
   setJobOptions: (patch: Partial<JobOptions>) => void;
   saveGlossaryProfile: (name: string) => Promise<void>;
   applyGlossaryProfile: (profileId: string | null) => Promise<void>;
   deleteGlossaryProfile: (profileId: string) => Promise<void>;
+  addGlossaryTermToActiveProject: (
+    sourceTerm: string,
+    targetTerm: string,
+  ) => Promise<boolean>;
   switchTranslationStyle: (style: TranslationStyle) => void;
   setEffectiveProvider: (provider: TranslationProviderKind) => Promise<void>;
   setSegmentPreset: (preset: SegmentPreset) => void;
@@ -607,6 +794,7 @@ export interface AppStoreState {
   importSubtitleFromText: (fileName: string, content: string) => void;
   removeQueueItem: (jobId: string) => void;
   reprocessQueueItem: (jobId: string) => void;
+  clearCompletedQueueItems: () => void;
   clearFinishedQueueItems: () => void;
   selectQueueItem: (jobId: string) => void;
 
@@ -646,6 +834,9 @@ export interface AppStoreState {
 
   playCueSegment: (cue: SubtitleCue) => void;
   setActiveCueId: (cueId: number | null) => void;
+  nextFlaggedCue: () => number | null;
+  prevFlaggedCue: () => number | null;
+  markCueReviewed: (cueId: number) => void;
 
   runExportSubtitles: (
     options: ExportOptions,
@@ -672,7 +863,7 @@ export function createAppStore(depsOverrides?: Partial<AppStoreDeps>) {
     const state = get();
     const provider =
       state.jobOptions.providerOverride ?? state.config.translation.provider;
-    const isCloud = provider === "deepSeek" || provider === "customOpenAi";
+    const isCloud = isCloudTranslationProvider(provider);
 
     if (requiresLlm && isCloud && !state.onlineApprovedForSession) {
       set({
@@ -708,6 +899,14 @@ export function createAppStore(depsOverrides?: Partial<AppStoreDeps>) {
     return {
       ...DEFAULT_CONFIG,
       ...loaded,
+      translation: {
+        ...DEFAULT_CONFIG.translation,
+        ...(loaded.translation ?? {}),
+        providerModels: { ...(loaded.translation?.providerModels ?? {}) },
+        customPricingPer1m: {
+          ...(loaded.translation?.customPricingPer1m ?? {}),
+        },
+      },
       defaultSegmentRules: normalizeStoreSegmentRules(
         loaded.defaultSegmentRules,
         fallbackSplitOnSpeakerChange,
@@ -746,6 +945,11 @@ export function createAppStore(depsOverrides?: Partial<AppStoreDeps>) {
       allowLocalEncryptedVault: loaded.allowLocalEncryptedVault ?? false,
       glossaryProfiles,
       activeGlossaryProfileId,
+      shortcuts:
+        loaded.shortcuts && typeof loaded.shortcuts === "object"
+          ? { ...loaded.shortcuts }
+          : {},
+      autoSyncGlobalGlossaries: loaded.autoSyncGlobalGlossaries ?? true,
       uiLanguage: normalizeUiLanguage(loaded.uiLanguage),
     };
   };
@@ -894,6 +1098,9 @@ export function createAppStore(depsOverrides?: Partial<AppStoreDeps>) {
         try {
           const result = await deps.probeMediaFile(next.jobId, next.audioPath);
           applyProbeResultToState(result);
+          if (result.stage === "completed") {
+            void get().loadUsageLedger();
+          }
           if (result.stage === "cancelled" || get().isRunningBatch) {
             break;
           }
@@ -1069,12 +1276,17 @@ export function createAppStore(depsOverrides?: Partial<AppStoreDeps>) {
       const isSwitchingActiveJob =
         shouldUpdateActive && state.activeJobId !== project.jobId;
 
+      const nextActiveProject = shouldUpdateActive
+        ? project
+        : state.activeProject;
+
       return {
-        activeProject: shouldUpdateActive ? project : state.activeProject,
+        activeProject: nextActiveProject,
         activeJobId: shouldUpdateActive ? project.jobId : state.activeJobId,
         activeCueId: isSwitchingActiveJob
           ? findCueIdAtPlayheadZero(project.cues)
           : state.activeCueId,
+        flaggedCueIds: getFlaggedCueIds(nextActiveProject),
         batchQueue: updatedQueue,
         checkpoints: updatedCheckpoints,
       };
@@ -1085,6 +1297,9 @@ export function createAppStore(depsOverrides?: Partial<AppStoreDeps>) {
     cues.map((c) => ({
       ...c,
       warnings: [...c.warnings],
+      lowConfidenceWords: c.lowConfidenceWords
+        ? [...c.lowConfidenceWords]
+        : undefined,
       translatedVariants: c.translatedVariants
         ? { ...c.translatedVariants }
         : undefined,
@@ -1122,8 +1337,18 @@ export function createAppStore(depsOverrides?: Partial<AppStoreDeps>) {
     apiKeyStatus: {
       hasDeepSeekKey: false,
       hasCustomApiKey: false,
+      providerKeys: {},
       storageBackend: "keyring",
     },
+    hasConfiguredCloudKey: false,
+    providerDescriptors: [],
+    providerModelsCache: {},
+    fetchingModelsProvider: null,
+    testingConnectionProvider: null,
+    lastConnectionTest: {},
+    usageLedger: null,
+    globalGlossaryStatus: null,
+    syncingGlobalGlossaries: false,
     checkpoints: [],
 
     jobOptions: DEFAULT_JOB_OPTIONS,
@@ -1131,6 +1356,7 @@ export function createAppStore(depsOverrides?: Partial<AppStoreDeps>) {
     batchQueue: [],
     activeJobId: null,
     activeProject: null,
+    flaggedCueIds: [],
     isRunningBatch: false,
     queueCancelRequested: false,
     sequenceProgress: null,
@@ -1244,6 +1470,9 @@ export function createAppStore(depsOverrides?: Partial<AppStoreDeps>) {
           apiKeyStatus,
           rawCheckpoints,
           appVersion,
+          providerDescriptors,
+          usageLedger,
+          globalGlossaryStatus,
         ] = await Promise.all([
           deps.getSetupStatus(),
           deps.getCatalog(),
@@ -1251,6 +1480,9 @@ export function createAppStore(depsOverrides?: Partial<AppStoreDeps>) {
           deps.getApiKeyStatus(),
           deps.listCheckpoints(),
           deps.getAppVersion(),
+          deps.listProviderDescriptors().catch(() => [] as ProviderDescriptorDto[]),
+          deps.getUsageLedgerSummary().catch(() => null),
+          deps.getGlobalGlossaryStatus().catch(() => null),
         ]);
 
         const config = normalizeLoadedConfig(loadedConfig);
@@ -1261,6 +1493,9 @@ export function createAppStore(depsOverrides?: Partial<AppStoreDeps>) {
             ) ?? null
           : null;
 
+        const isActiveProviderCloud = isCloudTranslationProvider(
+          config.translation.provider,
+        );
         const jobOptions: JobOptions = {
           ...DEFAULT_JOB_OPTIONS,
           script: config.defaultScript,
@@ -1268,14 +1503,13 @@ export function createAppStore(depsOverrides?: Partial<AppStoreDeps>) {
           glossary: activeGlossaryProfile
             ? { ...activeGlossaryProfile.terms }
             : {},
-          correctSourceAsr: isCloudTranslationProvider(
-            config.translation.provider,
-          ),
+          correctSourceAsr: isActiveProviderCloud,
+          autoCondenseHighCps: isActiveProviderCloud,
+          useGlobalDomainGlossary: true,
           providerOverride: config.translation.provider,
         };
 
-        const hasCloudKey =
-          apiKeyStatus.hasDeepSeekKey || apiKeyStatus.hasCustomApiKey;
+        const hasCloudKey = hasAnyConfiguredCloudKey(apiKeyStatus);
         const hasTranslationReady =
           setupStatus.hasLlmModel ||
           (config.translation.provider !== "localLlama" && hasCloudKey);
@@ -1291,11 +1525,16 @@ export function createAppStore(depsOverrides?: Partial<AppStoreDeps>) {
           catalog,
           config,
           apiKeyStatus,
+          hasConfiguredCloudKey: hasCloudKey,
+          providerDescriptors,
+          usageLedger,
+          globalGlossaryStatus,
           checkpoints,
           jobOptions,
           appVersion,
           isSetupOpen: shouldShowSetup,
           activeProject: stateBeforeInit.activeProject,
+          flaggedCueIds: getFlaggedCueIds(stateBeforeInit.activeProject),
           activeJobId: stateBeforeInit.activeJobId,
           activeCueId: stateBeforeInit.activeCueId,
           batchQueue: stateBeforeInit.batchQueue,
@@ -1306,9 +1545,24 @@ export function createAppStore(depsOverrides?: Partial<AppStoreDeps>) {
           void deps.flushPendingCrashReports().catch(() => {});
         }
 
+        // Background 24h read-only global domain glossary sync (when enabled)
+        if (config.autoSyncGlobalGlossaries !== false) {
+          void get()
+            .runSyncGlobalGlossaries(false)
+            .catch(() => {
+              // Offline or endpoint unreachable — ignore silently at startup
+            });
+        }
+
         // Background 24h update check via Rust IPC (CSP-safe, zero-PII DAU counter)
+        // BUG-7: Auto-open UpdaterModal when a new version is available and Setup isn't open.
         void get()
           .checkAppUpdate(false)
+          .then((res) => {
+            if (res?.updateAvailable && !get().isSetupOpen) {
+              set({ isUpdaterOpen: true });
+            }
+          })
           .catch(() => {
             // Offline or update endpoint unreachable — ignore silently at startup
           });
@@ -1401,6 +1655,10 @@ export function createAppStore(depsOverrides?: Partial<AppStoreDeps>) {
       const providerChanged =
         patch.translation?.provider !== undefined &&
         nextConfig.translation.provider !== prevProvider;
+      const crossedCloudBoundary =
+        providerChanged &&
+        isCloudTranslationProvider(nextConfig.translation.provider) !==
+          isCloudTranslationProvider(prevProvider);
       set((state) => ({
         config: nextConfig,
         ...(providerChanged
@@ -1411,6 +1669,13 @@ export function createAppStore(depsOverrides?: Partial<AppStoreDeps>) {
                 correctSourceAsr: isCloudTranslationProvider(
                   nextConfig.translation.provider,
                 ),
+                ...(crossedCloudBoundary
+                  ? {
+                      autoCondenseHighCps: isCloudTranslationProvider(
+                        nextConfig.translation.provider,
+                      ),
+                    }
+                  : {}),
               },
             }
           : {}),
@@ -1425,7 +1690,11 @@ export function createAppStore(depsOverrides?: Partial<AppStoreDeps>) {
           const apiKeyStatus = await deps
             .getApiKeyStatus()
             .catch(() => get().apiKeyStatus);
-          set({ config: normalized, apiKeyStatus });
+          set({
+            config: normalized,
+            apiKeyStatus,
+            hasConfiguredCloudKey: hasAnyConfiguredCloudKey(apiKeyStatus),
+          });
         } else {
           set({ config: normalized });
         }
@@ -1464,6 +1733,7 @@ export function createAppStore(depsOverrides?: Partial<AppStoreDeps>) {
             get().config.defaultSegmentRules.splitOnSpeakerChange,
           ),
           apiKeyStatus,
+          hasConfiguredCloudKey: hasAnyConfiguredCloudKey(apiKeyStatus),
         });
       } catch (err) {
         set({
@@ -1646,6 +1916,7 @@ export function createAppStore(depsOverrides?: Partial<AppStoreDeps>) {
         const apiKeyStatus = await deps.setApiKey(provider, apiKey);
         set({
           apiKeyStatus,
+          hasConfiguredCloudKey: hasAnyConfiguredCloudKey(apiKeyStatus),
           banner: {
             type: "success",
             message:
@@ -1667,7 +1938,10 @@ export function createAppStore(depsOverrides?: Partial<AppStoreDeps>) {
     runClearApiKey: async (provider) => {
       try {
         const apiKeyStatus = await deps.clearApiKey(provider);
-        set({ apiKeyStatus });
+        set({
+          apiKeyStatus,
+          hasConfiguredCloudKey: hasAnyConfiguredCloudKey(apiKeyStatus),
+        });
       } catch (err) {
         set({
           banner: {
@@ -1675,6 +1949,133 @@ export function createAppStore(depsOverrides?: Partial<AppStoreDeps>) {
             message: err instanceof Error ? err.message : String(err),
           },
         });
+      }
+    },
+
+    loadProviderDescriptors: async () => {
+      try {
+        const providerDescriptors = await deps.listProviderDescriptors();
+        set({ providerDescriptors });
+      } catch {
+        // Non-fatal: keep existing descriptors
+      }
+    },
+
+    refreshProviderModels: async (provider) => {
+      set({ fetchingModelsProvider: provider });
+      try {
+        const models = await deps.fetchProviderModels(provider);
+        set((state) => ({
+          providerModelsCache: {
+            ...state.providerModelsCache,
+            [provider]: models,
+          },
+        }));
+        return models;
+      } catch (err) {
+        set({
+          banner: {
+            type: "error",
+            message: err instanceof Error ? err.message : String(err),
+          },
+        });
+        return get().providerModelsCache[provider] ?? [];
+      } finally {
+        if (get().fetchingModelsProvider === provider) {
+          set({ fetchingModelsProvider: null });
+        }
+      }
+    },
+
+    runTestProviderConnection: async (provider, modelOverride) => {
+      set({ testingConnectionProvider: provider });
+      try {
+        const result = await deps.testProviderConnection(
+          provider,
+          modelOverride ?? null,
+        );
+        set((state) => ({
+          lastConnectionTest: {
+            ...state.lastConnectionTest,
+            [provider]: result,
+          },
+        }));
+        return result;
+      } catch (err) {
+        const fallbackResult: ProviderConnectionTestResult = {
+          ok: false,
+          latencyMs: 0,
+          modelCount: null,
+          error: err instanceof Error ? err.message : String(err),
+        };
+        set((state) => ({
+          lastConnectionTest: {
+            ...state.lastConnectionTest,
+            [provider]: fallbackResult,
+          },
+        }));
+        return fallbackResult;
+      } finally {
+        if (get().testingConnectionProvider === provider) {
+          set({ testingConnectionProvider: null });
+        }
+      }
+    },
+
+    loadUsageLedger: async () => {
+      try {
+        const usageLedger = await deps.getUsageLedgerSummary();
+        set({ usageLedger });
+      } catch {
+        // Non-fatal local ledger read error
+      }
+    },
+
+    runResetUsageLedger: async () => {
+      try {
+        await deps.resetUsageLedger();
+        const usageLedger = await deps.getUsageLedgerSummary();
+        set({ usageLedger });
+      } catch (err) {
+        set({
+          banner: {
+            type: "error",
+            message: err instanceof Error ? err.message : String(err),
+          },
+        });
+      }
+    },
+
+    loadGlobalGlossaryStatus: async () => {
+      try {
+        const globalGlossaryStatus = await deps.getGlobalGlossaryStatus();
+        set({ globalGlossaryStatus });
+      } catch {
+        // Non-fatal glossary status read error
+      }
+    },
+
+    runSyncGlobalGlossaries: async (force) => {
+      if (!force && get().config.autoSyncGlobalGlossaries === false) {
+        return get().globalGlossaryStatus;
+      }
+      set({ syncingGlobalGlossaries: true });
+      try {
+        const status = await deps.syncGlobalGlossaries(force);
+        set({ globalGlossaryStatus: status });
+        return status;
+      } catch (err) {
+        if (force) {
+          set({
+            banner: {
+              type: "error",
+              message: err instanceof Error ? err.message : String(err),
+            },
+          });
+        }
+        return get().globalGlossaryStatus;
+      } finally {
+        set({ syncingGlobalGlossaries: false });
       }
     },
 
@@ -1798,6 +2199,68 @@ export function createAppStore(depsOverrides?: Partial<AppStoreDeps>) {
       });
     },
 
+    addGlossaryTermToActiveProject: async (sourceTerm, targetTerm) => {
+      const cleanSource = sanitizeGlossaryTermInput(sourceTerm);
+      const cleanTarget = sanitizeGlossaryTermInput(targetTerm);
+      if (!cleanSource || !cleanTarget) {
+        return false;
+      }
+
+      const { activeProject, jobOptions, config } = get();
+      const lowerSource = cleanSource.toLowerCase();
+
+      const mergeTerm = (
+        base?: Record<string, string> | null,
+      ): Record<string, string> => {
+        const next: Record<string, string> = {};
+        for (const [k, v] of Object.entries(normalizeGlossaryTerms(base))) {
+          if (k.toLowerCase() === lowerSource) {
+            continue;
+          }
+          next[k] = v;
+        }
+        next[cleanSource] = cleanTarget;
+        return next;
+      };
+
+      const nextJobGlossary = mergeTerm(jobOptions.glossary);
+      set((state) => ({
+        jobOptions: {
+          ...state.jobOptions,
+          glossary: nextJobGlossary,
+        },
+      }));
+
+      if (activeProject) {
+        const updatedProject: SubtitleProject = {
+          ...activeProject,
+          options: {
+            ...activeProject.options,
+            glossary: mergeTerm(activeProject.options.glossary),
+          },
+          updatedAt: new Date().toISOString(),
+        };
+        syncProjectIntoQueueAndState(updatedProject);
+        scheduleCheckpointAutosave(updatedProject);
+      }
+
+      const activeProfileId = config.activeGlossaryProfileId;
+      if (activeProfileId) {
+        const existingProfiles = normalizeGlossaryProfiles(
+          config.glossaryProfiles,
+        );
+        const idx = existingProfiles.findIndex((p) => p.id === activeProfileId);
+        if (idx >= 0) {
+          const nextProfiles = existingProfiles.map((p, i) =>
+            i === idx ? { ...p, terms: mergeTerm(p.terms) } : p,
+          );
+          await get().updateConfig({ glossaryProfiles: nextProfiles });
+        }
+      }
+
+      return true;
+    },
+
     switchTranslationStyle: (style) => {
       const nextStyle = normalizeTranslationStyle(style);
       set((state) => ({
@@ -1840,7 +2303,7 @@ export function createAppStore(depsOverrides?: Partial<AppStoreDeps>) {
       const nextCues = hasCachedTarget
         ? preparedCues.map((cue) => {
             const cachedText = cue.translatedVariants?.[nextStyle] ?? "";
-            return recalculateCue(
+            return recalculateCuePreservingFlags(
               {
                 ...cue,
                 translatedText: cachedText,
@@ -1865,11 +2328,17 @@ export function createAppStore(depsOverrides?: Partial<AppStoreDeps>) {
     },
 
     setEffectiveProvider: async (provider) => {
+      const prevProvider =
+        get().jobOptions.providerOverride ?? get().config.translation.provider;
+      const isCloud = isCloudTranslationProvider(provider);
+      const crossedCloudBoundary =
+        isCloud !== isCloudTranslationProvider(prevProvider);
       set((state) => ({
         jobOptions: {
           ...state.jobOptions,
           providerOverride: provider,
-          correctSourceAsr: isCloudTranslationProvider(provider),
+          correctSourceAsr: isCloud,
+          ...(crossedCloudBoundary ? { autoCondenseHighCps: isCloud } : {}),
         },
       }));
       await get().updateConfig({
@@ -2240,6 +2709,9 @@ export function createAppStore(depsOverrides?: Partial<AppStoreDeps>) {
                 activeProject: isCurrentlyActive
                   ? mergedProject
                   : state.activeProject,
+                flaggedCueIds: isCurrentlyActive
+                  ? getFlaggedCueIds(mergedProject)
+                  : state.flaggedCueIds,
                 activeCueId: isCurrentlyActive
                   ? findCueIdAtPlayheadZero(mergedProject.cues)
                   : state.activeCueId,
@@ -2465,6 +2937,7 @@ export function createAppStore(depsOverrides?: Partial<AppStoreDeps>) {
         set({
           activeJobId: null,
           activeProject: null,
+          flaggedCueIds: [],
           activeCueId: null,
           sequenceProgress: null,
         });
@@ -2572,10 +3045,19 @@ export function createAppStore(depsOverrides?: Partial<AppStoreDeps>) {
           probeResults: nextProbes,
           activeJobId: isRemovingActive ? null : state.activeJobId,
           activeProject: isRemovingActive ? null : state.activeProject,
+          flaggedCueIds: isRemovingActive ? [] : state.flaggedCueIds,
           activeCueId: isRemovingActive ? null : state.activeCueId,
           sequenceProgress: isRemovingActive ? null : state.sequenceProgress,
         };
       });
+    },
+
+    clearCompletedQueueItems: () => {
+      set((state) => ({
+        batchQueue: state.batchQueue.filter(
+          (item) => item.phase !== "completed",
+        ),
+      }));
     },
 
     clearFinishedQueueItems: () => {
@@ -2618,9 +3100,11 @@ export function createAppStore(depsOverrides?: Partial<AppStoreDeps>) {
             errorMessage: item.errorMessage,
             updatedAt: new Date().toISOString(),
           };
+      const nextActiveProject = placeholderProject ?? get().activeProject;
       set({
         activeJobId: jobId,
-        activeProject: placeholderProject ?? get().activeProject,
+        activeProject: nextActiveProject,
+        flaggedCueIds: getFlaggedCueIds(nextActiveProject),
         activeCueId: isSameJob
           ? get().activeCueId
           : findCueIdAtPlayheadZero(placeholderProject.cues),
@@ -2797,8 +3281,7 @@ export function createAppStore(depsOverrides?: Partial<AppStoreDeps>) {
           const canPipelineCloud =
             mode === "full" &&
             runnable.length > 1 &&
-            (effectiveProvider === "deepSeek" ||
-              effectiveProvider === "customOpenAi");
+            isCloudTranslationProvider(effectiveProvider);
           const canPipelineLocal =
             mode === "full" &&
             runnable.length > 1 &&
@@ -3498,6 +3981,9 @@ export function createAppStore(depsOverrides?: Partial<AppStoreDeps>) {
             queueCancelRequested: false,
             checkpoints: rawCheckpoints.map(seedProjectTranslatedVariants),
           });
+          if (mode === "full") {
+            void get().loadUsageLedger();
+          }
         },
       );
     },
@@ -3699,6 +4185,9 @@ export function createAppStore(depsOverrides?: Partial<AppStoreDeps>) {
               sequenceProgress: null,
               checkpoints: rawCheckpoints.map(seedProjectTranslatedVariants),
             });
+            if (mode === "full") {
+              void get().loadUsageLedger();
+            }
           }
         },
       );
@@ -3792,6 +4281,7 @@ export function createAppStore(depsOverrides?: Partial<AppStoreDeps>) {
               suggestedAddress,
             );
             syncProjectIntoQueueAndState(translated);
+            void get().loadUsageLedger();
             const rawCheckpoints = await deps
               .listCheckpoints()
               .catch(() => get().checkpoints);
@@ -3868,6 +4358,7 @@ export function createAppStore(depsOverrides?: Partial<AppStoreDeps>) {
               projectWithUpdatedOptions,
             );
             syncProjectIntoQueueAndState(polished);
+            void get().loadUsageLedger();
             const rawCheckpoints = await deps
               .listCheckpoints()
               .catch(() => get().checkpoints);
@@ -3924,6 +4415,7 @@ export function createAppStore(depsOverrides?: Partial<AppStoreDeps>) {
             projectWithUpdatedOptions,
           );
           syncProjectIntoQueueAndState(condensed);
+          void get().loadUsageLedger();
           const rawCheckpoints = await deps
             .listCheckpoints()
             .catch(() => get().checkpoints);
@@ -4018,6 +4510,12 @@ export function createAppStore(depsOverrides?: Partial<AppStoreDeps>) {
         return;
       }
 
+      const editedText =
+        (patch.sourceText !== undefined &&
+          patch.sourceText !== existing.sourceText) ||
+        (patch.translatedText !== undefined &&
+          patch.translatedText !== existing.translatedText);
+
       pushUndoSnapshot(activeProject.cues);
       const rules = jobOptions.segmentRules;
       const activeStyle = normalizeTranslationStyle(
@@ -4046,7 +4544,7 @@ export function createAppStore(depsOverrides?: Partial<AppStoreDeps>) {
         if (merged.endMs <= merged.startMs) {
           merged.endMs = merged.startMs + 500;
         }
-        return recalculateCue(merged, rules);
+        return recalculateCuePreservingFlags(merged, rules, editedText);
       });
 
       const updatedProject: SubtitleProject = {
@@ -4585,6 +5083,91 @@ export function createAppStore(depsOverrides?: Partial<AppStoreDeps>) {
     },
 
     setActiveCueId: (cueId) => set({ activeCueId: cueId }),
+
+    nextFlaggedCue: () => {
+      const { activeProject, activeCueId } = get();
+      const flagged = getFlaggedCueIds(activeProject);
+      if (flagged.length === 0) {
+        return null;
+      }
+      const currentIdx =
+        activeCueId !== null ? flagged.indexOf(activeCueId) : -1;
+      const targetId =
+        currentIdx >= 0
+          ? flagged[(currentIdx + 1) % flagged.length]
+          : (flagged.find((id) => activeCueId === null || id > activeCueId) ??
+            flagged[0]);
+      const cue = activeProject?.cues.find((c) => c.id === targetId);
+      if (cue) {
+        get().playCueSegment(cue);
+      } else {
+        set({ activeCueId: targetId });
+      }
+      return targetId;
+    },
+
+    prevFlaggedCue: () => {
+      const { activeProject, activeCueId } = get();
+      const flagged = getFlaggedCueIds(activeProject);
+      if (flagged.length === 0) {
+        return null;
+      }
+      const currentIdx =
+        activeCueId !== null ? flagged.indexOf(activeCueId) : -1;
+      let targetId: number;
+      if (currentIdx >= 0) {
+        targetId = flagged[(currentIdx - 1 + flagged.length) % flagged.length];
+      } else if (activeCueId !== null) {
+        const before = flagged.filter((id) => id < activeCueId);
+        targetId =
+          before.length > 0
+            ? before[before.length - 1]
+            : flagged[flagged.length - 1];
+      } else {
+        targetId = flagged[flagged.length - 1];
+      }
+      const cue = activeProject?.cues.find((c) => c.id === targetId);
+      if (cue) {
+        get().playCueSegment(cue);
+      } else {
+        set({ activeCueId: targetId });
+      }
+      return targetId;
+    },
+
+    markCueReviewed: (cueId) => {
+      const { activeProject, jobOptions } = get();
+      if (!activeProject) {
+        return;
+      }
+      const existing = activeProject.cues.find((c) => c.id === cueId);
+      if (!existing) {
+        return;
+      }
+      const hasFlag = existing.warnings.includes("low_asr_confidence");
+      const hasWords = (existing.lowConfidenceWords?.length ?? 0) > 0;
+      if (!hasFlag && !hasWords) {
+        return;
+      }
+      pushUndoSnapshot(activeProject.cues);
+      const updatedCues = activeProject.cues.map((cue) => {
+        if (cue.id !== cueId) {
+          return cue;
+        }
+        return recalculateCuePreservingFlags(
+          cue,
+          activeProject.options.segmentRules ?? jobOptions.segmentRules,
+          true,
+        );
+      });
+      const updatedProject: SubtitleProject = {
+        ...activeProject,
+        cues: updatedCues,
+        updatedAt: new Date().toISOString(),
+      };
+      syncProjectIntoQueueAndState(updatedProject);
+      scheduleCheckpointAutosave(updatedProject);
+    },
 
     runExportSubtitles: async (options, skipTrainingDonation) => {
       const { activeProject } = get();
