@@ -16,11 +16,13 @@
 //! so zero GPU/VRAM contention occurs.
 
 use crate::models::{
-    CatalogItemKind, MediaProbeResult, TranslationProviderKind, VramTier, EVENT_PROBE_PROGRESS,
+    AppConfig, CatalogItemKind, MediaProbeResult, TokenUsage, TranslationProviderKind,
+    TranslationStyle, VramTier, EVENT_PROBE_PROGRESS,
 };
 use crate::pipeline::{diarizer, ffmpeg, llama_server, translator, whisper, PipelineState};
-use crate::{hardware, setup_manager, storage};
+use crate::{diagnostics, hardware, setup_manager, storage};
 use anyhow::{anyhow, Context, Result};
+use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
@@ -29,19 +31,77 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
 };
+use std::time::Duration;
 use tauri::{AppHandle, Emitter};
 
 const SHORT_CLIP_THRESHOLD_MS: u64 = 90_000;
 const SPARSE_WINDOW_SECS: f64 = 14.0;
 const SPARSE_WINDOW_FRACTIONS: [f64; 6] = [0.0, 0.16, 0.34, 0.52, 0.70, 0.88];
 const ASR_SNIPPET_WINDOW_SECS: f64 = 35.0;
+/// Media longer than 5 minutes (`300_000 ms`) uses two-window Stage 2 sampling (`[Intro]` + `[Main conversation]`).
+pub const TWO_WINDOW_PROBE_THRESHOLD_MS: u64 = 300_000;
+const TWO_WINDOW_INTRO_SECS: f64 = 18.0;
+const TWO_WINDOW_MAIN_SECS: f64 = 25.0;
+const TWO_WINDOW_MAIN_CENTER_FRACTION: f64 = 0.20;
+const TWO_WINDOW_INTRO_MAX_WORDS: usize = 50;
+const TWO_WINDOW_MAIN_MAX_WORDS: usize = 70;
 const MAX_SNIPPET_WORDS: usize = 120;
+const MAX_TOPIC_SNIPPET_CHARS: usize = 1_800;
+const MAX_TOPIC_CONTEXT_CHARS: usize = 200;
 const MIN_SNIPPET_WORDS_FOR_TOPIC: usize = 5;
+const MAX_PROBE_HTTP_RESPONSE_BYTES: usize = 1024 * 1024;
+const PROBE_LLM_TIMEOUT_SECS: u64 = 15;
+const ANTHROPIC_API_VERSION: &str = "2023-06-01";
+const OPENROUTER_HTTP_REFERER: &str = "https://github.com/Gruya13/EasySRT-Studio";
+const OPENROUTER_APP_TITLE: &str = "EasySRT Studio";
 
 const SPEECH_FRAME_LEN: usize = 512; // 32 ms @ 16 kHz
 const SPEECH_HOP_LEN: usize = 320; // 20 ms @ 16 kHz
 const SPEECH_ABS_RMS_FLOOR: f64 = 0.004;
 const SPEECH_REL_RMS_RATIO: f64 = 0.12;
+
+/// Stage 2 ASR sampling window descriptor.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProbeAsrWindow {
+    pub label: &'static str,
+    pub start_secs: f64,
+    pub duration_secs: f64,
+}
+
+/// Wire protocol used by the Stage 3 media topic classifier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProbeWireProtocol {
+    OpenAiChatCompletions,
+    AnthropicMessages,
+}
+
+/// Resolved LLM endpoint used for Stage 3 topic classification across all providers.
+#[derive(Debug, Clone)]
+pub struct ProbeCloudEndpoint {
+    pub provider: TranslationProviderKind,
+    pub protocol: ProbeWireProtocol,
+    pub base_url: String,
+    pub model: String,
+    pub api_key: Option<String>,
+    pub extra_headers: Vec<(String, String)>,
+}
+
+/// Stage 3 topic classification paired with reported token usage.
+#[derive(Debug, Clone)]
+pub struct ProbeTopicClassificationOutput {
+    pub classification: translator::MediaTopicClassification,
+    pub usage: TokenUsage,
+}
+
+/// Full output returned by [`probe_media_file_with_usage`], exposing Stage 3 token usage
+/// so callers can accumulate probe costs into the local usage ledger.
+#[derive(Debug, Clone)]
+pub struct MediaProbeOutput {
+    pub result: MediaProbeResult,
+    pub topic_usage: Option<TokenUsage>,
+    pub topic_provider: Option<TranslationProviderKind>,
+    pub topic_model: Option<String>,
+}
 
 /// RAII cleanup guard guaranteeing every temporary probe WAV file is deleted
 /// on normal completion, cancellation, error, or panic.
@@ -100,6 +160,625 @@ pub fn compute_probe_window_plan(duration_ms: u64) -> Vec<(f64, f64)> {
     }
 
     windows
+}
+
+/// Computes Stage 2 ASR sampling windows:
+/// - Media `<= 300_000 ms` (5 min): single `~35 s` window starting at `0 s`.
+/// - Media `> 300_000 ms` (> 5 min): two compact windows totaling `43 s` (`<= 45 s`):
+///   - Window A (`Intro`): `0..18 s`
+///   - Window B (`Main conversation`): centered at `20%` of media duration (`25 s` span)
+pub fn compute_asr_probe_window_plan(duration_ms: u64) -> Vec<ProbeAsrWindow> {
+    if duration_ms <= TWO_WINDOW_PROBE_THRESHOLD_MS {
+        let dur_secs = if duration_ms > 0 {
+            ASR_SNIPPET_WINDOW_SECS.min((duration_ms as f64 / 1000.0).max(1.0))
+        } else {
+            ASR_SNIPPET_WINDOW_SECS
+        };
+        return vec![ProbeAsrWindow {
+            label: "Intro",
+            start_secs: 0.0,
+            duration_secs: dur_secs,
+        }];
+    }
+
+    let dur_secs = (duration_ms as f64) / 1000.0;
+    let center = dur_secs * TWO_WINDOW_MAIN_CENTER_FRACTION;
+    let max_main_start = (dur_secs - TWO_WINDOW_MAIN_SECS).max(TWO_WINDOW_INTRO_SECS);
+    let main_start = (center - TWO_WINDOW_MAIN_SECS / 2.0)
+        .max(TWO_WINDOW_INTRO_SECS)
+        .min(max_main_start);
+    let main_dur = TWO_WINDOW_MAIN_SECS.min((dur_secs - main_start).max(1.0));
+
+    vec![
+        ProbeAsrWindow {
+            label: "Intro",
+            start_secs: 0.0,
+            duration_secs: TWO_WINDOW_INTRO_SECS,
+        },
+        ProbeAsrWindow {
+            label: "Main conversation",
+            start_secs: main_start,
+            duration_secs: main_dur,
+        },
+    ]
+}
+
+fn collapse_inline_whitespace(raw: &str) -> String {
+    raw.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Formats the Stage 2 transcript snippet for Stage 3 topic classification.
+/// When both windows are non-empty, preserves explicit `[Intro]` and `[Main conversation]`
+/// section headers so the classifier prioritizes the main conversation for register/address.
+pub fn format_two_window_probe_snippet(intro_text: &str, main_text: &str) -> String {
+    let intro = collapse_inline_whitespace(intro_text);
+    let main = collapse_inline_whitespace(main_text);
+    match (intro.is_empty(), main.is_empty()) {
+        (false, false) => format!("[Intro]\n{intro}\n\n[Main conversation]\n{main}"),
+        (false, true) => intro,
+        (true, false) => main,
+        (true, true) => String::new(),
+    }
+}
+
+/// System prompt for Stage 3 topic/style/address classification, explicitly instructing
+/// the model to prioritize `[Main conversation]` over `[Intro]` when they differ.
+pub fn build_probe_topic_system_prompt() -> &'static str {
+    "You classify audio/video transcript snippets for a subtitle translation studio.\n\
+     Output ONLY a strict compact JSON object with four keys:\n\
+     {\"topic\": \"<concise 3-7 word topic/domain summary>\", \"suggestedStyle\": \"natural\" | \"formal\", \"suggestedAddress\": \"vi\" | \"ti\" | \"auto\", \"estimatedSpeakers\": 1 | 2 | 3}\n\
+     RULES:\n\
+     - Snippets from long media may contain separate `[Intro]` and `[Main conversation]` sections. Whenever `[Intro]` and `[Main conversation]` differ in tone, formality, or speaker rapport, determine `suggestedAddress` and `suggestedStyle` primarily from `[Main conversation]`.\n\
+     - Use \"natural\" for podcasts, interviews, vlogs, dialogue, gaming, comedy, or everyday conversational speech.\n\
+     - Use \"formal\" for documentaries, news broadcasts, academic/scientific lectures, legal/medical/corporate presentations, or official speeches.\n\
+     - For `suggestedAddress`: use \"vi\" for TV/press interviews, public figures, lectures, formal talks, or news; use \"ti\" for casual podcasts, long informal peer host+guest shows (>= 20 min), friends, or vlogs; use \"auto\" if unclear.\n\
+     - For `estimatedSpeakers`: use 1 for monologues, narrations, single-anchor news reports, lectures, tutorials, poetry, or storytelling (including rhetorical questions or quotes spoken by one narrator).\n\
+     - Use 2 ONLY when the snippet unmistakably shows back-and-forth exchange between two distinct people (e.g., an interviewer asking a question and an interviewee answering, or two people greeting/conversing).\n\
+     - Use 3 ONLY when 3 or more distinct speakers clearly participate in the snippet.\n\
+     - Keep `topic` concise (3-7 words, no line breaks, no markdown fences, no commentary)."
+}
+
+struct CloudProviderProbeSpec {
+    protocol: ProbeWireProtocol,
+    base_url: &'static str,
+    default_model: &'static str,
+    extra_headers: &'static [(&'static str, &'static str)],
+}
+
+fn canonical_cloud_provider_spec(
+    provider: TranslationProviderKind,
+) -> Option<CloudProviderProbeSpec> {
+    match provider {
+        TranslationProviderKind::DeepSeek => Some(CloudProviderProbeSpec {
+            protocol: ProbeWireProtocol::OpenAiChatCompletions,
+            base_url: "https://api.deepseek.com/v1",
+            default_model: "deepseek-chat",
+            extra_headers: &[],
+        }),
+        TranslationProviderKind::OpenAi => Some(CloudProviderProbeSpec {
+            protocol: ProbeWireProtocol::OpenAiChatCompletions,
+            base_url: "https://api.openai.com/v1",
+            default_model: "gpt-4.1-mini",
+            extra_headers: &[],
+        }),
+        TranslationProviderKind::Anthropic => Some(CloudProviderProbeSpec {
+            protocol: ProbeWireProtocol::AnthropicMessages,
+            base_url: "https://api.anthropic.com/v1",
+            default_model: "claude-sonnet-4-5",
+            extra_headers: &[("anthropic-version", ANTHROPIC_API_VERSION)],
+        }),
+        TranslationProviderKind::Gemini => Some(CloudProviderProbeSpec {
+            protocol: ProbeWireProtocol::OpenAiChatCompletions,
+            base_url: "https://generativelanguage.googleapis.com/v1beta/openai",
+            default_model: "gemini-2.5-flash",
+            extra_headers: &[],
+        }),
+        TranslationProviderKind::OpenRouter => Some(CloudProviderProbeSpec {
+            protocol: ProbeWireProtocol::OpenAiChatCompletions,
+            base_url: "https://openrouter.ai/api/v1",
+            default_model: "google/gemini-2.5-flash",
+            extra_headers: &[
+                ("HTTP-Referer", OPENROUTER_HTTP_REFERER),
+                ("X-Title", OPENROUTER_APP_TITLE),
+            ],
+        }),
+        TranslationProviderKind::Groq => Some(CloudProviderProbeSpec {
+            protocol: ProbeWireProtocol::OpenAiChatCompletions,
+            base_url: "https://api.groq.com/openai/v1",
+            default_model: "llama-3.3-70b-versatile",
+            extra_headers: &[],
+        }),
+        TranslationProviderKind::Mistral => Some(CloudProviderProbeSpec {
+            protocol: ProbeWireProtocol::OpenAiChatCompletions,
+            base_url: "https://api.mistral.ai/v1",
+            default_model: "mistral-medium-latest",
+            extra_headers: &[],
+        }),
+        TranslationProviderKind::Xai => Some(CloudProviderProbeSpec {
+            protocol: ProbeWireProtocol::OpenAiChatCompletions,
+            base_url: "https://api.x.ai/v1",
+            default_model: "grok-3-mini",
+            extra_headers: &[],
+        }),
+        TranslationProviderKind::Together => Some(CloudProviderProbeSpec {
+            protocol: ProbeWireProtocol::OpenAiChatCompletions,
+            base_url: "https://api.together.xyz/v1",
+            default_model: "meta-llama/Llama-3.3-70B-Instruct-Turbo",
+            extra_headers: &[],
+        }),
+        TranslationProviderKind::Fireworks => Some(CloudProviderProbeSpec {
+            protocol: ProbeWireProtocol::OpenAiChatCompletions,
+            base_url: "https://api.fireworks.ai/inference/v1",
+            default_model: "accounts/fireworks/models/deepseek-v3",
+            extra_headers: &[],
+        }),
+        TranslationProviderKind::LocalLlama | TranslationProviderKind::CustomOpenAi => None,
+    }
+}
+
+/// Resolves a cloud Stage 3 topic-classifier endpoint for all 11 cloud providers using a
+/// caller-supplied optional API key (pure, testable without `AppHandle`).
+pub fn resolve_probe_cloud_endpoint_from_key(
+    config: &AppConfig,
+    provider: TranslationProviderKind,
+    api_key: Option<String>,
+) -> Result<ProbeCloudEndpoint> {
+    let clean_key = api_key
+        .map(|k| k.trim().to_string())
+        .filter(|k| !k.is_empty());
+
+    let configured_model = config
+        .translation
+        .provider_models
+        .get(&provider)
+        .map(|m| m.trim().to_string())
+        .filter(|m| !m.is_empty());
+
+    if provider == TranslationProviderKind::LocalLlama {
+        return Err(anyhow!(
+            "resolve_probe_cloud_endpoint called with LocalLlama provider"
+        ));
+    }
+
+    if provider == TranslationProviderKind::CustomOpenAi {
+        let base_url = config.translation.custom_base_url.trim().to_string();
+        if base_url.is_empty() {
+            return Err(anyhow!(
+                "Custom OpenAI-compatible base URL is not configured in Settings."
+            ));
+        }
+        let validated_url =
+            translator::validate_translation_base_url(&base_url, clean_key.is_some())?;
+        let model = configured_model
+            .or_else(|| {
+                let legacy = config.translation.custom_model.trim();
+                (!legacy.is_empty()).then(|| legacy.to_string())
+            })
+            .unwrap_or_else(|| "default".to_string());
+        return Ok(ProbeCloudEndpoint {
+            provider,
+            protocol: ProbeWireProtocol::OpenAiChatCompletions,
+            base_url: validated_url.as_str().trim_end_matches('/').to_string(),
+            model,
+            api_key: clean_key,
+            extra_headers: Vec::new(),
+        });
+    }
+
+    let spec = canonical_cloud_provider_spec(provider)
+        .ok_or_else(|| anyhow!("Unsupported cloud provider: {provider:?}"))?;
+
+    let key = clean_key.ok_or_else(|| {
+        anyhow!("API key is not configured for provider {provider:?}.")
+    })?;
+
+    let model = configured_model
+        .or_else(|| {
+            if provider == TranslationProviderKind::DeepSeek {
+                let legacy = config.translation.deepseek_model.trim();
+                (!legacy.is_empty()).then(|| legacy.to_string())
+            } else {
+                None
+            }
+        })
+        .unwrap_or_else(|| spec.default_model.to_string());
+
+    Ok(ProbeCloudEndpoint {
+        provider,
+        protocol: spec.protocol,
+        base_url: spec.base_url.to_string(),
+        model,
+        api_key: Some(key),
+        extra_headers: spec
+            .extra_headers
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect(),
+    })
+}
+
+/// Resolves a cloud Stage 3 topic-classifier endpoint for all 11 cloud providers using
+/// EasySRT's OS keyring / encrypted-vault secret storage.
+pub fn resolve_probe_cloud_endpoint(
+    app: &AppHandle,
+    config: &AppConfig,
+    provider: TranslationProviderKind,
+) -> Result<ProbeCloudEndpoint> {
+    if provider == TranslationProviderKind::LocalLlama {
+        return Err(anyhow!(
+            "resolve_probe_cloud_endpoint called with LocalLlama provider"
+        ));
+    }
+    let key = storage::get_api_key_with_opt_in(app, provider, config.allow_local_encrypted_vault)?;
+    resolve_probe_cloud_endpoint_from_key(config, provider, key)
+}
+
+fn sanitize_probe_error_preview(raw: &str, max_chars: usize) -> String {
+    let bounded: String = raw
+        .chars()
+        .take(max_chars.saturating_mul(4).max(1024))
+        .collect();
+    diagnostics::sanitize_diagnostic_text(&bounded)
+        .chars()
+        .take(max_chars)
+        .collect()
+}
+
+fn sanitize_probe_topic(raw: &str) -> Option<String> {
+    let collapsed = collapse_inline_whitespace(raw);
+    let capped: String = collapsed
+        .chars()
+        .take(MAX_TOPIC_CONTEXT_CHARS)
+        .collect::<String>()
+        .trim()
+        .to_string();
+    if capped.is_empty() {
+        None
+    } else {
+        Some(capped)
+    }
+}
+
+fn sanitize_multiline_snippet(raw: &str, max_chars: usize) -> String {
+    let cleaned: String = raw
+        .replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .chars()
+        .filter(|c| *c == '\n' || !c.is_control())
+        .collect();
+    cleaned.trim().chars().take(max_chars).collect()
+}
+
+async fn read_response_body_limited(mut resp: reqwest::Response, max_bytes: usize) -> Result<String> {
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .context("Failed reading probe LLM response stream")?
+    {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(anyhow!(
+                "Probe LLM response exceeded maximum allowed size ({max_bytes} bytes)"
+            ));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    String::from_utf8(buf).context("Probe LLM response was not valid UTF-8")
+}
+
+#[derive(Debug, Deserialize)]
+struct ProbeTopicClassificationResponse {
+    topic: String,
+    #[serde(
+        default,
+        alias = "suggestedStyle",
+        alias = "suggested_style",
+        alias = "style"
+    )]
+    suggested_style: Option<String>,
+    #[serde(
+        default,
+        alias = "suggestedAddress",
+        alias = "suggested_address",
+        alias = "addressForm"
+    )]
+    suggested_address: Option<String>,
+    #[serde(
+        default,
+        alias = "estimatedSpeakers",
+        alias = "estimated_speakers",
+        alias = "speakers"
+    )]
+    estimated_speakers: Option<u32>,
+}
+
+fn parse_openai_usage(value: &serde_json::Value) -> TokenUsage {
+    let Some(usage) = value.get("usage") else {
+        return TokenUsage::default();
+    };
+    let input_tokens = usage
+        .get("prompt_tokens")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    let output_tokens = usage
+        .get("completion_tokens")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    let cached_input_tokens = usage
+        .get("prompt_tokens_details")
+        .and_then(|d| d.get("cached_tokens"))
+        .and_then(serde_json::Value::as_u64)
+        .or_else(|| {
+            usage
+                .get("prompt_cache_hit_tokens")
+                .and_then(serde_json::Value::as_u64)
+        })
+        .unwrap_or(0)
+        .min(input_tokens);
+    let reported_cost_usd = usage
+        .get("cost")
+        .and_then(serde_json::Value::as_f64)
+        .filter(|c| c.is_finite() && *c >= 0.0);
+
+    TokenUsage {
+        input_tokens,
+        cached_input_tokens,
+        output_tokens,
+        reported_cost_usd,
+    }
+}
+
+fn parse_anthropic_usage(value: &serde_json::Value) -> TokenUsage {
+    let Some(usage) = value.get("usage") else {
+        return TokenUsage::default();
+    };
+    let non_cached_input = usage
+        .get("input_tokens")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    let cache_read = usage
+        .get("cache_read_input_tokens")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    let output_tokens = usage
+        .get("output_tokens")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+
+    TokenUsage {
+        input_tokens: non_cached_input.saturating_add(cache_read),
+        cached_input_tokens: cache_read,
+        output_tokens,
+        reported_cost_usd: None,
+    }
+}
+
+fn parse_anthropic_message_text(value: &serde_json::Value) -> Result<String> {
+    let blocks = value
+        .get("content")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| anyhow!("Anthropic response missing 'content' array"))?;
+    let mut joined = String::new();
+    for block in blocks {
+        if block.get("type").and_then(serde_json::Value::as_str) == Some("text") {
+            if let Some(text) = block.get("text").and_then(serde_json::Value::as_str) {
+                joined.push_str(text);
+            }
+        }
+    }
+    if joined.trim().is_empty() {
+        return Err(anyhow!("Anthropic response contained no text blocks"));
+    }
+    Ok(joined)
+}
+
+/// Classifies a Stage 2 transcript snippet (including `[Intro]` / `[Main conversation]`
+/// sections for media `> 5 min`) across all 11 cloud providers and local `llama-server`,
+/// returning both the classification and reported [`TokenUsage`].
+/// Enforces `SEC-H2` URL validation, zero redirects, bounded response reads, and a 15 s timeout.
+pub async fn classify_media_topic_with_usage(
+    endpoint: &ProbeCloudEndpoint,
+    snippet: &str,
+    detected_language: Option<&str>,
+    cancel_flag: &Arc<AtomicBool>,
+) -> Result<ProbeTopicClassificationOutput> {
+    if cancel_flag.load(Ordering::SeqCst) {
+        return Err(anyhow!("Probe cancelled"));
+    }
+
+    let capped_snippet = sanitize_multiline_snippet(snippet, MAX_TOPIC_SNIPPET_CHARS);
+    if capped_snippet.is_empty() {
+        return Err(anyhow!("Media topic classification snippet is empty"));
+    }
+
+    let has_key = endpoint
+        .api_key
+        .as_deref()
+        .is_some_and(|k| !k.trim().is_empty());
+    let validated_base = translator::validate_translation_base_url(&endpoint.base_url, has_key)?;
+    let base = validated_base.as_str().trim_end_matches('/');
+
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(PROBE_LLM_TIMEOUT_SECS))
+        .build()
+        .context("Failed to initialize probe HTTP client")?;
+
+    let system_prompt = build_probe_topic_system_prompt();
+    let user_payload = serde_json::json!({
+        "detected_language": detected_language
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("unknown"),
+        "snippet": capped_snippet,
+    });
+    let user_prompt = serde_json::to_string(&user_payload)
+        .context("Failed to serialize media topic classification payload")?;
+
+    let model = if endpoint.model.trim().is_empty() {
+        "local-model".to_string()
+    } else {
+        endpoint.model.trim().to_string()
+    };
+
+    let (url, req_builder) = match endpoint.protocol {
+        ProbeWireProtocol::AnthropicMessages => {
+            let url = format!("{base}/messages");
+            let body = serde_json::json!({
+                "model": model,
+                "max_tokens": 256,
+                "temperature": 0.2,
+                "system": system_prompt,
+                "messages": [{ "role": "user", "content": user_prompt }],
+            });
+            let mut req = client.post(&url).json(&body);
+            if let Some(key) = endpoint.api_key.as_deref().map(str::trim).filter(|k| !k.is_empty()) {
+                req = req.header("x-api-key", key);
+            }
+            for (hk, hv) in &endpoint.extra_headers {
+                req = req.header(hk, hv);
+            }
+            (url, req)
+        }
+        ProbeWireProtocol::OpenAiChatCompletions => {
+            let url = format!("{base}/chat/completions");
+            let response_format = if translator::is_loopback_endpoint(&validated_base) {
+                serde_json::json!({
+                    "type": "json_schema",
+                    "json_schema": {
+                        "name": "media_topic_classification",
+                        "strict": true,
+                        "schema": {
+                            "type": "object",
+                            "properties": {
+                                "topic": { "type": "string" },
+                                "suggestedStyle": { "type": "string", "enum": ["natural", "formal"] },
+                                "suggestedAddress": { "type": "string", "enum": ["vi", "ti", "auto"] },
+                                "estimatedSpeakers": { "type": "integer", "minimum": 1, "maximum": 3 }
+                            },
+                            "required": ["topic", "suggestedStyle", "suggestedAddress", "estimatedSpeakers"],
+                            "additionalProperties": false
+                        }
+                    }
+                })
+            } else {
+                serde_json::json!({ "type": "json_object" })
+            };
+            let body = serde_json::json!({
+                "model": model,
+                "messages": [
+                    { "role": "system", "content": system_prompt },
+                    { "role": "user", "content": user_prompt }
+                ],
+                "temperature": 0.2,
+                "response_format": response_format,
+            });
+            let mut req = client.post(&url).json(&body);
+            if let Some(key) = endpoint.api_key.as_deref().map(str::trim).filter(|k| !k.is_empty()) {
+                req = req.bearer_auth(key);
+            }
+            for (hk, hv) in &endpoint.extra_headers {
+                req = req.header(hk, hv);
+            }
+            (url, req)
+        }
+    };
+
+    let resp = tokio::select! {
+        res = req_builder.send() => res.with_context(|| format!("Probe HTTP request to {url} failed"))?,
+        _ = async {
+            while !cancel_flag.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        } => {
+            return Err(anyhow!("Probe cancelled"));
+        }
+    };
+
+    let status = resp.status();
+    let body_text = read_response_body_limited(resp, MAX_PROBE_HTTP_RESPONSE_BYTES).await?;
+    if !status.is_success() {
+        return Err(anyhow!(
+            "Probe LLM endpoint returned HTTP {}: {}",
+            status,
+            sanitize_probe_error_preview(&body_text, 300)
+        ));
+    }
+
+    let envelope: serde_json::Value = serde_json::from_str(&body_text).with_context(|| {
+        format!(
+            "Failed to deserialize probe LLM response: {}",
+            sanitize_probe_error_preview(&body_text, 240)
+        )
+    })?;
+
+    let (raw_content, usage) = match endpoint.protocol {
+        ProbeWireProtocol::AnthropicMessages => (
+            parse_anthropic_message_text(&envelope)?,
+            parse_anthropic_usage(&envelope),
+        ),
+        ProbeWireProtocol::OpenAiChatCompletions => {
+            let content = envelope
+                .get("choices")
+                .and_then(serde_json::Value::as_array)
+                .and_then(|choices| choices.first())
+                .and_then(|c| c.get("message"))
+                .and_then(|m| m.get("content"))
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| anyhow!("Chat completions response contained no choices"))?
+                .to_string();
+            (content, parse_openai_usage(&envelope))
+        }
+    };
+
+    let cleaned = translator::clean_llm_json_response(&raw_content);
+    let parsed: ProbeTopicClassificationResponse =
+        serde_json::from_str(&cleaned).with_context(|| {
+            format!(
+                "Failed to parse media topic classification JSON (cleaned: {})",
+                sanitize_probe_error_preview(&cleaned, 240)
+            )
+        })?;
+
+    let topic = sanitize_probe_topic(&parsed.topic)
+        .ok_or_else(|| anyhow!("Media topic classification returned an empty topic"))?;
+
+    let suggested_style = match parsed
+        .suggested_style
+        .as_deref()
+        .map(|s| s.trim().to_lowercase())
+        .as_deref()
+    {
+        Some(s) if s == "formal" || s.starts_with("formal") || s.starts_with("knjiž") => {
+            TranslationStyle::Formal
+        }
+        _ => TranslationStyle::Natural,
+    };
+
+    let suggested_address = parsed
+        .suggested_address
+        .as_deref()
+        .and_then(translator::parse_address_form_hint);
+
+    let estimated_speakers = parsed
+        .estimated_speakers
+        .filter(|&n| n >= 1)
+        .map(|n| n.clamp(1, 3));
+
+    Ok(ProbeTopicClassificationOutput {
+        classification: translator::MediaTopicClassification {
+            topic,
+            suggested_style,
+            suggested_address,
+            estimated_speakers,
+        },
+        usage,
+    })
 }
 
 /// Reads a 16-bit PCM WAV file's `data` chunk samples normalized to `[-1.0, 1.0]`.
@@ -303,7 +982,7 @@ async fn probe_media_file_entry(
     state: &PipelineState,
     job_id: &str,
     audio_path: &str,
-) -> Result<MediaProbeResult> {
+) -> Result<MediaProbeOutput> {
     let resolved_job_id = validate_probe_job_id(job_id)?;
     let app = app.ok_or_else(|| anyhow!("AppHandle is required"))?;
 
@@ -323,11 +1002,25 @@ async fn probe_media_file_entry(
         suggested_address: None,
         error: None,
     };
+    let mut topic_usage: Option<TokenUsage> = None;
+    let mut topic_provider: Option<TranslationProviderKind> = None;
+    let mut topic_model: Option<String> = None;
+
+    macro_rules! finish_cancelled {
+        () => {{
+            result.stage = "cancelled".to_string();
+            emit_probe_progress(app, &result);
+            return Ok(MediaProbeOutput {
+                result,
+                topic_usage,
+                topic_provider,
+                topic_model,
+            });
+        }};
+    }
 
     if cancel_flag.load(Ordering::SeqCst) {
-        result.stage = "cancelled".to_string();
-        emit_probe_progress(app, &result);
-        return Ok(result);
+        finish_cancelled!();
     }
 
     let raw_audio_path = audio_path.to_string();
@@ -375,9 +1068,7 @@ async fn probe_media_file_entry(
         Ok(ms) => ms,
         Err(err) => {
             if cancel_flag.load(Ordering::SeqCst) {
-                result.stage = "cancelled".to_string();
-                emit_probe_progress(app, &result);
-                return Ok(result);
+                finish_cancelled!();
             }
             result.stage = "failed".to_string();
             result.error = Some(err.to_string());
@@ -388,18 +1079,14 @@ async fn probe_media_file_entry(
     result.duration_ms = Some(duration_ms);
 
     if cancel_flag.load(Ordering::SeqCst) {
-        result.stage = "cancelled".to_string();
-        emit_probe_progress(app, &result);
-        return Ok(result);
+        finish_cancelled!();
     }
 
     let window_plan = compute_probe_window_plan(duration_ms);
     let mut window_entries: Vec<(f64, PathBuf)> = Vec::with_capacity(window_plan.len());
     for (idx, (start_secs, win_dur)) in window_plan.iter().enumerate() {
         if cancel_flag.load(Ordering::SeqCst) {
-            result.stage = "cancelled".to_string();
-            emit_probe_progress(app, &result);
-            return Ok(result);
+            finish_cancelled!();
         }
         let win_path = build_probe_temp_path(&temp_dir, &probe_nonce, &format!("win{idx}"));
         cleanup.track(win_path.clone());
@@ -419,9 +1106,7 @@ async fn probe_media_file_entry(
             Ok(_) => {}
             Err(err) => {
                 if cancel_flag.load(Ordering::SeqCst) {
-                    result.stage = "cancelled".to_string();
-                    emit_probe_progress(app, &result);
-                    return Ok(result);
+                    finish_cancelled!();
                 }
                 tracing::warn!(
                     "Probe window {idx} extraction failed for {}: {err:#}",
@@ -448,9 +1133,7 @@ async fn probe_media_file_entry(
             }
             Err(err) => {
                 if cancel_flag.load(Ordering::SeqCst) {
-                    result.stage = "cancelled".to_string();
-                    emit_probe_progress(app, &result);
-                    return Ok(result);
+                    finish_cancelled!();
                 }
                 tracing::warn!("Acoustic probe analysis failed: {err:#}");
             }
@@ -461,13 +1144,11 @@ async fn probe_media_file_entry(
     emit_probe_progress(app, &result);
 
     if cancel_flag.load(Ordering::SeqCst) {
-        result.stage = "cancelled".to_string();
-        emit_probe_progress(app, &result);
-        return Ok(result);
+        finish_cancelled!();
     }
 
     // -----------------------------------------------------------------------
-    // Stage 2: Short Speech Snippet ASR (~35 s window via whisper-cli)
+    // Stage 2: Speech Snippet ASR (single ~35 s window <= 5 min; two-window > 5 min)
     // -----------------------------------------------------------------------
     let app_for_whisper = app.clone();
     let whisper_assets = tokio::task::spawn_blocking(move || {
@@ -484,56 +1165,78 @@ async fn probe_media_file_entry(
 
     let mut snippet_text = String::new();
     if let (Some(whisper_bin), Some(whisper_model), vad_model) = whisper_assets {
-        let asr_wav = if duration_ms > 0
-            && duration_ms <= (ASR_SNIPPET_WINDOW_SECS as u64) * 1000
-            && window_entries.len() == 1
-        {
-            Some(window_entries[0].1.clone())
-        } else {
-            let asr_dur = if duration_ms > 0 {
-                ASR_SNIPPET_WINDOW_SECS.min((duration_ms as f64 / 1000.0).max(1.0))
-            } else {
-                ASR_SNIPPET_WINDOW_SECS
-            };
-            let asr_path = build_probe_temp_path(&temp_dir, &probe_nonce, "asr35s");
-            cleanup.track(asr_path.clone());
-            match ffmpeg::extract_pcm16_window_wav(
-                &ffmpeg_bin,
-                &canonical_path,
-                &asr_path,
-                0.0,
-                asr_dur,
-                &cancel_flag,
-            )
-            .await
-            {
-                Ok(ms) if ms > 0 => Some(asr_path),
-                Ok(_) => None,
-                Err(err) => {
-                    if cancel_flag.load(Ordering::SeqCst) {
-                        result.stage = "cancelled".to_string();
-                        emit_probe_progress(app, &result);
-                        return Ok(result);
-                    }
-                    tracing::warn!("Probe Stage 2 WAV extraction failed: {err:#}");
-                    None
-                }
-            }
-        };
+        let asr_plan = compute_asr_probe_window_plan(duration_ms);
+        let is_two_window = asr_plan.len() == 2;
+        let mut asr_wavs: Vec<(ProbeAsrWindow, PathBuf)> = Vec::with_capacity(asr_plan.len());
 
-        if let Some(asr_wav_path) = asr_wav {
+        for (idx, win) in asr_plan.into_iter().enumerate() {
             if cancel_flag.load(Ordering::SeqCst) {
-                result.stage = "cancelled".to_string();
-                emit_probe_progress(app, &result);
-                return Ok(result);
+                finish_cancelled!();
             }
+            let reused = !is_two_window
+                && duration_ms > 0
+                && duration_ms <= (ASR_SNIPPET_WINDOW_SECS as u64) * 1000
+                && window_entries.len() == 1;
+            let wav_opt = if reused {
+                Some(window_entries[0].1.clone())
+            } else {
+                let asr_path = build_probe_temp_path(&temp_dir, &probe_nonce, &format!("asr{idx}"));
+                cleanup.track(asr_path.clone());
+                match ffmpeg::extract_pcm16_window_wav(
+                    &ffmpeg_bin,
+                    &canonical_path,
+                    &asr_path,
+                    win.start_secs,
+                    win.duration_secs,
+                    &cancel_flag,
+                )
+                .await
+                {
+                    Ok(ms) if ms > 0 => Some(asr_path),
+                    Ok(_) => None,
+                    Err(err) => {
+                        if cancel_flag.load(Ordering::SeqCst) {
+                            finish_cancelled!();
+                        }
+                        tracing::warn!(
+                            "Probe Stage 2 window {idx} ({}) WAV extraction failed: {err:#}",
+                            win.label
+                        );
+                        None
+                    }
+                }
+            };
+            if let Some(p) = wav_opt {
+                asr_wavs.push((win, p));
+            }
+        }
 
-            let empty_glossary = BTreeMap::new();
+        let mut intro_text = String::new();
+        let mut main_text = String::new();
+        let mut intro_lang: Option<String> = None;
+        let mut main_lang: Option<String> = None;
+        let mut asr_succeeded = false;
+        let empty_glossary = BTreeMap::new();
+
+        for (win, asr_wav_path) in &asr_wavs {
+            if cancel_flag.load(Ordering::SeqCst) {
+                finish_cancelled!();
+            }
+            let max_words = if is_two_window {
+                if win.label == "Intro" {
+                    TWO_WINDOW_INTRO_MAX_WORDS
+                } else {
+                    TWO_WINDOW_MAIN_MAX_WORDS
+                }
+            } else {
+                MAX_SNIPPET_WORDS
+            };
+
             match whisper::run_whisper_cli(
                 &whisper_bin,
                 &whisper_model,
                 vad_model.as_deref(),
-                &asr_wav_path,
+                asr_wav_path,
                 "auto",
                 &empty_glossary,
                 &cancel_flag,
@@ -542,65 +1245,79 @@ async fn probe_media_file_entry(
             .await
             {
                 Ok(whisper_out) => {
-                    if duration_ms > SHORT_CLIP_THRESHOLD_MS
-                        && result.estimated_speakers.unwrap_or(1) <= 1
-                        && !window_entries.is_empty()
-                        && asr_wav_path != window_entries[0].1
-                        && !cancel_flag.load(Ordering::SeqCst)
-                    {
-                        let asr_dur =
-                            ASR_SNIPPET_WINDOW_SECS.min((duration_ms as f64 / 1000.0).max(1.0));
-                        let mut refined_paths = Vec::with_capacity(1 + window_entries.len());
-                        refined_paths.push(asr_wav_path.clone());
-                        for (start_secs, p) in &window_entries {
-                            if *start_secs >= asr_dur - 1.0 {
-                                refined_paths.push(p.clone());
-                            }
-                        }
-                        if let Ok(Ok(refined_spk)) = tokio::task::spawn_blocking(move || {
-                            let refs: Vec<&Path> =
-                                refined_paths.iter().map(PathBuf::as_path).collect();
-                            diarizer::estimate_speaker_count_from_wav_slices(&refs)
-                        })
-                        .await
-                        {
-                            if cancel_flag.load(Ordering::SeqCst) {
-                                result.stage = "cancelled".to_string();
-                                emit_probe_progress(app, &result);
-                                return Ok(result);
-                            }
-                            let refined_u32 = (refined_spk as u32).clamp(1, 3);
-                            if refined_u32 > result.estimated_speakers.unwrap_or(1) {
-                                result.estimated_speakers = Some(refined_u32);
-                            }
-                        }
+                    asr_succeeded = true;
+                    let text = extract_snippet_text(&whisper_out.words, max_words);
+                    if win.label == "Intro" {
+                        intro_text = text;
+                        intro_lang = whisper_out.detected_language.clone();
+                    } else {
+                        main_text = text;
+                        main_lang = whisper_out.detected_language.clone();
                     }
-
-                    result.detected_language = whisper_out.detected_language.clone();
-                    snippet_text = extract_snippet_text(&whisper_out.words, MAX_SNIPPET_WORDS);
-                    result.stage = "asr".to_string();
-                    emit_probe_progress(app, &result);
                 }
                 Err(err) => {
                     if cancel_flag.load(Ordering::SeqCst) {
-                        result.stage = "cancelled".to_string();
-                        emit_probe_progress(app, &result);
-                        return Ok(result);
+                        finish_cancelled!();
                     }
-                    tracing::warn!("Probe Stage 2 Whisper ASR skipped due to error: {err:#}");
+                    tracing::warn!(
+                        "Probe Stage 2 Whisper ASR window '{}' skipped due to error: {err:#}",
+                        win.label
+                    );
                 }
             }
+        }
+
+        if asr_succeeded {
+            if duration_ms > SHORT_CLIP_THRESHOLD_MS
+                && result.estimated_speakers.unwrap_or(1) <= 1
+                && !window_entries.is_empty()
+                && !asr_wavs.is_empty()
+                && asr_wavs[0].1 != window_entries[0].1
+                && !cancel_flag.load(Ordering::SeqCst)
+            {
+                let mut refined_paths = Vec::with_capacity(asr_wavs.len() + window_entries.len());
+                for (_, p) in &asr_wavs {
+                    refined_paths.push(p.clone());
+                }
+                let intro_end = asr_wavs[0].0.start_secs + asr_wavs[0].0.duration_secs;
+                for (start_secs, p) in &window_entries {
+                    if *start_secs >= intro_end - 1.0 {
+                        refined_paths.push(p.clone());
+                    }
+                }
+                if let Ok(Ok(refined_spk)) = tokio::task::spawn_blocking(move || {
+                    let refs: Vec<&Path> = refined_paths.iter().map(PathBuf::as_path).collect();
+                    diarizer::estimate_speaker_count_from_wav_slices(&refs)
+                })
+                .await
+                {
+                    if cancel_flag.load(Ordering::SeqCst) {
+                        finish_cancelled!();
+                    }
+                    let refined_u32 = (refined_spk as u32).clamp(1, 3);
+                    if refined_u32 > result.estimated_speakers.unwrap_or(1) {
+                        result.estimated_speakers = Some(refined_u32);
+                    }
+                }
+            }
+
+            result.detected_language = main_lang.or(intro_lang);
+            snippet_text = if is_two_window {
+                format_two_window_probe_snippet(&intro_text, &main_text)
+            } else {
+                intro_text
+            };
+            result.stage = "asr".to_string();
+            emit_probe_progress(app, &result);
         }
     }
 
     if cancel_flag.load(Ordering::SeqCst) {
-        result.stage = "cancelled".to_string();
-        emit_probe_progress(app, &result);
-        return Ok(result);
+        finish_cancelled!();
     }
 
     // -----------------------------------------------------------------------
-    // Stage 3: Topic & Style Inference (Cloud key OR idle GPU local llama-server)
+    // Stage 3: Topic & Style Inference (All 11 cloud providers OR idle GPU local llama-server)
     // -----------------------------------------------------------------------
     let snippet_word_count = snippet_text.split_whitespace().count();
     if snippet_word_count >= MIN_SNIPPET_WORDS_FOR_TOPIC {
@@ -614,27 +1331,6 @@ async fn probe_media_file_entry(
             let mut local_guard: Option<llama_server::LlamaServerGuard> = None;
 
             let endpoint_opt = match config.translation.provider {
-                TranslationProviderKind::DeepSeek
-                | TranslationProviderKind::OpenAi
-                | TranslationProviderKind::Anthropic
-                | TranslationProviderKind::Gemini
-                | TranslationProviderKind::OpenRouter
-                | TranslationProviderKind::Groq
-                | TranslationProviderKind::Mistral
-                | TranslationProviderKind::Xai
-                | TranslationProviderKind::Together
-                | TranslationProviderKind::Fireworks
-                | TranslationProviderKind::CustomOpenAi => {
-                    let app_ep = app.clone();
-                    let cfg_ep = config.clone();
-                    let prov = config.translation.provider;
-                    tokio::task::spawn_blocking(move || {
-                        super::resolve_cloud_endpoint(&app_ep, &cfg_ep, prov).ok()
-                    })
-                    .await
-                    .ok()
-                    .flatten()
-                }
                 TranslationProviderKind::LocalLlama => {
                     // Only spin up local llama-server for background topic probe when GPU is available
                     // and no active pipeline jobs are running.
@@ -670,15 +1366,20 @@ async fn probe_media_file_entry(
                                 .await
                                 {
                                     Ok(guard) => {
-                                        let ep = super::build_local_endpoint(&guard, &config);
+                                        let ep = ProbeCloudEndpoint {
+                                            provider: TranslationProviderKind::LocalLlama,
+                                            protocol: ProbeWireProtocol::OpenAiChatCompletions,
+                                            base_url: guard.base_url().to_string(),
+                                            model: "local-llm".to_string(),
+                                            api_key: Some(guard.api_key().to_string()),
+                                            extra_headers: Vec::new(),
+                                        };
                                         local_guard = Some(guard);
                                         Some(ep)
                                     }
                                     Err(err) => {
                                         if cancel_flag.load(Ordering::SeqCst) {
-                                            result.stage = "cancelled".to_string();
-                                            emit_probe_progress(app, &result);
-                                            return Ok(result);
+                                            finish_cancelled!();
                                         }
                                         tracing::warn!(
                                             "Probe Stage 3 local llama-server skipped: {err:#}"
@@ -696,10 +1397,22 @@ async fn probe_media_file_entry(
                         None
                     }
                 }
+                cloud_provider => {
+                    let app_ep = app.clone();
+                    let cfg_ep = config.clone();
+                    tokio::task::spawn_blocking(move || {
+                        resolve_probe_cloud_endpoint(&app_ep, &cfg_ep, cloud_provider).ok()
+                    })
+                    .await
+                    .ok()
+                    .flatten()
+                }
             };
 
             if let Some(endpoint) = endpoint_opt {
-                let topic_res = translator::classify_media_topic(
+                let ep_provider = endpoint.provider;
+                let ep_model = endpoint.model.clone();
+                let topic_res = classify_media_topic_with_usage(
                     &endpoint,
                     &snippet_text,
                     result.detected_language.as_deref(),
@@ -712,16 +1425,20 @@ async fn probe_media_file_entry(
                 }
 
                 match topic_res {
-                    Ok(classification) => {
-                        apply_topic_classification_to_probe_result(&mut result, classification);
+                    Ok(output) => {
+                        apply_topic_classification_to_probe_result(
+                            &mut result,
+                            output.classification,
+                        );
+                        topic_usage = Some(output.usage);
+                        topic_provider = Some(ep_provider);
+                        topic_model = Some(ep_model);
                         result.stage = "topic".to_string();
                         emit_probe_progress(app, &result);
                     }
                     Err(err) => {
                         if cancel_flag.load(Ordering::SeqCst) {
-                            result.stage = "cancelled".to_string();
-                            emit_probe_progress(app, &result);
-                            return Ok(result);
+                            finish_cancelled!();
                         }
                         tracing::warn!("Probe Stage 3 topic classification skipped: {err:#}");
                     }
@@ -733,14 +1450,28 @@ async fn probe_media_file_entry(
     }
 
     if cancel_flag.load(Ordering::SeqCst) {
-        result.stage = "cancelled".to_string();
-        emit_probe_progress(app, &result);
-        return Ok(result);
+        finish_cancelled!();
     }
 
     result.stage = "completed".to_string();
     emit_probe_progress(app, &result);
-    Ok(result)
+    Ok(MediaProbeOutput {
+        result,
+        topic_usage,
+        topic_provider,
+        topic_model,
+    })
+}
+
+/// Executes the 3-stage preemptible background media intake probe for `audio_path`,
+/// returning both the [`MediaProbeResult`] and any Stage 3 LLM [`TokenUsage`].
+pub async fn probe_media_file_with_usage(
+    app: &AppHandle,
+    state: &PipelineState,
+    job_id: &str,
+    audio_path: &str,
+) -> Result<MediaProbeOutput> {
+    probe_media_file_entry(Some(app), state, job_id, audio_path).await
 }
 
 /// Executes the 3-stage preemptible background media intake probe for `audio_path`.
@@ -754,7 +1485,9 @@ pub async fn probe_media_file(
     job_id: &str,
     audio_path: &str,
 ) -> Result<MediaProbeResult> {
-    probe_media_file_entry(Some(app), state, job_id, audio_path).await
+    probe_media_file_with_usage(app, state, job_id, audio_path)
+        .await
+        .map(|out| out.result)
 }
 
 #[cfg(test)]
@@ -1194,5 +1927,239 @@ mod tests {
                 "unexpected probe error for {bad:?}: {err:#}"
             );
         }
+    }
+
+    #[test]
+    fn computes_single_vs_two_window_asr_probe_plans() {
+        // <= 300s stays single ~35s window
+        let at_limit = compute_asr_probe_window_plan(TWO_WINDOW_PROBE_THRESHOLD_MS);
+        assert_eq!(at_limit.len(), 1);
+        assert_eq!(at_limit[0].label, "Intro");
+        assert!((at_limit[0].start_secs - 0.0).abs() < 1e-6);
+        assert!((at_limit[0].duration_secs - 35.0).abs() < 1e-6);
+
+        let short = compute_asr_probe_window_plan(22_000);
+        assert_eq!(short.len(), 1);
+        assert!((short[0].duration_secs - 22.0).abs() < 1e-6);
+
+        // > 300s produces two compact windows totaling <= 45s
+        let over_5m = compute_asr_probe_window_plan(300_001);
+        assert_eq!(over_5m.len(), 2);
+        assert_eq!(over_5m[0].label, "Intro");
+        assert!((over_5m[0].start_secs - 0.0).abs() < 1e-6);
+        assert!((over_5m[0].duration_secs - 18.0).abs() < 1e-6);
+        assert_eq!(over_5m[1].label, "Main conversation");
+        assert!((over_5m[1].duration_secs - 25.0).abs() < 1e-6);
+        let total = over_5m.iter().map(|w| w.duration_secs).sum::<f64>();
+        assert!(total <= 45.0, "expected total <= 45s, got {total}");
+        assert!(over_5m[1].start_secs >= 18.0);
+
+        // 1-hour podcast: 20% = 720s, centered 25s window -> start = 707.5s
+        let hour = compute_asr_probe_window_plan(3_600_000);
+        assert_eq!(hour.len(), 2);
+        assert!((hour[1].start_secs - 707.5).abs() < 1e-6);
+        assert!((hour[1].duration_secs - 25.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn formats_two_window_probe_snippet_and_prioritizes_main_conversation_in_prompt() {
+        let both = format_two_window_probe_snippet(
+            "Dobro veče,\n poštovani gledaoci.",
+            "Hajde brate, reci mi iskreno.",
+        );
+        assert_eq!(
+            both,
+            "[Intro]\nDobro veče, poštovani gledaoci.\n\n[Main conversation]\nHajde brate, reci mi iskreno."
+        );
+        assert_eq!(
+            format_two_window_probe_snippet("Only intro", "   "),
+            "Only intro"
+        );
+        assert_eq!(
+            format_two_window_probe_snippet("", "Only main"),
+            "Only main"
+        );
+        assert_eq!(format_two_window_probe_snippet("  ", "\n\t"), "");
+
+        let prompt = build_probe_topic_system_prompt();
+        assert!(prompt.contains("[Intro]"));
+        assert!(prompt.contains("[Main conversation]"));
+        assert!(prompt.contains("suggestedAddress"));
+        assert!(prompt.contains("suggestedStyle"));
+        assert!(prompt.contains("primarily from `[Main conversation]`"));
+    }
+
+    #[test]
+    fn resolves_all_eleven_cloud_providers_including_anthropic_and_openrouter() {
+        let mut cfg = AppConfig::default();
+        cfg.translation.custom_base_url = "https://my-llm.example.com/v1/".to_string();
+        cfg.translation.custom_model = "custom-7b".to_string();
+
+        // LocalLlama must be rejected by cloud resolver
+        assert!(
+            resolve_probe_cloud_endpoint_from_key(&cfg, TranslationProviderKind::LocalLlama, None)
+                .is_err()
+        );
+
+        let all_cloud = [
+            (
+                TranslationProviderKind::DeepSeek,
+                ProbeWireProtocol::OpenAiChatCompletions,
+                "https://api.deepseek.com/v1",
+                "deepseek-chat",
+            ),
+            (
+                TranslationProviderKind::OpenAi,
+                ProbeWireProtocol::OpenAiChatCompletions,
+                "https://api.openai.com/v1",
+                "gpt-4.1-mini",
+            ),
+            (
+                TranslationProviderKind::Anthropic,
+                ProbeWireProtocol::AnthropicMessages,
+                "https://api.anthropic.com/v1",
+                "claude-sonnet-4-5",
+            ),
+            (
+                TranslationProviderKind::Gemini,
+                ProbeWireProtocol::OpenAiChatCompletions,
+                "https://generativelanguage.googleapis.com/v1beta/openai",
+                "gemini-2.5-flash",
+            ),
+            (
+                TranslationProviderKind::OpenRouter,
+                ProbeWireProtocol::OpenAiChatCompletions,
+                "https://openrouter.ai/api/v1",
+                "google/gemini-2.5-flash",
+            ),
+            (
+                TranslationProviderKind::Groq,
+                ProbeWireProtocol::OpenAiChatCompletions,
+                "https://api.groq.com/openai/v1",
+                "llama-3.3-70b-versatile",
+            ),
+            (
+                TranslationProviderKind::Mistral,
+                ProbeWireProtocol::OpenAiChatCompletions,
+                "https://api.mistral.ai/v1",
+                "mistral-medium-latest",
+            ),
+            (
+                TranslationProviderKind::Xai,
+                ProbeWireProtocol::OpenAiChatCompletions,
+                "https://api.x.ai/v1",
+                "grok-3-mini",
+            ),
+            (
+                TranslationProviderKind::Together,
+                ProbeWireProtocol::OpenAiChatCompletions,
+                "https://api.together.xyz/v1",
+                "meta-llama/Llama-3.3-70B-Instruct-Turbo",
+            ),
+            (
+                TranslationProviderKind::Fireworks,
+                ProbeWireProtocol::OpenAiChatCompletions,
+                "https://api.fireworks.ai/inference/v1",
+                "accounts/fireworks/models/deepseek-v3",
+            ),
+            (
+                TranslationProviderKind::CustomOpenAi,
+                ProbeWireProtocol::OpenAiChatCompletions,
+                "https://my-llm.example.com/v1",
+                "custom-7b",
+            ),
+        ];
+
+        for (prov, exp_proto, exp_url, exp_model) in all_cloud {
+            let ep = resolve_probe_cloud_endpoint_from_key(&cfg, prov, Some("test-key".to_string()))
+                .unwrap();
+            assert_eq!(ep.provider, prov);
+            assert_eq!(ep.protocol, exp_proto);
+            assert_eq!(ep.base_url, exp_url);
+            assert_eq!(ep.model, exp_model);
+            if prov == TranslationProviderKind::Anthropic {
+                assert!(ep
+                    .extra_headers
+                    .iter()
+                    .any(|(k, v)| k == "anthropic-version" && v == ANTHROPIC_API_VERSION));
+            }
+            if prov == TranslationProviderKind::OpenRouter {
+                assert!(ep
+                    .extra_headers
+                    .iter()
+                    .any(|(k, _)| k == "HTTP-Referer"));
+                assert!(ep.extra_headers.iter().any(|(k, _)| k == "X-Title"));
+            }
+        }
+
+        // provider_models map overrides legacy deepseek_model and defaults
+        cfg.translation
+            .provider_models
+            .insert(TranslationProviderKind::Anthropic, "claude-opus-4".to_string());
+        let anth = resolve_probe_cloud_endpoint_from_key(
+            &cfg,
+            TranslationProviderKind::Anthropic,
+            Some("sk-ant-test".to_string()),
+        )
+        .unwrap();
+        assert_eq!(anth.model, "claude-opus-4");
+
+        // Missing key rejected for canonical cloud providers
+        assert!(resolve_probe_cloud_endpoint_from_key(
+            &cfg,
+            TranslationProviderKind::OpenAi,
+            None,
+        )
+        .is_err());
+
+        // CustomOpenAi enforces SEC-H2 URL policy (rejects plaintext remote HTTP)
+        cfg.translation.custom_base_url = "http://remote.example.com/v1".to_string();
+        assert!(resolve_probe_cloud_endpoint_from_key(
+            &cfg,
+            TranslationProviderKind::CustomOpenAi,
+            Some("key".to_string()),
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn parses_openai_and_anthropic_usage_and_content_blocks() {
+        let openai_val = serde_json::json!({
+            "choices": [{ "message": { "content": "{}" } }],
+            "usage": {
+                "prompt_tokens": 500,
+                "completion_tokens": 42,
+                "prompt_tokens_details": { "cached_tokens": 120 },
+                "cost": 0.00025
+            }
+        });
+        let ou = parse_openai_usage(&openai_val);
+        assert_eq!(ou.input_tokens, 500);
+        assert_eq!(ou.cached_input_tokens, 120);
+        assert_eq!(ou.output_tokens, 42);
+        assert_eq!(ou.reported_cost_usd, Some(0.00025));
+
+        let anthropic_val = serde_json::json!({
+            "content": [
+                { "type": "thinking", "text": "ignored" },
+                { "type": "text", "text": "{\"topic\":\"Sports\"," },
+                { "type": "text", "text": "\"suggestedStyle\":\"natural\"}" }
+            ],
+            "usage": {
+                "input_tokens": 180,
+                "cache_read_input_tokens": 300,
+                "output_tokens": 35
+            }
+        });
+        let text = parse_anthropic_message_text(&anthropic_val).unwrap();
+        assert_eq!(
+            text,
+            "{\"topic\":\"Sports\",\"suggestedStyle\":\"natural\"}"
+        );
+        let au = parse_anthropic_usage(&anthropic_val);
+        assert_eq!(au.input_tokens, 480);
+        assert_eq!(au.cached_input_tokens, 300);
+        assert_eq!(au.output_tokens, 35);
+        assert_eq!(au.reported_cost_usd, None);
     }
 }
