@@ -1,5 +1,5 @@
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { Download, GripVertical, Plus, RotateCw } from "lucide-react";
+import { AlertTriangle, Download, GripVertical, Plus, RotateCw, Search, Trash2 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { getDictionary, normalizeUiLanguage } from "../i18n";
 import { formatDurationShort, isTauriRuntime } from "../lib/subtitleUtils";
@@ -10,8 +10,13 @@ import {
   isSubtitleOnlyPath,
   serializeMediaBinDragPayload,
 } from "../lib/timelineUtils";
-import { useAppStore, type BatchQueueItem } from "../stores/appStore";
-import type { JobPhase } from "../types/models";
+import {
+  getFlaggedCueIds,
+  isSameLanguagePolish,
+  useAppStore,
+  type BatchQueueItem,
+} from "../stores/appStore";
+import type { JobPhase, ProjectUsageSummary } from "../types/models";
 
 const SUPPORTED_EXTENSIONS = [
   "mp3",
@@ -61,6 +66,56 @@ function readBrowserFileText(file: File): Promise<string> {
 }
 
 type RowVisualStatus = "done" | "processing" | "queued" | "failed" | "cancelled";
+type QueueFilterStatus = "all" | "done" | "pending" | "failed";
+
+function readQueueText(
+  section: Record<string, unknown>,
+  key: string,
+  fallbackEn: string,
+  fallbackSr: string,
+  lang: "en" | "sr",
+): string {
+  const val = section[key];
+  if (typeof val === "string" && val.length > 0) {
+    return val;
+  }
+  return lang === "en" ? fallbackEn : fallbackSr;
+}
+
+function formatTokenCount(totalTokens: number): string {
+  if (totalTokens >= 1_000_000) {
+    return `${(totalTokens / 1_000_000).toFixed(1)}M`;
+  }
+  if (totalTokens >= 1_000) {
+    return `${(totalTokens / 1_000).toFixed(1)}k`;
+  }
+  return String(totalTokens);
+}
+
+function formatCostPillText(
+  usage: ProjectUsageSummary,
+  localLabel: string,
+  unpricedLabel: string,
+): string {
+  if (usage.provider === "localLlama") {
+    return localLabel;
+  }
+  const totalTok = usage.inputTokens + usage.outputTokens;
+  const tokStr = `${formatTokenCount(totalTok)} tok`;
+  if (!usage.pricingKnown) {
+    return `— • ${unpricedLabel} • ${tokStr}`;
+  }
+  const usd = usage.estimatedCostUsd;
+  const usdStr =
+    usd <= 0
+      ? "$0"
+      : usd < 0.001
+        ? `~$${usd.toFixed(4)}`
+        : usd < 1
+          ? `~$${usd.toFixed(3)}`
+          : `~$${usd.toFixed(2)}`;
+  return `${usdStr} • ${tokStr}`;
+}
 
 function toRowStatus(phase: JobPhase): RowVisualStatus {
   if (phase === "completed") return "done";
@@ -85,12 +140,16 @@ export function FilesPanel() {
   const probeResults = useAppStore((s) => s.probeResults);
 
   const setWorkflowMode = useAppStore((s) => s.setWorkflowMode);
+  const setJobOptions = useAppStore((s) => s.setJobOptions);
   const enqueueAudioFiles = useAppStore((s) => s.enqueueAudioFiles);
   const addMediaToTimeline = useAppStore((s) => s.addMediaToTimeline);
   const importSubtitleFromPath = useAppStore((s) => s.importSubtitleFromPath);
   const importSubtitleFromText = useAppStore((s) => s.importSubtitleFromText);
   const selectQueueItem = useAppStore((s) => s.selectQueueItem);
   const removeQueueItem = useAppStore((s) => s.removeQueueItem);
+  const clearCompletedQueueItems = useAppStore(
+    (s) => s.clearCompletedQueueItems,
+  );
   const reprocessQueueItem = useAppStore((s) => s.reprocessQueueItem);
   const setExportOpen = useAppStore((s) => s.setExportOpen);
   const startBatchPipeline = useAppStore((s) => s.startBatchPipeline);
@@ -100,10 +159,13 @@ export function FilesPanel() {
   const [isDragging, setIsDragging] = useState(false);
   const [selectedJobIds, setSelectedJobIds] = useState<string[]>([]);
   const [lastAnchorJobId, setLastAnchorJobId] = useState<string | null>(null);
+  const [filterQuery, setFilterQuery] = useState("");
+  const [filterStatus, setFilterStatus] = useState<QueueFilterStatus>("all");
   const filePickerRef = useRef<HTMLInputElement | null>(null);
 
   const lang = normalizeUiLanguage(config.uiLanguage);
   const t = getDictionary(lang);
+  const queueDict = t.queue as unknown as Record<string, unknown>;
 
   const displayRows: BatchQueueItem[] = useMemo(() => {
     if (batchQueue.length > 0) {
@@ -139,6 +201,38 @@ export function FilesPanel() {
     () => displayRows.filter((r) => r.phase === "completed").length,
     [displayRows],
   );
+
+  const showFilterBar = displayRows.length >= 4;
+
+  const filteredRows = useMemo(() => {
+    if (!showFilterBar) {
+      return displayRows;
+    }
+    const q = filterQuery.trim().toLowerCase();
+    return displayRows.filter((item) => {
+      const status = toRowStatus(item.phase);
+      if (filterStatus === "done" && status !== "done") return false;
+      if (
+        filterStatus === "pending" &&
+        status !== "queued" &&
+        status !== "processing"
+      ) {
+        return false;
+      }
+      if (
+        filterStatus === "failed" &&
+        status !== "failed" &&
+        status !== "cancelled"
+      ) {
+        return false;
+      }
+      if (q) {
+        const hay = `${item.audioFileName} ${item.project?.topicContext ?? ""} ${probeResults[item.jobId]?.topic ?? ""}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [showFilterBar, displayRows, filterQuery, filterStatus, probeResults]);
 
   const activeTimelineClips = useMemo(
     () => getEffectiveTimelineClips(activeProject),
@@ -635,6 +729,140 @@ export function FilesPanel() {
         </div>
       </header>
 
+      {showFilterBar && (
+        <div
+          className="files-filter-bar"
+          style={{
+            display: "flex",
+            alignItems: "center",
+            gap: "6px",
+            height: "28px",
+            minHeight: "28px",
+            padding: "0 10px",
+            borderBottom: "1px solid rgba(255, 255, 255, 0.06)",
+            background: "rgba(9, 12, 20, 0.9)",
+          }}
+        >
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              gap: "4px",
+              flex: 1,
+              minWidth: 0,
+              height: "20px",
+              padding: "0 6px",
+              borderRadius: "4px",
+              border: "1px solid rgba(255, 255, 255, 0.08)",
+              background: "rgba(255, 255, 255, 0.03)",
+            }}
+          >
+            <Search size={10} style={{ color: "#64748b", flexShrink: 0 }} />
+            <input
+              type="text"
+              value={filterQuery}
+              onChange={(e) => setFilterQuery(e.target.value)}
+              placeholder={readQueueText(
+                queueDict,
+                "searchPlaceholder",
+                "Filter files...",
+                "Filtriraj fajlove...",
+                lang,
+              )}
+              style={{
+                flex: 1,
+                minWidth: 0,
+                background: "transparent",
+                border: "none",
+                outline: "none",
+                color: "#e2e8f0",
+                fontSize: "10.5px",
+              }}
+            />
+          </div>
+          <div
+            role="group"
+            style={{ display: "inline-flex", alignItems: "center", gap: "2px", flexShrink: 0 }}
+          >
+            {(
+              [
+                ["all", "filterAll", "All", "Svi"],
+                ["done", "filterDone", "Done", "Završeni"],
+                ["pending", "filterPending", "Pending", "Na čekanju"],
+                ["failed", "filterFailed", "Errors", "Greške"],
+              ] as const
+            ).map(([value, key, enLabel, srLabel]) => {
+              const active = filterStatus === value;
+              return (
+                <button
+                  key={value}
+                  type="button"
+                  onClick={() => setFilterStatus(value)}
+                  style={{
+                    height: "20px",
+                    padding: "0 6px",
+                    borderRadius: "4px",
+                    border: active
+                      ? "1px solid rgba(56, 189, 248, 0.45)"
+                      : "1px solid transparent",
+                    background: active
+                      ? "rgba(56, 189, 248, 0.14)"
+                      : "transparent",
+                    color: active ? "#7dd3fc" : "#94a3b8",
+                    fontSize: "10px",
+                    fontWeight: active ? 600 : 500,
+                    cursor: "pointer",
+                    whiteSpace: "nowrap",
+                  }}
+                >
+                  {readQueueText(queueDict, key, enLabel, srLabel, lang)}
+                </button>
+              );
+            })}
+          </div>
+          <button
+            type="button"
+            className="files-clear-done-btn"
+            disabled={doneCount === 0 || isRunningBatch}
+            onClick={() => clearCompletedQueueItems()}
+            title={readQueueText(
+              queueDict,
+              "clearCompleted",
+              "Remove completed",
+              "Ukloni završene",
+              lang,
+            )}
+            style={{
+              display: "inline-flex",
+              alignItems: "center",
+              gap: "4px",
+              height: "20px",
+              padding: "0 7px",
+              borderRadius: "4px",
+              border: "1px solid rgba(255, 255, 255, 0.1)",
+              background: "rgba(255, 255, 255, 0.04)",
+              color: doneCount === 0 || isRunningBatch ? "#475569" : "#cbd5e1",
+              fontSize: "10px",
+              fontWeight: 500,
+              cursor: doneCount === 0 || isRunningBatch ? "not-allowed" : "pointer",
+              whiteSpace: "nowrap",
+              flexShrink: 0,
+            }}
+          >
+            <Trash2 size={10} />
+            <span>
+              {readQueueText(
+                queueDict,
+                "clearCompleted",
+                "Remove completed",
+                "Ukloni završene",
+                lang,
+              )}
+            </span>
+          </button>
+        </div>
+      )}
+
       <div id="files-list" className="files-list">
         {displayRows.length === 0 ? (
           <div
@@ -654,8 +882,23 @@ export function FilesPanel() {
               MP3, WAV, M4A, FLAC, OGG, MP4, MKV, WEBM, .SRT, .VTT
             </span>
           </div>
+        ) : filteredRows.length === 0 ? (
+          <div
+            className="files-empty"
+            style={{ cursor: "default", padding: "18px 12px" }}
+          >
+            <span style={{ fontSize: "11px", color: "#94a3b8" }}>
+              {readQueueText(
+                queueDict,
+                "noFilterMatches",
+                "No files match the current filter.",
+                "Nema fajlova koji odgovaraju filteru.",
+                lang,
+              )}
+            </span>
+          </div>
         ) : (
-          displayRows.map((item) => {
+          filteredRows.map((item) => {
             const status = toRowStatus(item.phase);
             const isActiveOnTimeline =
               item.jobId === activeJobId ||
@@ -689,6 +932,20 @@ export function FilesPanel() {
               probe?.detectedLanguage?.trim() ||
               item.project?.detectedLanguage?.trim() ||
               "";
+            const effectiveTargetLang = (
+              item.project?.options.targetLanguage ??
+              jobOptions.targetLanguage ??
+              ""
+            )
+              .trim()
+              .toLowerCase();
+            const isSameLangPolishRow = isSameLanguagePolish(
+              probeLang,
+              effectiveTargetLang,
+            );
+            const sameLangCode = (probeLang || effectiveTargetLang || "SR").toUpperCase();
+            const flaggedCount = getFlaggedCueIds(item.project ?? null).length;
+            const lastUsage = item.project?.lastUsage ?? null;
             const probeAddr =
               showAddressHint &&
               (probe?.suggestedAddress === "politeVi" ||
@@ -705,6 +962,34 @@ export function FilesPanel() {
                   probeTopic ||
                   probeAddr),
             );
+            const localCostLabel = readQueueText(
+              queueDict,
+              "localCostBadge",
+              "Local • $0",
+              "Lokalno • $0",
+              lang,
+            );
+            const unpricedLabel = readQueueText(
+              queueDict,
+              "unpricedCostBadge",
+              "Unpriced",
+              "Bez cene",
+              lang,
+            );
+            const reviewTooltipTemplate = readQueueText(
+              queueDict,
+              "reviewCountTooltip",
+              "{count} cue(s) flagged with low ASR confidence",
+              "{count} titl(ova) označeno sa niskom ASR pouzdanošću",
+              lang,
+            );
+            const sameLangBadgeTemplate = readQueueText(
+              queueDict,
+              "sameLangPolishBadge",
+              "{lang} → {lang} • Polish",
+              "{lang} → {lang} • Poliranje",
+              lang,
+            );
 
             return (
               <div
@@ -715,6 +1000,13 @@ export function FilesPanel() {
                 className={`file-row ${status}${isSelected ? " selected" : ""}${
                   isMultiSelected ? " mb-multi-selected" : ""
                 }`}
+                style={{
+                  position: "relative",
+                  display: "flex",
+                  flexDirection: "column",
+                  alignItems: "stretch",
+                  gap: "4px",
+                }}
                 onClick={(e) => handleRowClick(e, item)}
                 onDoubleClick={() => {
                   if (isAudioRow) {
@@ -724,7 +1016,16 @@ export function FilesPanel() {
                   }
                 }}
               >
-                <div className="file-left">
+                {/* Line 1: drag grip, status icon, filename, status pill */}
+                <div
+                  className="file-row-line1"
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    gap: "7px",
+                    minWidth: 0,
+                  }}
+                >
                   {isAudioRow && (
                     <span
                       className="mb-drag-handle"
@@ -743,19 +1044,54 @@ export function FilesPanel() {
                     {renderStatusIcon(status)}
                   </span>
 
-                  <div className="file-info">
-                    <div
-                      className="file-name"
-                      title={item.audioPath || item.audioFileName}
-                    >
-                      {item.audioFileName}
-                    </div>
-                    <div className="file-meta-line">
+                  <div
+                    className="file-name"
+                    title={item.audioPath || item.audioFileName}
+                    style={{
+                      flex: 1,
+                      minWidth: 0,
+                      overflow: "hidden",
+                      textOverflow: "ellipsis",
+                      whiteSpace: "nowrap",
+                    }}
+                  >
+                    {item.audioFileName}
+                  </div>
+
+                  <span className={`file-badge ${status}`} style={{ flexShrink: 0 }}>
+                    {renderBadgeText(item, status)}
+                  </span>
+                </div>
+
+                {/* Line 2: meta + wrapped probe pills + SR->SR guard + right-aligned cost & review pills */}
+                <div
+                  className="file-row-line2"
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    flexWrap: "wrap",
+                    gap: "6px",
+                    paddingLeft: isAudioRow ? "38px" : "22px",
+                    minWidth: 0,
+                  }}
+                >
+                  <div
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      flexWrap: "wrap",
+                      gap: "5px",
+                      minWidth: 0,
+                      flex: "1 1 160px",
+                    }}
+                  >
+                    <span className="file-meta-line">
                       {metaParts.join(" • ")}
-                    </div>
+                    </span>
 
                     {showProbePills && (
-                      <div className="file-probe-pills mb-probe-strip">
+                      <div className="file-probe-pills mb-probe-strip" style={{ marginTop: 0 }}>
                         {probe?.estimatedSpeakers !== null &&
                           probe?.estimatedSpeakers !== undefined &&
                           probe.estimatedSpeakers > 0 && (
@@ -802,108 +1138,258 @@ export function FilesPanel() {
                       </div>
                     )}
 
-                    {status === "processing" && (
-                      <div className="file-inline-progress">
-                        <div
-                          className="file-inline-progress-fill"
-                          style={{
-                            width: `${Math.min(100, Math.max(6, item.percent))}%`,
-                          }}
-                        />
-                      </div>
-                    )}
-
-                    {item.errorMessage && (
-                      <div
-                        className="file-error-line"
-                        title={item.errorMessage}
+                    {isSameLangPolishRow && (
+                      <span
+                        className="file-same-lang-guard"
+                        style={{
+                          display: "inline-flex",
+                          alignItems: "center",
+                          gap: "5px",
+                          padding: "1px 6px",
+                          borderRadius: "4px",
+                          border: "1px solid rgba(245, 158, 11, 0.42)",
+                          background: "rgba(245, 158, 11, 0.12)",
+                          color: "#fbbf24",
+                          fontSize: "10px",
+                          fontWeight: 600,
+                          whiteSpace: "nowrap",
+                        }}
                       >
-                        {item.errorMessage}
-                      </div>
+                        <span>
+                          {sameLangBadgeTemplate.replace(/\{lang\}/g, sameLangCode)}
+                        </span>
+                        {effectiveTargetLang !== "en" && (
+                          <button
+                            type="button"
+                            disabled={isRunningBatch}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setJobOptions({ targetLanguage: "en" });
+                            }}
+                            title={readQueueText(
+                              queueDict,
+                              "switchToEnTooltip",
+                              "Switch target language to English instead of same-language polishing",
+                              "Prebaci ciljni jezik na engleski umesto poliranja istog jezika",
+                              lang,
+                            )}
+                            style={{
+                              padding: "0 5px",
+                              height: "15px",
+                              borderRadius: "3px",
+                              border: "1px solid rgba(56, 189, 248, 0.45)",
+                              background: "rgba(56, 189, 248, 0.16)",
+                              color: "#7dd3fc",
+                              fontSize: "9.5px",
+                              fontWeight: 600,
+                              cursor: isRunningBatch ? "not-allowed" : "pointer",
+                              lineHeight: "13px",
+                            }}
+                          >
+                            {readQueueText(
+                              queueDict,
+                              "switchToEnBtn",
+                              "Translate to EN",
+                              "Prevedi na EN",
+                              lang,
+                            )}
+                          </button>
+                        )}
+                      </span>
                     )}
                   </div>
+
+                  {(flaggedCount > 0 || lastUsage) && (
+                    <div
+                      style={{
+                        display: "inline-flex",
+                        alignItems: "center",
+                        gap: "5px",
+                        marginLeft: "auto",
+                        flexShrink: 0,
+                      }}
+                    >
+                      {flaggedCount > 0 && (
+                        <button
+                          type="button"
+                          className="file-review-pill"
+                          title={reviewTooltipTemplate.replace(
+                            "{count}",
+                            String(flaggedCount),
+                          )}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            selectQueueItem(item.jobId);
+                            useAppStore.getState().nextFlaggedCue();
+                          }}
+                          style={{
+                            display: "inline-flex",
+                            alignItems: "center",
+                            gap: "3px",
+                            height: "17px",
+                            padding: "0 5px",
+                            borderRadius: "4px",
+                            border: "1px solid rgba(245, 158, 11, 0.42)",
+                            background: "rgba(245, 158, 11, 0.12)",
+                            color: "#fbbf24",
+                            fontSize: "10px",
+                            fontWeight: 600,
+                            cursor: "pointer",
+                            whiteSpace: "nowrap",
+                          }}
+                        >
+                          <AlertTriangle size={9} />
+                          <span>{flaggedCount}</span>
+                        </button>
+                      )}
+                      {lastUsage && (
+                        <span
+                          className="file-cost-pill"
+                          title={`${lastUsage.provider} • ${lastUsage.model}`}
+                          style={{
+                            display: "inline-flex",
+                            alignItems: "center",
+                            height: "17px",
+                            padding: "0 6px",
+                            borderRadius: "4px",
+                            border: "1px solid rgba(255, 255, 255, 0.08)",
+                            background:
+                              lastUsage.provider === "localLlama"
+                                ? "rgba(16, 185, 129, 0.1)"
+                                : "rgba(56, 189, 248, 0.08)",
+                            color:
+                              lastUsage.provider === "localLlama"
+                                ? "#6ee7b7"
+                                : lastUsage.pricingKnown
+                                  ? "#93c5fd"
+                                  : "#94a3b8",
+                            fontSize: "10px",
+                            fontWeight: 500,
+                            fontVariantNumeric: "tabular-nums",
+                            whiteSpace: "nowrap",
+                          }}
+                        >
+                          {formatCostPillText(
+                            lastUsage,
+                            localCostLabel,
+                            unpricedLabel,
+                          )}
+                        </span>
+                      )}
+                    </div>
+                  )}
                 </div>
 
-                <div className="file-right">
-                  {status !== "done" && (
-                    <span className={`file-badge ${status}`}>
-                      {renderBadgeText(item, status)}
-                    </span>
-                  )}
-                  <div className="file-hover-actions">
-                    {isAudioRow && (
-                      <button
-                        type="button"
-                        className="file-action-btn mb-row-tl-btn"
-                        title={
-                          lang === "en"
-                            ? "Add to timeline sequence"
-                            : "Dodaj na timeline sekvencu"
-                        }
-                        aria-label={
-                          lang === "en"
-                            ? "Add to timeline"
-                            : "Dodaj na timeline"
-                        }
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          addMediaToTimeline([item.jobId]);
-                        }}
-                      >
-                        <Plus size={11} />
-                        <span>Timeline</span>
-                      </button>
-                    )}
-                    {item.project && item.project.cues.length > 0 && (
-                      <button
-                        type="button"
-                        className="file-action-btn export"
-                        title={
-                          lang === "en" ? "Export subtitles" : "Izvoz titla"
-                        }
-                        aria-label={
-                          lang === "en" ? "Export subtitles" : "Izvoz titla"
-                        }
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          selectQueueItem(item.jobId);
-                          setExportOpen(true);
-                        }}
-                      >
-                        <Download size={11} />
-                        <span>{lang === "en" ? "Export" : "Izvoz"}</span>
-                      </button>
-                    )}
+                {status === "processing" && (
+                  <div
+                    className="file-inline-progress"
+                    style={{ marginLeft: isAudioRow ? "38px" : "22px" }}
+                  >
+                    <div
+                      className="file-inline-progress-fill"
+                      style={{
+                        width: `${Math.min(100, Math.max(6, item.percent))}%`,
+                      }}
+                    />
+                  </div>
+                )}
+
+                {item.errorMessage && (
+                  <div
+                    className="file-error-line"
+                    title={item.errorMessage}
+                    style={{ paddingLeft: isAudioRow ? "38px" : "22px" }}
+                  >
+                    {item.errorMessage}
+                  </div>
+                )}
+
+                {/* Solid-backed floating hover action toolbar */}
+                <div
+                  className="file-hover-actions"
+                  style={{
+                    position: "absolute",
+                    top: "6px",
+                    right: "8px",
+                    zIndex: 4,
+                    padding: "2px 4px",
+                    borderRadius: "6px",
+                    background: "rgba(9, 13, 22, 0.96)",
+                    border: "1px solid rgba(255, 255, 255, 0.12)",
+                  }}
+                >
+                  {isAudioRow && (
                     <button
                       type="button"
-                      className="file-action-btn reprocess"
-                      disabled={isRunningBatch}
+                      className="file-action-btn mb-row-tl-btn"
                       title={
-                        lang === "en" ? "Re-process file" : "Ponovna obrada"
+                        lang === "en"
+                          ? "Add to timeline sequence"
+                          : "Dodaj na timeline sekvencu"
                       }
                       aria-label={
-                        lang === "en" ? "Re-process file" : "Ponovna obrada"
+                        lang === "en"
+                          ? "Add to timeline"
+                          : "Dodaj na timeline"
                       }
                       onClick={(e) => {
                         e.stopPropagation();
-                        reprocessQueueItem(item.jobId);
+                        addMediaToTimeline([item.jobId]);
                       }}
                     >
-                      <RotateCw size={11} />
-                      <span>{lang === "en" ? "Reprocess" : "Ponovi"}</span>
+                      <Plus size={11} />
+                      <span>Timeline</span>
                     </button>
+                  )}
+                  {item.project && item.project.cues.length > 0 && (
                     <button
                       type="button"
-                      className="file-remove-btn"
-                      title={t.queue.remove}
+                      className="file-action-btn export"
+                      title={
+                        lang === "en" ? "Export subtitles" : "Izvoz titla"
+                      }
+                      aria-label={
+                        lang === "en" ? "Export subtitles" : "Izvoz titla"
+                      }
                       onClick={(e) => {
                         e.stopPropagation();
-                        removeQueueItem(item.jobId);
+                        selectQueueItem(item.jobId);
+                        setExportOpen(true);
                       }}
                     >
-                      ×
+                      <Download size={11} />
+                      <span>{lang === "en" ? "Export" : "Izvoz"}</span>
                     </button>
-                  </div>
+                  )}
+                  <button
+                    type="button"
+                    className="file-action-btn reprocess"
+                    disabled={isRunningBatch}
+                    title={
+                      lang === "en" ? "Re-process file" : "Ponovna obrada"
+                    }
+                    aria-label={
+                      lang === "en" ? "Re-process file" : "Ponovna obrada"
+                    }
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      reprocessQueueItem(item.jobId);
+                    }}
+                  >
+                    <RotateCw size={11} />
+                    <span>{lang === "en" ? "Reprocess" : "Ponovi"}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="file-remove-btn"
+                    title={t.queue.remove}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      removeQueueItem(item.jobId);
+                    }}
+                  >
+                    ×
+                  </button>
                 </div>
               </div>
             );

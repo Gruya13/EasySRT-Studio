@@ -10,6 +10,10 @@ import {
   useState,
 } from "react";
 import { getDictionary, normalizeUiLanguage } from "../i18n";
+import {
+  formatShortcutForDisplay,
+  resolveEffectiveShortcuts,
+} from "../lib/shortcuts";
 import { isTauriRuntime } from "../lib/subtitleUtils";
 import {
   prepareAudioPlaybackUrl,
@@ -200,6 +204,36 @@ export function WaveformTimeline() {
 
   const lang = normalizeUiLanguage(config.uiLanguage);
   const t = getDictionary(lang);
+  const playerDict = t.player as unknown as Record<string, unknown>;
+  const isMac =
+    typeof navigator !== "undefined" &&
+    /mac/i.test(navigator.platform || navigator.userAgent || "");
+  const effectiveShortcuts = useMemo(
+    () => resolveEffectiveShortcuts(config.shortcuts),
+    [config.shortcuts],
+  );
+  const fmtTooltip = useCallback(
+    (label: string, actionId: keyof typeof effectiveShortcuts) => {
+      const cleaned = label.replace(/\s*\([^)]*\)\s*$/, "").trim();
+      const sc = formatShortcutForDisplay(effectiveShortcuts[actionId], isMac);
+      return sc ? `${cleaned} (${sc})` : cleaned;
+    },
+    [effectiveShortcuts, isMac],
+  );
+  const lowConfLabel =
+    typeof playerDict.lowConfidenceCue === "string" &&
+    playerDict.lowConfidenceCue.length > 0
+      ? playerDict.lowConfidenceCue
+      : lang === "en"
+        ? "Low ASR confidence"
+        : "Niska ASR pouzdanost";
+  const playPauseLabel =
+    typeof playerDict.playPauseTooltip === "string" &&
+    playerDict.playPauseTooltip.length > 0
+      ? playerDict.playPauseTooltip
+      : lang === "en"
+        ? "Play / Pause"
+        : "Pusti / Pauziraj";
 
   const selectedQueueItem = useMemo(
     () =>
@@ -239,6 +273,8 @@ export function WaveformTimeline() {
   const [viewportWidth, setViewportWidth] = useState(1000);
   const viewportWidthRef = useRef(viewportWidth);
   viewportWidthRef.current = viewportWidth;
+  const [viewportHeight, setViewportHeight] = useState(200);
+  const [canvasResizeTick, setCanvasResizeTick] = useState(0);
   const [trimDrag, setTrimDrag] = useState<TrimDragState | null>(null);
   const trimDragRef = useRef<TrimDragState | null>(null);
   const [isMediaDropActive, setIsMediaDropActive] = useState(false);
@@ -282,6 +318,8 @@ export function WaveformTimeline() {
   const rulerRef = useRef<HTMLDivElement | null>(null);
   const clipBlockElsRef = useRef<Map<string, HTMLDivElement>>(new Map());
   const clipCanvasElsRef = useRef<Map<string, HTMLCanvasElement>>(new Map());
+  const laneOriginalRef = useRef<HTMLDivElement | null>(null);
+  const lanePrevodRef = useRef<HTMLDivElement | null>(null);
   const origOverviewCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const prevOverviewCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const playheadElRef = useRef<HTMLDivElement | null>(null);
@@ -1424,17 +1462,42 @@ export function WaveformTimeline() {
     seekPlayhead(0, true);
   }, [seekPlayhead]);
 
-  // Measure viewport width for adaptive ruler ticks & HiDPI waveform
+  // Measure viewport width AND height for adaptive ruler ticks, HiDPI waveform & overview canvases (Splitter #4)
   useEffect(() => {
     const vp = viewportRef.current;
     if (!vp) return;
+    let lastW = Math.max(300, vp.clientWidth);
+    let lastH = Math.max(1, vp.clientHeight);
+    let lastOrigH = laneOriginalRef.current?.clientHeight ?? 0;
+    let lastPrevH = lanePrevodRef.current?.clientHeight ?? 0;
     const updateSize = () => {
-      setViewportWidth(Math.max(300, vp.clientWidth));
+      const nextW = Math.max(300, vp.clientWidth);
+      const nextH = Math.max(1, vp.clientHeight);
+      const nextOrigH = laneOriginalRef.current?.clientHeight ?? 0;
+      const nextPrevH = lanePrevodRef.current?.clientHeight ?? 0;
+      if (nextW !== lastW) {
+        lastW = nextW;
+        setViewportWidth(nextW);
+      }
+      if (
+        nextH !== lastH ||
+        nextOrigH !== lastOrigH ||
+        nextPrevH !== lastPrevH
+      ) {
+        lastH = nextH;
+        lastOrigH = nextOrigH;
+        lastPrevH = nextPrevH;
+        setViewportHeight(nextH);
+        setCanvasResizeTick((tick) => tick + 1);
+      }
     };
-    updateSize();
+    setViewportWidth(lastW);
+    setViewportHeight(lastH);
     if (typeof ResizeObserver !== "undefined") {
       const ro = new ResizeObserver(updateSize);
       ro.observe(vp);
+      if (laneOriginalRef.current) ro.observe(laneOriginalRef.current);
+      if (lanePrevodRef.current) ro.observe(lanePrevodRef.current);
       return () => ro.disconnect();
     }
     window.addEventListener("resize", updateSize);
@@ -1587,7 +1650,7 @@ export function WaveformTimeline() {
     if (!hasAudioSource) return;
     const id = window.requestAnimationFrame(drawWaveform);
     return () => window.cancelAnimationFrame(id);
-  }, [hasAudioSource, drawWaveform, zoomPct, viewportWidth]);
+  }, [hasAudioSource, drawWaveform, zoomPct, viewportWidth, viewportHeight, canvasResizeTick]);
 
   useEffect(() => {
     if (!hasAudioSource || typeof ResizeObserver === "undefined") return;
@@ -1938,6 +2001,10 @@ export function WaveformTimeline() {
           ctx.fillStyle = fillNormal;
         }
         ctx.fillRect(x, top, w, barH);
+        if (c.warnings.includes("low_asr_confidence")) {
+          ctx.fillStyle = "#f59e0b";
+          ctx.fillRect(Math.max(x, x + w - 4), top, Math.min(4, Math.max(2, w)), 4);
+        }
       }
     },
     [],
@@ -1972,6 +2039,8 @@ export function WaveformTimeline() {
     totalMs,
     zoomPct,
     viewportWidth,
+    viewportHeight,
+    canvasResizeTick,
     activeCueId,
     tracks.original.hidden,
     tracks.prevod.hidden,
@@ -2227,17 +2296,21 @@ export function WaveformTimeline() {
         kind === "original" ? cue.sourceText : cue.translatedText;
       const displayText = rawText.trim() || (kind === "prevod" ? "—" : "");
       const isPlaceholder = !rawText.trim();
+      const isFlagged = cue.warnings.includes("low_asr_confidence");
 
       return (
         <div
           key={`${kind}-${cue.id}`}
           data-clip-id={cue.id}
           data-track={kind}
+          data-flagged={isFlagged ? "true" : undefined}
           className={`sub-clip ${kind}${isSelected ? " selected" : ""}${
             isThisCueTrimming ? " dragging" : ""
-          }`}
+          }${isFlagged ? " flagged" : ""}`}
           style={{ left: `${leftPct}%`, width: `${widthPct}%` }}
-          title={`#${cue.id} (${formatRulerSec(startMs)}–${formatRulerSec(endMs)}): ${rawText}`}
+          title={`#${cue.id} (${formatRulerSec(startMs)}–${formatRulerSec(endMs)})${
+            isFlagged ? ` • ${lowConfLabel}` : ""
+          }: ${rawText}`}
           onClick={(e) => {
             e.stopPropagation();
             setActiveCueId(cue.id);
@@ -2249,6 +2322,23 @@ export function WaveformTimeline() {
             playCueSegment(cue);
           }}
         >
+          {isFlagged && (
+            <span
+              className="clip-review-pip"
+              aria-hidden="true"
+              style={{
+                position: "absolute",
+                top: "2px",
+                right: "2px",
+                width: "4px",
+                height: "4px",
+                borderRadius: "1px",
+                background: "#f59e0b",
+                pointerEvents: "none",
+                zIndex: 3,
+              }}
+            />
+          )}
           {showTrimHandles && (
             <div
               className="clip-trim-handle left"
@@ -2438,11 +2528,7 @@ export function WaveformTimeline() {
             className={`tl-icon-btn${isPlaying ? " playing" : ""}`}
             type="button"
             disabled={!hasLoadedProjectOrFile}
-            title={
-              lang === "en"
-                ? "Play / Pause (Space)"
-                : "Pusti / Pauziraj (Space)"
-            }
+            title={fmtTooltip(playPauseLabel, "playPause")}
             onClick={togglePlayTimeline}
           >
             {isPlaying ? (
@@ -2508,7 +2594,7 @@ export function WaveformTimeline() {
             className="tl-icon-btn"
             disabled={!hasLoadedProjectOrFile || !canUndo}
             onClick={undoCueEdit}
-            title={t.table.undo}
+            title={fmtTooltip(t.table.undo, "undo")}
           >
             <Undo2 size={12} />
           </button>
@@ -2517,7 +2603,7 @@ export function WaveformTimeline() {
             className="tl-icon-btn"
             disabled={!hasLoadedProjectOrFile || !canRedo}
             onClick={redoCueEdit}
-            title={t.table.redo}
+            title={fmtTooltip(t.table.redo, "redo")}
           >
             <Redo2 size={12} />
           </button>
@@ -2547,7 +2633,7 @@ export function WaveformTimeline() {
                 splitCueAtMidpoint(activeCue.id);
               }
             }}
-            title={`${t.table.splitCue} (C)`}
+            title={fmtTooltip(t.table.splitCue, "splitCue")}
           >
             <Scissors size={12} />
           </button>
@@ -2556,7 +2642,7 @@ export function WaveformTimeline() {
             className="tl-icon-btn"
             disabled={!hasLoadedProjectOrFile || !activeCue || isLastCue}
             onClick={() => activeCue && mergeCueWithNext(activeCue.id)}
-            title={t.table.mergeNext}
+            title={fmtTooltip(t.table.mergeNext, "mergeCue")}
           >
             <Merge size={12} />
           </button>
@@ -2574,7 +2660,7 @@ export function WaveformTimeline() {
             className="tl-icon-btn danger"
             disabled={!hasLoadedProjectOrFile || !activeCue}
             onClick={() => activeCue && deleteCueById(activeCue.id)}
-            title={t.table.deleteCue}
+            title={fmtTooltip(t.table.deleteCue, "deleteCue")}
           >
             <Trash2 size={12} />
           </button>
@@ -2587,7 +2673,7 @@ export function WaveformTimeline() {
             type="button"
             className={`tl-follow-btn${followPlayhead ? " active" : ""}`}
             aria-pressed={followPlayhead}
-            title={t.player.followPlayheadHint}
+            title={fmtTooltip(t.player.followPlayheadHint, "toggleFollowPlayhead")}
             onClick={() => {
               const next = !followPlayhead;
               if (next) {
@@ -3182,6 +3268,7 @@ export function WaveformTimeline() {
 
             {/* Lane 2: Original transcript */}
             <div
+              ref={laneOriginalRef}
               id="lane-original"
               className={`tl-lane${tracks.original.hidden ? " hidden-track" : ""}${
                 tracks.original.locked ? " locked" : ""
@@ -3221,6 +3308,7 @@ export function WaveformTimeline() {
 
             {/* Lane 3: Prevod */}
             <div
+              ref={lanePrevodRef}
               id="lane-prevod"
               className={`tl-lane${tracks.prevod.hidden ? " hidden-track" : ""}${
                 tracks.prevod.locked ? " locked" : ""
